@@ -1,30 +1,59 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-The Astrea SDA API team takes security seriously. If you discover a security vulnerability in this repository, please do **NOT** open a public GitHub issue.
+Do not open a public issue. Write to **michael@astrealabs.com** with:
 
-Instead, please report the vulnerability privately by contacting the security team at:
-**[michael@astrealabs.com]**
+1. a description of the vulnerability and its impact;
+2. the steps or a script that reproduce it;
+3. the affected version or commit, and a proposed fix if you have one.
 
-Please include:
-1. Description of the vulnerability and potential impact.
-2. Step-by-step instructions or proof-of-concept script to reproduce the issue.
-3. Any proposed mitigations or fixes.
+Fixes are made on `main` and published with the next release. There are no maintenance branches for older releases.
 
-We will acknowledge receipt of your report within 48 hours and provide updates on resolution status.
+## What the API does
 
----
+**Startup.** Production is the default mode. The API refuses to start without durable storage, without a matching pair of RSA
+keys of at least 2048 bits, or with an invalid security setting. Accounts with known passwords, in-memory storage and temporary
+keys exist only with `ASTREA_ENV=development`. Never use that setting on a reachable system.
 
-## Security Practices & Core Guidelines
+**Access tokens.** Every endpoint under `/v1` needs an RS256 token, except login, signup and token exchange. Other algorithms are
+rejected, which rules out the HS256/RS256 confusion attack ([`src/auth/jwt.rs`](src/auth/jwt.rs)). `iss`, `aud`, `exp` and `nbf` are
+required and checked. Tokens last one hour by default. They cannot be revoked one by one; replacing the signing key invalidates
+all of them.
 
-### 1. RSA Key Isolation & Development Secrets
-- **Local Keypair Isolation**: `make install-dev` generates local RSA keypairs inside `.keys/` strictly for local testing. `.keys/` is listed in `.gitignore` and must NEVER be committed to Git.
-- **Production Secrets**: In production environments, RSA PEM private/public keys MUST be injected strictly via environment variables (`RSA_PRIVATE_KEY` and `RSA_PUBLIC_KEY`) via secret managers (e.g. HashiCorp Vault, AWS Secrets Manager, Doppler).
+**Authorization.** A request needs the role and the scope for its action. Signup always creates a viewer.
 
-### 2. JWT RS256 Authentication
-- All write/mutation endpoints (`POST`, `PUT`, `DELETE`) require a valid RS256 JWT Bearer token signed by the trusted authority.
-- HS256 / RS256 algorithm confusion attacks are explicitly checked and rejected by the authentication layer ([`src/auth/mod.rs`](src/auth/mod.rs)).
+**Passwords.** They are stored as argon2id hashes. Ten failed logins lock an account for 15 minutes. The count is kept in each API
+process.
 
-### 3. Rate Limiting & Compute Shielding
-- Heavy astrodynamics compute endpoints are protected by static complexity evaluation ($O(1)$ Gatekeeper), global concurrency semaphores, and per-user identity quotas (`DashMap<String, Arc<Semaphore>>`).
+**Machine clients.** Only clients registered by the operator can exchange an assertion for a token. Each one signs with its own key,
+and an assertion works once.
+
+**Certificate-bound tokens.** The API relies on the TLS-terminating proxy to report the client certificate, and only when
+`MTLS_TRUSTED_CERT_HEADER=true`. If callers can reach the API without passing that proxy, they can forge the header.
+
+**Load.** Requests are rate-limited per client, with a stricter limit for login, signup and token exchange. Computations are limited by
+size, by thread pool and per user. Requests have a time and a size limit.
+
+**Browsers.** Cross-origin calls are refused unless `CORS_ALLOWED_ORIGINS` allows the origin. The viewer keeps its token in memory only.
+Its content security policy has to allow `unsafe-eval` for CesiumJS ([docs/VIEWER.md](docs/VIEWER.md)).
+
+**Audit.** Authentication decisions are logged with the target `astrea::audit`, if `RUST_LOG` includes it
+([DOCKER.md](DOCKER.md#checklist)).
+
+## What the operator does
+
+TLS, network isolation, database encryption and backups, secret storage and log retention are outside the API.
+[DOCKER.md](DOCKER.md#checklist) has the checklist.
+
+- Never commit keys or `.env`. Git ignores `.keys/` and `.env`, and the Docker build context excludes them.
+- Do not use the development keys from `.keys/` in a deployment.
+- `/docs` loads a script from a public CDN. Block that path at the proxy where this is not acceptable.
+
+## Supply chain
+
+`Cargo.lock` fixes all Rust dependencies; base images and GitHub Actions are pinned by digest or commit. CI checks dependencies against
+the RustSec advisory database, a licence list and the allowed sources. [`deny.toml`](deny.toml) lists every accepted advisory with
+the reason. Images and releases are not signed, and no SBOM is published.
+
+This repository contains no external audit report or security certification, and claims none.
