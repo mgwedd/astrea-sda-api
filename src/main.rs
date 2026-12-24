@@ -13,7 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let config = Config::from_env();
+    let config = Config::from_env()?;
     let redis_url = std::env::var("REDIS_URL").ok();
     let repo = SatelliteRepository::new(redis_url.as_deref()).await;
 

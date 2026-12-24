@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 #[test]
 fn test_server_config_defaults_and_env_parsing() {
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().unwrap();
     // Default safe footprint when ENV vars are omitted (3 express, 1 heavy)
     assert_eq!(config.express_cores, 3);
     assert_eq!(config.heavy_cores, 1);
@@ -33,7 +33,7 @@ fn test_complexity_gatekeeper_rejection_and_estimation() {
 
 #[tokio::test]
 async fn test_compute_engine_coalescing_swimlane_and_user_quota() {
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().unwrap();
     let engine = AstreaComputeEngine::new(&config);
 
     let counter = Arc::new(AtomicUsize::new(0));
@@ -72,7 +72,7 @@ async fn test_compute_engine_coalescing_swimlane_and_user_quota() {
 
 #[tokio::test]
 async fn test_admin_role_runs_under_its_own_quota() {
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().unwrap();
     let engine = AstreaComputeEngine::new(&config);
 
     // Admin user should succeed without user quota restriction
@@ -92,7 +92,7 @@ async fn test_admin_role_runs_under_its_own_quota() {
 
 #[tokio::test]
 async fn run_executes_on_rayon_express_pool_and_returns_inner_error_untouched() {
-    let engine = AstreaComputeEngine::new(&ServerConfig::from_env());
+    let engine = AstreaComputeEngine::new(&ServerConfig::from_env().unwrap());
     let name = engine
         .run(1, "u".into(), "viewer".into(), |_| -> Result<String, ()> {
             Ok(std::thread::current().name().unwrap_or("").to_string())
@@ -158,7 +158,7 @@ async fn user_quota_rejects_instead_of_queueing_and_evicts_idle_users() {
     let engine = AstreaComputeEngine::new(&ServerConfig {
         express_cores: 10,
         compute_job_quota: RoleQuota::parse("default=5,admin=50").unwrap(),
-        ..ServerConfig::from_env()
+        ..ServerConfig::from_env().unwrap()
     });
     let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
 
@@ -199,7 +199,7 @@ async fn user_quota_rejects_instead_of_queueing_and_evicts_idle_users() {
 
 #[tokio::test]
 async fn dropping_the_caller_cancels_a_running_job() {
-    let engine = AstreaComputeEngine::new(&ServerConfig::from_env());
+    let engine = AstreaComputeEngine::new(&ServerConfig::from_env().unwrap());
     let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (e, s, d) = (engine.clone(), started.clone(), stopped.clone());
     let h = tokio::spawn(async move {
@@ -218,7 +218,7 @@ async fn admin_quota_comes_from_its_own_role_entry() {
     let engine = AstreaComputeEngine::new(&ServerConfig {
         express_cores: 60,
         compute_job_quota: RoleQuota::parse("default=5,admin=50").unwrap(),
-        ..ServerConfig::from_env()
+        ..ServerConfig::from_env().unwrap()
     });
     let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let held: Vec<_> = (0..50)
@@ -248,7 +248,7 @@ async fn admin_quota_comes_from_its_own_role_entry() {
 async fn user_quota_follows_config() {
     let engine = AstreaComputeEngine::new(&ServerConfig {
         compute_job_quota: RoleQuota::parse("default=1").unwrap(),
-        ..ServerConfig::from_env()
+        ..ServerConfig::from_env().unwrap()
     });
     let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (e, s, d) = (engine.clone(), started.clone(), stopped.clone());
@@ -302,7 +302,7 @@ async fn full_pool_turns_callers_away_after_the_queue_wait_instead_of_hanging() 
     let mut engine = AstreaComputeEngine::new(&ServerConfig {
         express_cores: 1,
         compute_job_quota: RoleQuota::parse("default=5").unwrap(),
-        ..ServerConfig::from_env()
+        ..ServerConfig::from_env().unwrap()
     });
     engine.queue_wait = std::time::Duration::from_millis(100);
     let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -356,7 +356,7 @@ async fn concurrent_hammering_never_exceeds_the_quota_and_leaves_no_residue() {
     let engine = AstreaComputeEngine::new(&ServerConfig {
         express_cores: 8,
         compute_job_quota: RoleQuota::parse("default=2").unwrap(),
-        ..ServerConfig::from_env()
+        ..ServerConfig::from_env().unwrap()
     });
     let (running, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (accepted, rejected) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

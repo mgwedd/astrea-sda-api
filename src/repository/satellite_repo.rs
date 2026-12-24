@@ -21,57 +21,65 @@ pub struct SatelliteRepository {
 }
 
 impl SatelliteRepository {
-    pub async fn new(redis_url: Option<&str>) -> Self {
-        let cache = TieredCache::new(redis_url, Duration::from_secs(300)).await;
+    /// Storage chosen by the environment: Supabase, else PostgreSQL, else (development only)
+    /// memory. A configured backend that cannot be reached is an error, never a silent switch
+    /// to an empty in-memory catalogue.
+    pub async fn connect(config: &ServerConfig) -> Result<Self, String> {
+        let cache = TieredCache::new(config.redis_url.as_deref(), Duration::from_secs(300)).await;
+        let set = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
 
-        let provider: Arc<dyn DataProvider> = if let (Ok(s_url), Ok(s_key)) = (
-            std::env::var("SUPABASE_URL"),
-            std::env::var("SUPABASE_ANON_KEY"),
-        ) {
-            if !s_url.trim().is_empty() && !s_key.trim().is_empty() {
-                Arc::new(SupabaseDataProvider::new(s_url, s_key))
-            } else {
-                Self::connect_postgres().await
-            }
+        let provider: Arc<dyn DataProvider> = if let (Some(url), Some(key)) =
+            (set("SUPABASE_URL"), set("SUPABASE_ANON_KEY"))
+        {
+            Arc::new(SupabaseDataProvider::new(url, key))
+        } else if let Some(url) = set("POSTGRES_URI").or_else(|| set("DATABASE_URL")) {
+            let pg = PostgresDataProvider::connect(&url)
+                .await
+                .map_err(|e| format!("PostgreSQL storage is configured but unusable: {e}"))?;
+            Arc::new(pg)
+        } else if config.environment.is_production() {
+            return Err(
+                    "no durable storage configured: set POSTGRES_URI (or DATABASE_URL), or \
+                     SUPABASE_URL and SUPABASE_ANON_KEY. In-memory storage needs ASTREA_ENV=development"
+                        .to_string(),
+                );
         } else {
-            Self::connect_postgres().await
+            tracing::warn!("ASTREA_ENV=development: using in-memory storage; data is lost on exit");
+            Arc::new(MemoryDataProvider::new())
         };
 
-        Self {
+        Ok(Self {
             provider,
             cache,
-            compute: Self::compute_engine(),
-        }
-    }
-
-    /// The engine's own Redis pool is only used by `execute_compute`; views cache via `TieredCache`.
-    fn compute_engine() -> AstreaComputeEngine {
-        AstreaComputeEngine::new(&ServerConfig {
-            redis_url: None,
-            ..ServerConfig::from_env()
+            compute: Self::compute_engine(config),
         })
     }
 
-    async fn connect_postgres() -> Arc<dyn DataProvider> {
-        let db_url = std::env::var("POSTGRES_URI")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .ok();
-
-        if let Some(url) = db_url {
-            if !url.trim().is_empty() {
-                if let Ok(pg) = PostgresDataProvider::connect(&url).await {
-                    return Arc::new(pg);
-                }
-            }
+    /// Test and tooling entry point: `connect` with the process environment. Panics on a
+    /// configuration error, which the server binary reports and exits on instead.
+    pub async fn new(redis_url: Option<&str>) -> Self {
+        let mut config = ServerConfig::from_env().expect("invalid server configuration");
+        if redis_url.is_some() {
+            config.redis_url = redis_url.map(String::from);
         }
-        Arc::new(MemoryDataProvider::new())
+        Self::connect(&config).await.expect("storage unavailable")
+    }
+
+    /// The engine's own Redis pool is only used by `execute_compute`; views cache via `TieredCache`.
+    fn compute_engine(config: &ServerConfig) -> AstreaComputeEngine {
+        AstreaComputeEngine::new(&ServerConfig {
+            redis_url: None,
+            ..config.clone()
+        })
     }
 
     pub fn with_provider(provider: Arc<dyn DataProvider>, cache: TieredCache) -> Self {
         Self {
             provider,
             cache,
-            compute: Self::compute_engine(),
+            compute: Self::compute_engine(
+                &ServerConfig::from_env().expect("invalid server configuration"),
+            ),
         }
     }
 

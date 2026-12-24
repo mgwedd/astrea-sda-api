@@ -208,7 +208,7 @@ fn test_cost_constant_validation_against_regimes() {
 
 #[tokio::test]
 async fn test_cancellation_reactivity_in_compute_engine() {
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().unwrap();
     let engine = AstreaComputeEngine::new(&config);
 
     // Test cancellation in Ephemeris::range via token drop
@@ -409,7 +409,7 @@ fn bench_orbit_regimes_find_pass_schedule() {
 #[tokio::test]
 #[ignore = "Performance benchmark suite; run with --release -- --ignored"]
 async fn bench_compute_engine_concurrency_and_cancellation_latency() {
-    let config = ServerConfig::from_env();
+    let config = ServerConfig::from_env().unwrap();
     let engine = Arc::new(AstreaComputeEngine::new(&config));
 
     println!("\n=== BENCHMARK 3: AstreaComputeEngine Throughput & Cancellation Latency ===");

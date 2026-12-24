@@ -224,7 +224,10 @@ pub async fn build_rate_limiter_from_url(
             match redis::Client::open(url.as_str()) {
                 Ok(client) => match ConnectionManager::new(client).await {
                     Ok(manager) => {
-                        tracing::info!("Connected to Redis/Upstash rate limiter at {}", url);
+                        tracing::info!(
+                            "Connected to Redis/Upstash rate limiter at {}",
+                            crate::config::redact_url(url)
+                        );
                         Some(manager)
                     }
                     Err(err) => {
