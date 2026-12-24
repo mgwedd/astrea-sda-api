@@ -43,6 +43,11 @@ pub trait DataProvider: Send + Sync {
     ) -> Result<(), AppError> {
         Ok(())
     }
+    /// Cheapest round trip that proves the backing store answers; drives `GET /ready`.
+    /// The default suits storage that lives in this process.
+    async fn ping(&self) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// In-memory DataProvider fallback for offline testing and fast development.
@@ -373,6 +378,14 @@ impl PostgresDataProvider {
 
 #[async_trait]
 impl DataProvider for PostgresDataProvider {
+    async fn ping(&self) -> Result<(), AppError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| AppError::ServiceUnavailable(format!("PostgreSQL ping failed: {e}")))
+    }
+
     async fn create_satellite(&self, dto: CreateSatelliteDto) -> Result<Satellite, AppError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
@@ -733,6 +746,25 @@ impl SupabaseDataProvider {
 
 #[async_trait]
 impl DataProvider for SupabaseDataProvider {
+    async fn ping(&self) -> Result<(), AppError> {
+        let resp = self
+            .client
+            .from("satellites")
+            .select("id")
+            .limit(1)
+            .execute()
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("Supabase ping failed: {e}")))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(AppError::ServiceUnavailable(format!(
+                "Supabase ping returned {}",
+                resp.status()
+            )))
+        }
+    }
+
     async fn create_satellite(&self, dto: CreateSatelliteDto) -> Result<Satellite, AppError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
