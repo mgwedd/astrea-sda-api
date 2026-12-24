@@ -1,56 +1,112 @@
 use astrea_sda_api::{
-    config::Config, repository::SatelliteRepository, services::pipeline::DiscoveryPipeline,
+    auth::AuthState,
+    build_router,
+    config::{env_bool, ServerConfig},
+    http::shutdown_signal,
+    repository::SatelliteRepository,
+    services::{
+        pipeline::DiscoveryPipeline,
+        ratelimit::{RateLimitConfig, RateLimits},
+    },
 };
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::sync::Arc;
+use tokio::sync::Notify;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "astrea_sda_api=info,tower_http=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+/// Hours between catalogue refreshes from the discovery feed.
+const PIPELINE_INTERVAL_HOURS: u64 = 6;
 
-    let config = Config::from_env()?;
-    let redis_url = std::env::var("REDIS_URL").ok();
-    let repo = SatelliteRepository::new(redis_url.as_deref()).await;
-
-    // Start background CelesTrak discovery pipeline (syncs every 6 hours)
-    let enable_pipeline = std::env::var("ENABLE_DISCOVERY_PIPELINE")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(true);
-
-    if enable_pipeline {
-        tracing::info!(
-            "🚀 Starting automated CelesTrak discovery pipeline background worker (6-hour refresh)"
+/// `RUST_LOG` chooses verbosity, but security events (target `astrea::audit`) are always on.
+/// `LOG_FORMAT=json` emits one JSON object per line for log collectors.
+fn init_logging() -> Result<(), String> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("astrea_sda_api=info,tower_http=info"))
+        .add_directive(
+            "astrea::audit=info"
+                .parse()
+                .map_err(|e| format!("audit log directive: {e}"))?,
         );
-        DiscoveryPipeline::start_background_sync(repo.clone(), 6);
+    let registry = tracing_subscriber::registry().with(filter);
+    match std::env::var("LOG_FORMAT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("" | "text") => registry.with(tracing_subscriber::fmt::layer()).init(),
+        Some("json") => registry
+            .with(tracing_subscriber::fmt::layer().json())
+            .init(),
+        Some(other) => {
+            return Err(format!(
+                "LOG_FORMAT={other:?}: expected \"text\" or \"json\""
+            ))
+        }
     }
+    Ok(())
+}
 
-    let rate_limit_config = astrea_sda_api::services::ratelimit::RateLimitConfig::from_env();
-    let limiter: std::sync::Arc<dyn astrea_sda_api::services::ratelimit::RateLimiter> =
-        astrea_sda_api::services::ratelimit::build_rate_limiter_from_url(
-            rate_limit_config,
-            redis_url.as_deref(),
-        )
-        .await
-        .into();
+/// Every configuration error stops startup here, before the listener is bound.
+async fn run() -> Result<(), String> {
+    let config = ServerConfig::from_env()?;
+    let enable_pipeline = env_bool("ENABLE_DISCOVERY_PIPELINE", true)?;
+    let rate_limit_config = RateLimitConfig::from_env()?;
 
-    // Also loads and checks the signing keys. After the repository, which creates the schema.
-    let auth_state = astrea_sda_api::auth::AuthState::from_env(config.environment).await?;
-    let app = astrea_sda_api::create_router_with_auth_and_limiter(repo, auth_state, limiter);
+    let repo = SatelliteRepository::connect(&config).await?;
+    // After the repository, which creates the schema. Also loads and checks the signing keys.
+    let auth_state = AuthState::from_env(config.environment).await?;
+    let limits = RateLimits::new(rate_limit_config, config.redis_url.as_deref())?;
+    let app = build_router(repo.clone(), auth_state, limits, &config)?;
 
     let addr = config.socket_addr();
-    tracing::info!("🛰️ Astrea SDA API listening on http://{}", addr);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    tracing::info!(
+        environment = ?config.environment,
+        "Astrea SDA API listening on http://{addr}"
+    );
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
+    if enable_pipeline {
+        tracing::info!("Starting the discovery pipeline ({PIPELINE_INTERVAL_HOURS}-hour refresh)");
+        DiscoveryPipeline::start_background_sync(repo, PIPELINE_INTERVAL_HOURS);
+    }
+
+    let stopping = Arc::new(Notify::new());
+    let server = axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown({
+        let stopping = stopping.clone();
+        async move {
+            shutdown_signal().await;
+            tracing::info!("Shutdown requested: no new connections, draining requests in flight");
+            stopping.notify_one();
+        }
+    });
+    let grace = config.shutdown_grace;
+    tokio::select! {
+        result = server => result.map_err(|e| format!("server error: {e}")),
+        () = async { stopping.notified().await; tokio::time::sleep(grace).await } => {
+            tracing::warn!("Requests still in flight after {}s; closing them", grace.as_secs());
+            Ok(())
+        }
+    }
+}
 
-    Ok(())
+#[tokio::main]
+async fn main() -> ExitCode {
+    if let Err(e) = init_logging() {
+        eprintln!("astrea-sda-api: {e}");
+        return ExitCode::FAILURE;
+    }
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("Startup failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

@@ -33,4 +33,4 @@ pub use keys::get_rsa_private_key_pem;
 pub use mtls::{client_cert_policy_layer, ClientCertPolicy, CnfClaim};
 pub use provider::*;
 pub use settings::AuthSettings;
-pub use state::{router, AuthState};
+pub use state::{router, router_with_limits, AuthState};

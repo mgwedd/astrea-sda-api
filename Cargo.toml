@@ -18,7 +18,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs", "set-header", "timeout", "limit", "catch-panic", "request-id"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 thiserror = "1.0"
 reqwest = { version = "0.11", features = ["json"] }
@@ -34,13 +34,12 @@ async-trait = "0.1"
 
 # OpenAPI & Documentation toolchain
 utoipa = { version = "4.2", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "7.0", features = ["axum"] }
+utoipa-swagger-ui = { version = "7.0", features = ["axum", "vendored"] }
 
 # Tiered Cache & Storage dependencies
 moka = { version = "0.12", features = ["future"] }
 redis = { version = "0.24", features = ["tokio-comp", "aio", "connection-manager", "tokio-native-tls-comp"] }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid"] }
-deadpool-redis = "0.14"
 postgrest = "1.6"
 
 [dev-dependencies]

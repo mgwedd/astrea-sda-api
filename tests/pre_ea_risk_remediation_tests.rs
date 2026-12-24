@@ -123,7 +123,7 @@ async fn test_ea_risk_defense_in_depth_public_endpoints_remain_accessible() {
     // Only documentation, OpenAPI schemas, and login/signup are public
     let public_routes = [
         ("/", StatusCode::TEMPORARY_REDIRECT),
-        ("/docs", StatusCode::OK),
+        ("/docs", StatusCode::TEMPORARY_REDIRECT),
         ("/swagger-ui/", StatusCode::OK),
         ("/api-docs/openapi.json", StatusCode::OK),
     ];

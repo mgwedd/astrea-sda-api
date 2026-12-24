@@ -8,7 +8,9 @@ use crate::auth::provider::{
 use crate::auth::settings::AuthSettings;
 use crate::auth::{handlers, keys, password};
 use crate::config::Environment;
+use crate::services::ratelimit::{middleware::rate_limit_layer, RateLimits};
 use axum::http::{header::CACHE_CONTROL, HeaderValue};
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 use axum::Router;
 use std::sync::Arc;
@@ -101,13 +103,24 @@ impl AuthState {
     }
 }
 
-/// `/signup`, `/login`, `/token` and `/me`. No response may be stored by any cache.
+/// `/signup`, `/login`, `/token` and `/me`, without rate limits.
 pub fn router(state: AuthState) -> Router {
+    router_with_limits(state, &RateLimits::disabled())
+}
+
+/// As [`router`]: the endpoints that take credentials are charged to the stricter `auth`
+/// budget, `/me` to the API's. No response may be stored by any cache.
+pub fn router_with_limits(state: AuthState, limits: &RateLimits) -> Router {
     Router::new()
         .route("/signup", post(handlers::signup_handler))
         .route("/login", post(handlers::login_handler))
         .route("/token", post(handlers::token_exchange_handler))
-        .route("/me", get(handlers::me_handler))
+        .route_layer(from_fn_with_state(limits.auth.clone(), rate_limit_layer))
+        .route(
+            "/me",
+            get(handlers::me_handler)
+                .layer(from_fn_with_state(limits.api.clone(), rate_limit_layer)),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             CACHE_CONTROL,
             HeaderValue::from_static("no-store"),

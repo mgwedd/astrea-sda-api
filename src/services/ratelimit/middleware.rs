@@ -1,187 +1,102 @@
-//! Axum middleware layer for rate limiting.
-//!
-//! Extracts a client identity key from the request (IP address, or authenticated
-//! user ID from the `Authorization` header) and runs it through the configured
-//! `RateLimiter`. Returns standard `RateLimit-*` and `Retry-After` headers when active.
+//! Axum middleware: identifies the client, charges its budget, answers 429 when it is spent.
 
-use super::{RateLimitDecision, RateLimiter};
+use super::{RateLimitDecision, RouteLimiter};
 use axum::{
-    body::Body,
-    http::{header, Request, Response, StatusCode},
-    response::IntoResponse,
+    extract::{ConnectInfo, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-/// Extract a rate limit key from the request.
+/// The address a request is charged to.
 ///
-/// If `trust_forwarded_for` is true:
-/// 1. `X-Forwarded-For` header (first IP in the comma-separated chain) — for reverse-proxied deployments.
-/// 2. Connected peer address (`X-Real-IP`) — direct connections / nginx proxy.
-/// 3. Direct connection / peer IP from socket extensions (`ConnectInfo<SocketAddr>` or `SocketAddr`).
-/// 4. Fallback to `"anonymous"`.
-///
-/// If `trust_forwarded_for` is false (default):
-/// Client-supplied proxy headers (`X-Forwarded-For`, `X-Real-IP`) are untrusted and ignored
-/// to prevent rate limit evasion through header spoofing.
-/// 1. Direct connection / peer IP from socket extensions (`ConnectInfo<SocketAddr>` or `SocketAddr`).
-/// 2. Fallback to `"anonymous"`.
-pub fn extract_client_key(req: &Request<Body>, trust_forwarded_for: bool) -> String {
-    if trust_forwarded_for {
-        // Check X-Forwarded-For first (common in production behind a load balancer)
-        if let Some(forwarded) = req.headers().get("x-forwarded-for") {
-            if let Ok(val) = forwarded.to_str() {
-                if let Some(first_ip) = val.split(',').next() {
-                    let ip = first_ip.trim();
-                    if !ip.is_empty() {
-                        return ip.to_string();
-                    }
-                }
-            }
-        }
-
-        // Check X-Real-IP (nginx convention)
-        if let Some(real_ip) = req.headers().get("x-real-ip") {
-            if let Ok(val) = real_ip.to_str() {
-                let ip = val.trim();
-                if !ip.is_empty() {
-                    return ip.to_string();
-                }
-            }
-        }
-    }
-
-    // Safely fall back to peer address from direct connection info
-    if let Some(connect_info) = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    {
-        return connect_info.0.ip().to_string();
-    }
-    if let Some(addr) = req.extensions().get::<std::net::SocketAddr>() {
-        return addr.ip().to_string();
-    }
-
-    "anonymous".to_string()
+/// Each trusted proxy appends the address it received the connection from to `X-Forwarded-For`,
+/// so with `trusted_proxy_hops` proxies the client is that many entries from the right. Entries
+/// further left are whatever the client sent and are never read. If the entry is missing or not
+/// an address, the request is charged to the socket peer.
+pub fn client_address(headers: &HeaderMap, peer: IpAddr, trusted_proxy_hops: usize) -> IpAddr {
+    rate_limit_unit(forwarded_client(headers, trusted_proxy_hops).unwrap_or(peer))
 }
 
-/// Build the rate-limited response with standard headers.
-pub fn apply_rate_limit_headers(
-    decision: &RateLimitDecision,
-    algorithm: &str,
-    mut response: Response<Body>,
-) -> Response<Body> {
-    let headers = response.headers_mut();
+fn forwarded_client(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr> {
+    let from_right = trusted_proxy_hops.checked_sub(1)?;
+    // Repeated headers are one list in order. Split as bytes: a client could otherwise make the
+    // whole value unreadable with one non-ASCII byte and be charged as the proxy.
+    let entry = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.as_bytes().rsplit(|&b| b == b','))
+        .nth(from_right)?;
+    let entry = std::str::from_utf8(entry).ok()?.trim();
+    // Some load balancers append `address:port`.
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<SocketAddr>().map(|a| a.ip()))
+        .ok()
+}
 
-    // Standard rate limit headers (IETF draft-ietf-httpapi-ratelimit-headers)
-    headers.insert(
-        "RateLimit-Limit",
-        decision.limit.to_string().parse().unwrap(),
-    );
-    headers.insert(
-        "RateLimit-Remaining",
-        decision.remaining.to_string().parse().unwrap(),
-    );
-    headers.insert("X-RateLimit-Algorithm", algorithm.parse().unwrap());
-
-    if let Some(retry_after) = decision.retry_after {
-        headers.insert(
-            header::RETRY_AFTER,
-            retry_after.as_secs().to_string().parse().unwrap(),
-        );
+/// IPv6 hosts are given a whole /64 and can use any address in it, so the /64 is the client.
+fn rate_limit_unit(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        v4 => v4,
     }
+}
 
+/// Charges each request to the client's budget in `limiter`.
+pub async fn rate_limit_layer(
+    State(limiter): State<RouteLimiter>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(limiter) = limiter else {
+        return next.run(req).await;
+    };
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        // Only possible if the server is started without connect info. Refusing is the one
+        // answer that neither lifts the limit nor charges every client to one budget.
+        tracing::error!(
+            "rate limiter: no peer address; serve with into_make_service_with_connect_info"
+        );
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, None);
+    };
+
+    let client = client_address(req.headers(), peer.ip(), limiter.trusted_proxy_hops);
+    let decision = limiter.check(client).await;
+    let mut response = if decision.allowed {
+        next.run(req).await
+    } else {
+        tracing::debug!(%client, "rate limit exceeded");
+        error_response(StatusCode::TOO_MANY_REQUESTS, decision.retry_after)
+    };
+    set_headers(
+        &decision,
+        limiter.policy().algorithm_name(),
+        response.headers_mut(),
+    );
     response
 }
 
-/// Check the rate limit and either return `Ok(decision)` for allowed requests
-/// or `Err(response)` for denied requests (HTTP 429).
-#[allow(clippy::result_large_err)]
-pub async fn check_rate_limit(
-    limiter: &Arc<dyn RateLimiter>,
-    client_key: &str,
-) -> Result<RateLimitDecision, Response<Body>> {
-    if !limiter.is_enabled() {
-        return Ok(RateLimitDecision {
-            allowed: true,
-            remaining: u64::MAX,
-            limit: 0,
-            retry_after: None,
-        });
+fn error_response(status: StatusCode, retry_after: Option<std::time::Duration>) -> Response {
+    let mut body = json!({
+        "error": status.canonical_reason(),
+        "status": status.as_u16(),
+    });
+    if let Some(wait) = retry_after {
+        body["retryAfter"] = wait.as_secs().into();
     }
-
-    match limiter.check(client_key).await {
-        Ok(decision) if decision.allowed => Ok(decision),
-        Ok(decision) => {
-            // Rate limited: 429 Too Many Requests
-            let retry_secs = decision.retry_after.map(|d| d.as_secs()).unwrap_or(60);
-
-            let body = Json(json!({
-                "error": "Too Many Requests",
-                "status": 429,
-                "retryAfter": retry_secs
-            }));
-
-            let response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
-            let response = apply_rate_limit_headers(&decision, limiter.algorithm_name(), response);
-            Err(response)
-        }
-        Err(err) => {
-            // Redis down: fail open (allow request) but log the error
-            tracing::warn!("Rate limiter error (failing open): {}", err);
-            Ok(RateLimitDecision {
-                allowed: true,
-                remaining: 0,
-                limit: 0,
-                retry_after: None,
-            })
-        }
-    }
+    (status, Json(body)).into_response()
 }
 
-/// Convenience: apply rate limit headers to an already-allowed response.
-pub fn stamp_headers(
-    decision: &RateLimitDecision,
-    limiter: &dyn RateLimiter,
-    response: Response<Body>,
-) -> Response<Body> {
-    if !limiter.is_enabled() {
-        return response;
-    }
-    apply_rate_limit_headers(decision, limiter.algorithm_name(), response)
-}
-
-/// Axum middleware layer for rate limiting requests using an `Arc<dyn RateLimiter>`.
-pub async fn rate_limit_layer(
-    axum::extract::State(limiter): axum::extract::State<Arc<dyn RateLimiter>>,
-    req: Request<Body>,
-    next: axum::middleware::Next,
-) -> Response<Body> {
-    if !limiter.is_enabled() {
-        return next.run(req).await;
-    }
-
-    let client_key = extract_client_key(&req, limiter.trust_forwarded_for());
-    match limiter.check(&client_key).await {
-        Ok(decision) => {
-            if !decision.allowed {
-                let retry_secs = decision.retry_after.map(|d| d.as_secs()).unwrap_or(60);
-                let body = Json(json!({
-                    "error": "Too Many Requests",
-                    "status": 429,
-                    "retryAfter": retry_secs
-                }));
-                let response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
-                apply_rate_limit_headers(&decision, limiter.algorithm_name(), response)
-            } else {
-                let response = next.run(req).await;
-                apply_rate_limit_headers(&decision, limiter.algorithm_name(), response)
-            }
-        }
-        Err(err) => {
-            tracing::warn!("Rate limiter error (failing open): {}", err);
-            next.run(req).await
-        }
+fn set_headers(decision: &RateLimitDecision, algorithm: &'static str, headers: &mut HeaderMap) {
+    headers.insert("ratelimit-limit", decision.limit.into());
+    headers.insert("ratelimit-remaining", decision.remaining.into());
+    headers.insert("x-ratelimit-algorithm", HeaderValue::from_static(algorithm));
+    if let Some(wait) = decision.retry_after {
+        headers.insert(header::RETRY_AFTER, wait.as_secs().into());
     }
 }

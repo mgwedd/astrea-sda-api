@@ -88,7 +88,7 @@ pub struct ServerConfig {
     pub compute_job_quota: RoleQuota,
     pub redis_url: Option<String>,
     pub cors: CorsPolicy,
-    /// Upper bound on how long any one request may run before the server answers 408.
+    /// Upper bound on how long any one request may run before the server answers 504.
     pub request_timeout: Duration,
     /// Largest request body accepted, in bytes.
     pub max_body_bytes: usize,
