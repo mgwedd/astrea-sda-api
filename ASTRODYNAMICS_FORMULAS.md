@@ -49,7 +49,7 @@ This document provides the formal mathematical foundations, coordinate frame tra
    - [9.1 SGP4 Ballistic Drag Parameter ($B^*$) Physics](#91-sgp4-ballistic-drag-parameter-b-physics)
    - [9.2 Secular Orbit Decay & Energy Loss Rate](#92-secular-orbit-decay--energy-loss-rate)
    - [9.3 King-Hele Analytical Lifetime Approximations](#93-king-hele-analytical-lifetime-approximations)
-   - [9.4 NASA/NORAD Re-entry Risk Regimes](#94-nasanorad-re-entry-risk-regimes)
+   - [9.4 Perigee-Altitude Risk Regimes](#94-perigee-altitude-risk-regimes)
 10. [Conjunction Assessment & Foster Collision Probability ($P_c$)](#10-conjunction-assessment--foster-collision-probability-p_c)
     - [10.1 Conjunction Screening & Time of Closest Approach (TCA)](#101-conjunction-screening--time-of-closest-approach-tca)
     - [10.2 Encounter Plane (B-Plane) Coordinates](#102-encounter-plane-b-plane-coordinates)
@@ -924,7 +924,7 @@ $$
 B^* = \frac{1}{2} \frac{\rho_0 C_D A}{m} R_E
 $$
 
-where $\rho_0 = 0.1570 \times 10^{-6}\text{ kg/m}^2/\text{Earth radii}$, $C_D$ is the aerodynamic drag coefficient, $A$ is cross-sectional area, and $m$ is satellite mass.
+where $\rho_0 = 2.461 \times 10^{-8}\text{ kg/m}^3$ (equivalently $\rho_0 R_E = 0.1570\text{ kg/m}^2$ per Earth radius, so $B^*$ is in inverse Earth radii once $R_E$ is absorbed into $\rho_0$), $C_D$ is the aerodynamic drag coefficient, $A$ is cross-sectional area, and $m$ is satellite mass.
 
 ### 9.2 Secular Orbit Decay & Energy Loss Rate
 **Semi-major axis.** The TLE mean motion is a Kozai mean motion (periodic $J_2$ terms removed), so Kepler's third law $a = (\mu_{\oplus}/n^2)^{1/3}$ must **not** be applied to it. The mean semi-major axis $a''_0$ is recovered with the SGP4 initialization procedure of §11.2.
@@ -948,16 +948,24 @@ $$
 
 where $H$ is the atmospheric density scale height ($H \sim 5\text{--}8\text{ km}$ at 150–300 km). The TLE-derived form $L \approx H n / (2\dot{n} a)$ is withdrawn: $\dot{n}$ is a fit artifact (§11.1) and the correct relation from $n^2 a^3 = \mu_\oplus$ is $\dot{a} = -\tfrac{2}{3} a \dot{n}/n$.
 
-### 9.4 NASA/NORAD Re-entry Risk Regimes
-The decay risk score $S_{\text{risk}} \in [0, 100]$ and the regime are evaluated from perigee altitude (no $B^*$ dependence). The decay-watch scan (`/decay-watch`) selects objects by perigee altitude $\le$ `max_perigee_km` only (default 300 km); there is no $B^*$ filter. Scores below 100 km perigee are clamped to 100. The API reports no point lifetime estimate (`orbitalLifetimeDaysEstimate` is omitted) because a TLE alone contains no physical ballistic coefficient (§9.2); the lifetime column is the regime's nominal range $h_p = a(1 - e) - R_E$:
+### 9.4 Perigee-Altitude Risk Regimes
+The decay risk score $S_{\text{risk}} \in [0, 100]$ and the regime are ordinal rankings of perigee altitude $h_p = a(1 - e) - R_E$ (no $B^*$ dependence). They are not lifetime predictions, and neither the status text nor any field states a lifetime (`orbitalLifetimeDaysEstimate` is omitted), because a TLE alone contains no physical ballistic coefficient (§9.2). A non-finite $h_p$ is an error.
 
-| Perigee Altitude ($h_p$) | Status / Regime | Estimated Lifetime | Operational Risk Score ($S$) |
-|---|---|---|---|
-| $h_p < 150\text{ km}$ | **Critical Re-entry Imminent** | $< 48\text{ hours}$ | $100 - (h_p - 100) \cdot 0.1$ |
-| $150 \le h_p < 200\text{ km}$ | **High Risk / Imminent Re-entry** | $< 2\text{ weeks}$ | $85 + (200 - h_p) \cdot 0.3$ |
-| $200 \le h_p < 300\text{ km}$ | **Moderate Risk / Active Decay** | $2\text{ weeks -- }6\text{ months}$ | $50 + (300 - h_p) \cdot 0.35$ |
-| $300 \le h_p < 500\text{ km}$ | **Low Risk / Long-Term LEO Decay** | $6\text{ months -- }10\text{ years}$ | $10 + (500 - h_p) \cdot 0.2$ |
-| $h_p \ge 500\text{ km}$ | **Stable Orbit / Negligible Drag** | $> 25\text{ years}$ | $\max(0, (600 - h_p) \cdot 0.05)$ |
+The score is linear between these knots and constant outside them, so it is continuous and never decreases as perigee drops:
+
+| $h_p$ (km) | $\le 100$ | 200 | 300 | 500 | $\ge 600$ |
+|---|---|---|---|---|---|
+| $S_{\text{risk}}$ | 100 | 85 | 50 | 10 | 0 |
+
+| Perigee Altitude ($h_p$) | Status |
+|---|---|
+| $h_p < 150\text{ km}$ | Critical (perigee below 150 km) |
+| $150 \le h_p < 200\text{ km}$ | High (perigee 150-200 km) |
+| $200 \le h_p < 300\text{ km}$ | Moderate (perigee 200-300 km) |
+| $300 \le h_p < 500\text{ km}$ | Low (perigee 300-500 km) |
+| $h_p \ge 500\text{ km}$ | Minimal (perigee 500 km or higher) |
+
+The decay-watch scan (`/decay-watch`) selects objects with $h_p \le$ `max_perigee_km` (default 300 km) and orders them by ascending $h_p$. `decayingSatellitesFound` counts every match before `limit` is applied; objects whose TLE cannot be used are listed in `skipped`.
 
 ---
 
@@ -970,11 +978,25 @@ $$
 d(t) = \|\vec{r}_2(t) - \vec{r}_1(t)\|
 $$
 
-Local minima are refined to 1-second accuracy. At TCA, the line-of-sight velocity is zero:
+Both states are SGP4 TEME states at the same instant. Every local minimum of $d$ within the threshold is reported, so one pair can appear several times. At a minimum the range rate is zero:
 
 $$
-\dot{d}(t_{\text{TCA}}) = 0 \iff (\vec{r}_2 - \vec{r}_1) \cdot (\vec{v}_2 - \vec{v}_1) = 0
+\dot{d}(t_{\text{TCA}}) = 0 \iff f(t) = \Delta\vec{r} \cdot \Delta\vec{v} = 0
 $$
+
+**Bracketing.** $f$ is evaluated on a 60 s grid. A change from $f < 0$ (closing) to $f \ge 0$ (opening) brackets one minimum; two minima of the same pair less than 60 s apart could be merged. If the pair is already opening at the start, or still closing at the end, of the interval, that endpoint is reported when it is within the threshold.
+
+**Refinement.** Neglecting relative acceleration, $f'(t) \approx \|\Delta\vec{v}\|^2$, giving the iteration
+
+$$
+t_{k+1} = t_k - \frac{\Delta\vec{r}(t_k) \cdot \Delta\vec{v}(t_k)}{\|\Delta\vec{v}(t_k)\|^2}
+$$
+
+It is kept inside the bracket, with a bisection every fourth step for slow relative drift, and stops when the step is below $1\ \mu\text{s}$ (at most 80 steps). `tests/screening_tests.rs` compares it with a brute-force 1 ms scan at 15 km/s closing speed (agreement within 1 m).
+
+**Prefilter.** Since $d \ge \big|\|\vec{r}_1\| - \|\vec{r}_2\|\big|$, a pair is skipped for a 2 h block when its radial shells $[r_{\min}, r_{\max}]$, taken from the propagated samples, are further apart than the threshold plus 9 km. The margin covers extrema between samples: for a bound orbit $|\ddot{r}| \le \mu/r^2 \le g$, so a radius departs from its samples by at most $g (60\text{ s})^2 / 8 = 4.4\text{ km}$ per object. Grid points are also skipped while $d$ exceeds the threshold by more than $22.4\text{ km/s}$ (twice surface escape speed) times the elapsed time.
+
+**Completeness.** Objects that cannot be parsed or never propagate are listed in `skipped`; other failed object-instants are counted in `droppedSamples`. If either is non-empty `isComplete` is false and an empty result is not evidence of safety. Two records with one NORAD number are the same object and are not paired. The overhead and decay-watch scans list their `skipped` objects in the same way; relative motion counts `droppedSamples`.
 
 ### 10.2 Encounter Plane (B-Plane) Coordinates
 Let $\vec{v}_{\text{rel}} = \vec{v}_2 - \vec{v}_1$ and $\vec{\rho} = \vec{r}_2 - \vec{r}_1$ at TCA.
@@ -1245,7 +1267,7 @@ Presentation encoding of the ECEF states from Section 2.3; no new physics. Imple
 - **Frame:** every `position` sets `referenceFrame: "FIXED"` explicitly. Samples are the Section 2.3 ECEF vectors converted to metres: $[t_i,\ 1000\,x_i,\ 1000\,y_i,\ 1000\,z_i]$, with $t_i$ in seconds from the property's `epoch` (the first sample).
 - **Interpolation:** every `position` sets `interpolationAlgorithm: "LAGRANGE"`, `interpolationDegree: 5`. Cesium's default is `LINEAR`, degree 1.
 - **Clock:** the `document` packet carries a `clock` spanning the sampled interval.
-- **Passes:** `/passes?format=czml` re-propagates each pass over $[t_{AOS}, t_{LOS}]$ at 30 s and appends the exact LOS instant, giving one entity per pass.
+- **Passes:** `/passes?format=czml` re-propagates each pass over $[t_{AOS}, t_{LOS}]$ at 30 s and appends the exact LOS instant, giving one entity per pass. The step is widened to span / 1998 for passes longer than 16.65 h (GEO, HEO), so a pass never exceeds 2000 samples; a 14-day pass uses 606 s, which only objects slow enough to stay in view that long require.
 
 ### 13.2 Why not the default
 Interpolation error against 1 s samples of the same ephemeris (interior samples, max position error; measured once, throwaway test, one real LEO TLE (e = 0.058) and one synthetic Molniya-like TLE, 2 h window):
@@ -1280,7 +1302,8 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
   - `ellipsoid(radii_km, rgba, fill, outline)`: 3D ellipsoidal volume specified by Cartesian semi-axes $[a, b, c]$ in metres.
   - `cylinder(length_km, top_radius_km, bottom_radius_km, rgba)`: 3D cylinder/cone volume for sensor FOV coverage geometry.
 - **Conjunction Layer (`conjunction`)**:
-  - Pairwise screening between primary and secondary satellites over $[t_{start}, t_{end}]$.
+  - Pairwise screening (§10.1) between primary and secondary satellites over $[t_{start}, t_{end}]$, one encounter set per local minimum.
+  - A status packet, never the word "safe", replaces or accompanies the geometry: "No conjunction within $x$ km predicted from TLEs" only when screening was complete; "Incomplete screening" when any sample failed (also counted in `droppedSamples`); "Not screened" when both ids are the same catalogue object. A satellite that cannot be screened at all is an error.
   - At Time of Closest Approach (TCA):
     - Marker (`point` + `label`) at primary satellite position $\vec{r}_p(t_{TCA})$.
     - Miss distance link (`polyline`) directly connecting $\vec{r}_p(t_{TCA})$ and $\vec{r}_s(t_{TCA})$.

@@ -64,6 +64,18 @@ pub struct GroundPositionQuery {
 pub struct OverheadResponse {
     pub satellite: Satellite,
     pub elevation: f64,
+    /// Catalogue objects that could not be evaluated; one of them may be higher
+    pub skipped: Vec<SkippedObject>,
+}
+
+/// A satellite that a catalogue scan could not evaluate (unusable TLE or failed propagation).
+/// Its absence from the results says nothing about it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedObject {
+    pub satellite_id: Uuid,
+    pub satellite_name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -182,7 +194,15 @@ pub struct ConjunctionSearchResponse {
     pub search_duration_hours: i64,
     pub max_distance_km: f64,
     pub conjunctions_found: usize,
+    /// Every local separation minimum within the threshold, closest first
     pub results: Vec<ConjunctionMatch>,
+    /// False when `skipped` or `droppedSamples` is non-empty: absence of a conjunction is then
+    /// not evidence of safety
+    pub is_complete: bool,
+    /// Objects that were not screened at all
+    pub skipped: Vec<SkippedObject>,
+    /// Object-instants on the 60 s screening grid that SGP4 could not produce
+    pub dropped_samples: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -266,6 +286,8 @@ pub struct RelativeMotionResponse {
     pub rpo_regime: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trajectory: Option<Vec<RelativeMotionPoint>>,
+    /// Requested trajectory instants SGP4 could not produce (omitted from `trajectory`)
+    pub dropped_samples: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -323,9 +345,12 @@ pub struct SatelliteDecayRiskResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DecayWatchResponse {
     pub scanned_satellites_count: usize,
+    /// All objects at or below the threshold, including those beyond `limit`
     pub decaying_satellites_found: usize,
     pub threshold_perigee_km: f64,
     pub objects: Vec<SatelliteDecayRiskResponse>,
+    /// Objects that could not be assessed
+    pub skipped: Vec<SkippedObject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

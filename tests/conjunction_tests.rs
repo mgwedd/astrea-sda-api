@@ -34,7 +34,8 @@ fn test_find_conjunctions_between_satellites() {
 
     let satellites = vec![sat_a, sat_b];
     let start_time = Utc.with_ymd_and_hms(2021, 8, 27, 11, 30, 0).unwrap();
-    let response: ConjunctionSearchResponse = find_conjunctions(&satellites, start_time, 100.0, 1);
+    let response: ConjunctionSearchResponse =
+        find_conjunctions(&satellites, start_time, 100.0, 1).unwrap();
 
     assert_eq!(response.max_distance_km, 100.0);
     assert_eq!(response.search_duration_hours, 1);

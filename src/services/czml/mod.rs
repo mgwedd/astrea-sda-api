@@ -8,7 +8,8 @@ use crate::models::{
     GroundTrackPoint, LightingState, Satellite, SatellitePass, SceneLayer, SceneRequest,
 };
 use crate::services::astrodynamics::{
-    calculate_local_sidereal_time, ecf_to_eci, get_satellite_lighting_state,
+    calculate_local_sidereal_time, ecf_to_eci, find_conjunctions, get_satellite_lighting_state,
+    is_same_catalogue_object,
 };
 use crate::services::ephemeris::{Ephemeris, Samples};
 use chrono::{DateTime, Utc};
@@ -293,66 +294,90 @@ pub fn compose_scene(
                 let duration_hours = ((end - start).num_seconds() as f64 / 3600.0)
                     .ceil()
                     .max(1.0) as i64;
-                let c_res = crate::services::astrodynamics::find_conjunctions(
+                let base_label = label.as_deref().unwrap_or("Conjunction");
+                let status = |text: String| {
+                    json!({
+                        "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-status"),
+                        "name": format!("{base_label} - {text}"),
+                        "availability": packet::availability(start, end),
+                    })
+                };
+                if is_same_catalogue_object(primary, secondary) {
+                    doc.push(status(
+                        "Not screened (both ids are the same object)".to_string(),
+                    ));
+                    continue;
+                }
+                let mut c_res = find_conjunctions(
                     &[primary.clone(), secondary.clone()],
                     start,
                     max_dist,
                     duration_hours,
-                );
+                )?;
+                // Screening runs in whole hours; keep to the scene's own window.
+                let screened = c_res.results.len();
+                c_res.results.retain(|m| m.closest_approach_time <= end);
+                let after_end = screened > c_res.results.len();
+                if let Some(s) = c_res.skipped.first() {
+                    return Err(AppError::Sgp4Error(format!(
+                        "{} could not be screened: {}",
+                        s.satellite_name, s.reason
+                    )));
+                }
+                dropped_total += c_res.dropped_samples;
 
                 let eph_p = Ephemeris::from_satellite(primary)?;
                 let eph_s = Ephemeris::from_satellite(secondary)?;
 
                 for (idx, m) in c_res.results.iter().enumerate() {
-                    let pt_p = eph_p.at(m.closest_approach_time);
-                    let pt_s = eph_s.at(m.closest_approach_time);
-                    if let (Ok(p_p), Ok(p_s)) = (pt_p, pt_s) {
-                        let base_label = label.as_deref().unwrap_or("Conjunction");
-                        // Marker (point + label) at TCA
-                        doc.push(json!({
-                            "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-tca-{idx}"),
-                            "name": format!("{base_label} - TCA ({:.2} km)", m.min_distance_km),
-                            "availability": packet::availability(start, end),
-                            "position": packet::fixed_position(p_p.position_ecf_km),
-                            "point": packet::point(8.0, [255, 50, 50, 255]),
-                            "label": packet::label(
-                                &format!("TCA: {:.2} km @ {}", m.min_distance_km, m.closest_approach_time.format("%H:%M:%S")),
-                                None,
-                                [255, 200, 200, 255],
-                            ),
-                        }));
+                    let p_p = eph_p.at(m.closest_approach_time)?;
+                    let p_s = eph_s.at(m.closest_approach_time)?;
+                    // Marker (point + label) at TCA
+                    doc.push(json!({
+                        "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-tca-{idx}"),
+                        "name": format!("{base_label} - TCA ({:.2} km)", m.min_distance_km),
+                        "availability": packet::availability(start, end),
+                        "position": packet::fixed_position(p_p.position_ecf_km),
+                        "point": packet::point(8.0, [255, 50, 50, 255]),
+                        "label": packet::label(
+                            &format!("TCA: {:.2} km @ {}", m.min_distance_km, m.closest_approach_time.format("%H:%M:%S")),
+                            None,
+                            [255, 200, 200, 255],
+                        ),
+                    }));
 
-                        // Polyline link between primary and secondary at TCA
-                        doc.push(json!({
-                            "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-link-{idx}"),
-                            "name": format!("{base_label} - Miss Distance Vector ({:.2} km)", m.min_distance_km),
-                            "availability": packet::availability(start, end),
-                            "polyline": packet::polyline(&[p_p.position_ecf_km, p_s.position_ecf_km], [255, 255, 0, 255], 2.0),
-                        }));
+                    // Polyline link between primary and secondary at TCA
+                    doc.push(json!({
+                        "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-link-{idx}"),
+                        "name": format!("{base_label} - Miss Distance Vector ({:.2} km)", m.min_distance_km),
+                        "availability": packet::availability(start, end),
+                        "polyline": packet::polyline(&[p_p.position_ecf_km, p_s.position_ecf_km], [255, 255, 0, 255], 2.0),
+                    }));
 
-                        // Ellipsoid collision keep-out volume at TCA
-                        let radius_km = m.min_distance_km.max(1.0);
-                        doc.push(json!({
-                            "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-volume-{idx}"),
-                            "name": format!("{base_label} - Keep-Out Volume ({:.2} km)", radius_km),
-                            "availability": packet::availability(start, end),
-                            "position": packet::fixed_position(p_p.position_ecf_km),
-                            "ellipsoid": packet::ellipsoid([radius_km, radius_km, radius_km], [255, 0, 0, 80], true, true),
-                        }));
-                    }
+                    // Ellipsoid collision keep-out volume at TCA
+                    let radius_km = m.min_distance_km.max(1.0);
+                    doc.push(json!({
+                        "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-volume-{idx}"),
+                        "name": format!("{base_label} - Keep-Out Volume ({:.2} km)", radius_km),
+                        "availability": packet::availability(start, end),
+                        "position": packet::fixed_position(p_p.position_ecf_km),
+                        "ellipsoid": packet::ellipsoid([radius_km, radius_km, radius_km], [255, 0, 0, 80], true, true),
+                    }));
                 }
 
-                if c_res.results.is_empty() {
-                    let display_name = format!(
-                        "{} - Safe (No conjunction within {:.1} km)",
-                        label.as_deref().unwrap_or("Conjunction"),
-                        max_dist
-                    );
-                    doc.push(json!({
-                        "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-safe"),
-                        "name": display_name,
-                        "availability": packet::availability(start, end),
-                    }));
+                if !c_res.is_complete {
+                    doc.push(status(format!(
+                        "Incomplete screening ({} samples failed)",
+                        c_res.dropped_samples
+                    )));
+                } else if after_end && c_res.results.is_empty() {
+                    doc.push(status(
+                        "Closest approach is after the end of the scene".to_string(),
+                    ));
+                } else if c_res.results.is_empty() {
+                    doc.push(status(format!(
+                        "No conjunction within {max_dist:.1} km predicted from TLEs"
+                    )));
                 }
             }
             SceneLayer::Illumination {
@@ -436,6 +461,8 @@ pub fn compose_scene(
                     duration_mins,
                     step_seconds,
                 )?;
+
+                dropped_total += rel_res.dropped_samples;
 
                 let eph_p = Ephemeris::from_satellite(primary)?;
                 let eph_t = Ephemeris::from_satellite(target)?;

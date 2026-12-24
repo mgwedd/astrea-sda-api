@@ -415,19 +415,19 @@ async fn test_scene_conjunction_layer() {
     // Root document packet
     assert_eq!(czml[0]["id"], "document");
 
-    // Check for either a TCA encounter set (marker, link, volume) or safe status
+    // Check for either a TCA encounter set (marker, link, volume) or the screening status
     let has_tca = czml.iter().any(|p| {
         p["id"]
             .as_str()
             .is_some_and(|id| id.contains("-tca-") && p.get("point").is_some())
     });
-    let has_safe = czml
+    let has_status = czml
         .iter()
-        .any(|p| p["id"].as_str().is_some_and(|id| id.contains("-safe")));
+        .any(|p| p["id"].as_str().is_some_and(|id| id.contains("-status")));
 
     assert!(
-        has_tca || has_safe,
-        "CZML must contain either TCA conjunction geometry or a safe indicator packet"
+        has_tca || has_status,
+        "CZML must contain either TCA conjunction geometry or a screening status packet"
     );
 
     if has_tca {

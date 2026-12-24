@@ -1,6 +1,7 @@
 //! Physics audit proof tests. Reference values come from Skyfield 1.x (SGP4 + WGS-84 + DE421)
 //! or from closed-form identities, never from this crate's own code.
 use astrea_sda_api::{
+    error::AppError,
     models::{LightingState, Satellite, Tle},
     services::astrodynamics::*,
 };
@@ -210,7 +211,7 @@ fn a13_overhead_never_returns_satellite_below_horizon() {
     // Observer at the antipode of the sub-satellite point: satellite elevation ~ -90 deg.
     let r = find_overhead_satellite(&[atlas()], -SUB_LAT, SUB_LON - 180.0, 0.0, t0());
     assert!(
-        r.is_none(),
+        matches!(r, Err(AppError::NotFound)),
         "below-horizon satellite reported overhead: {:?}",
         r.map(|o| o.elevation)
     );
@@ -234,7 +235,7 @@ fn a15_conjunction_not_missed_by_coarse_sampling() {
     // epoch + 2 s. Start 30 s before epoch so the 1-minute grid straddles the TCA.
     let start = Utc.with_ymd_and_hms(2021, 8, 27, 11, 59, 30).unwrap();
     let (a, b) = crossing_pair();
-    let res = find_conjunctions(&[a, b], start, 5.0, 1);
+    let res = find_conjunctions(&[a, b], start, 5.0, 1).unwrap();
     assert_eq!(
         res.conjunctions_found, 1,
         "1.58 km miss not reported at 5 km threshold"
@@ -320,6 +321,6 @@ fn a20_same_catalogue_object_is_not_a_conjunction() {
     let (a, _) = crossing_pair();
     let mut dup = a.clone();
     dup.id = Uuid::new_v4();
-    let res = find_conjunctions(&[a, dup], t0(), 10.0, 1);
+    let res = find_conjunctions(&[a, dup], t0(), 10.0, 1).unwrap();
     assert_eq!(res.conjunctions_found, 0);
 }

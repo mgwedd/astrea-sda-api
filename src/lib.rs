@@ -116,6 +116,7 @@ impl Modify for SecurityAddon {
             models::TransitTarget,
             models::ConjunctionSearchResponse,
             models::ConjunctionMatch,
+            models::SkippedObject,
             models::SatelliteSummary,
             models::CoordinateFrame,
             models::CartesianState,

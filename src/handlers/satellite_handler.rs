@@ -486,7 +486,7 @@ pub async fn get_overhead(
                         alt,
                         time,
                     )
-                    .ok_or_else(|| "No satellite overhead found".to_string())
+                    .map_err(|e| e.to_string())
                 })
                 .await?;
 
@@ -787,12 +787,13 @@ pub async fn search_conjunctions(
         .get_or_insert_with(&cache_key, || async move {
             let conjunction_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, String>(astrodynamics::find_conjunctions(
+                    astrodynamics::find_conjunctions(
                         &satellites,
                         start_time,
                         max_distance_km,
                         duration_hours,
-                    ))
+                    )
+                    .map_err(|e| e.to_string())
                 })
                 .await?;
 
@@ -1396,11 +1397,8 @@ pub async fn get_decay_watch(
         .get_or_insert_with(&cache_key, || async move {
             let watch_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, String>(astrodynamics::scan_decay_watch(
-                        &satellites,
-                        max_perigee,
-                        limit,
-                    ))
+                    astrodynamics::scan_decay_watch(&satellites, max_perigee, limit)
+                        .map_err(|e| e.to_string())
                 })
                 .await?;
 

@@ -159,7 +159,7 @@ fn test_decay_risk_and_decay_watch() {
     let iss_risk: SatelliteDecayRiskResponse =
         calculate_decay_risk(&iss).expect("ISS decay calculation failed");
     assert!(iss_risk.perigee_altitude_km > 380.0);
-    assert_eq!(iss_risk.decay_status, "Low Risk / Long-Term LEO Decay");
+    assert_eq!(iss_risk.decay_status, "Low (perigee 300-500 km)");
 
     let debris_risk: SatelliteDecayRiskResponse =
         calculate_decay_risk(&debris).expect("Debris decay calculation failed");
@@ -168,7 +168,7 @@ fn test_decay_risk_and_decay_watch() {
     assert!(debris_risk.reentry_risk_score > 80.0);
 
     let catalog = vec![iss, debris];
-    let watch: DecayWatchResponse = scan_decay_watch(&catalog, 300.0, 10);
+    let watch: DecayWatchResponse = scan_decay_watch(&catalog, 300.0, 10).unwrap();
     assert_eq!(watch.decaying_satellites_found, 1);
     assert_eq!(watch.objects[0].satellite_name, "DECAYING DEBRIS");
 }
@@ -186,6 +186,21 @@ fn test_foster_collision_probability() {
     let far = calculate_foster_collision_probability(10.0, 10.0, 10.0, 50.0, 50.0, 0.0).unwrap();
     assert!(far.collision_probability < 1e-10);
     assert_eq!(far.risk_category, "Negligible (Pc < 1e-7)");
+}
+
+// The score must never drop as perigee drops, nor jump at a regime boundary (it used to step from
+// 95 up to 100 on climbing through 150 km), and no status may claim a lifetime.
+#[test]
+fn decay_score_is_continuous_and_monotonic() {
+    use astrea_sda_api::services::astrodynamics::decay_risk_score;
+    let mut prev = decay_risk_score(0.0);
+    assert_eq!(prev, 100.0);
+    for i in 1..=7000 {
+        let s = decay_risk_score(f64::from(i) * 0.1);
+        assert!(s <= prev && prev - s < 0.05, "{i}: {prev} -> {s}");
+        prev = s;
+    }
+    assert_eq!(prev, 0.0);
 }
 
 // Oracle: isotropic direct hit has the exact closed form 1 - exp(-R^2 / 2 sigma^2).
