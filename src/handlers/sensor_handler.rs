@@ -220,5 +220,6 @@ pub async fn evaluate_sensor_passes_handler(
         total_passes,
         passes,
         handovers: Vec::new(),
+        skipped: Vec::new(),
     }))
 }

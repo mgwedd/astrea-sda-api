@@ -11,12 +11,16 @@ This document provides the formal mathematical foundations, coordinate frame tra
 ## Table of Contents
 
 1. [Fundamental Physical Constants & Standards](#1-fundamental-physical-constants--standards)
+   - [1.1 SGP4 Propagation Contract](#11-sgp4-propagation-contract)
 2. [Time Systems & Geodetic Coordinate Transformations](#2-time-systems--geodetic-coordinate-transformations)
    - [2.1 Time Scales, Julian Date & Epoch Calculations](#21-time-scales-julian-date--epoch-calculations)
    - [2.2 Greenwich Mean Sidereal Time (GMST) & Local Sidereal Time (LST)](#22-greenwich-mean-sidereal-time-gmst--local-sidereal-time-lst)
    - [2.3 ECI to ECEF Position & Velocity (Earth Rotation Kinematics)](#23-eci-to-ecef-position--velocity-earth-rotation-kinematics)
    - [2.4 ECEF to WGS-84 Geodetic Coordinates (Bowring's Closed-Form Algorithm)](#24-ecef-to-wgs-84-geodetic-coordinates-bowrings-closed-form-algorithm)
    - [2.5 Topocentric Horizon Look Angles (SEZ Coordinates)](#25-topocentric-horizon-look-angles-sez-coordinates)
+   - [2.6 Topocentric Angular Tracking Rates & Mount Dynamics](#26-topocentric-angular-tracking-rates-dottextaz-dottextel-dotrho--mount-dynamics)
+   - [2.7 Terrain Horizon Elevation Masking](#27-terrain-horizon-elevation-masking-circular-piecewise-linear-interpolation)
+   - [2.8 Multi-Station Sensor Network Scheduling & Handover Geometry](#28-multi-station-sensor-network-scheduling--handover-geometry)
 3. [Ground Track, Footprints & Spatial Geometry](#3-ground-track-footprints--spatial-geometry)
    - [3.1 Satellite Footprint Radius & Geodesic Boundary Polygons](#31-satellite-footprint-radius--geodesic-boundary-polygons)
    - [3.2 Anti-Meridian Handling & Topology](#32-anti-meridian-handling--topology)
@@ -62,6 +66,7 @@ This document provides the formal mathematical foundations, coordinate frame tra
     - [11.2 Semi-Major Axis Residuals & Maneuver Classification](#112-semi-major-axis-residuals--maneuver-classification)
     - [11.3 Non-Parametric Outlier Scoring via Median Absolute Deviation (MAD)](#113-non-parametric-outlier-scoring-via-median-absolute-deviation-mad)
 12. [Element Representations & Coordinate Frame Transforms](#12-element-representations--coordinate-frame-transforms-v1satellitestransforms)
+13. [CZML Trajectory Output](#13-czml-trajectory-output-formatczml)
 
 ---
 
@@ -218,7 +223,7 @@ v_z
 $$
 
 ### 2.4 ECEF to WGS-84 Geodetic Coordinates (Bowring's Closed-Form Algorithm)
-Given Cartesian coordinates $[x, y, z]^T$ in ECEF (km), Bowring's 1976 closed-form vector method avoids transcendental iterations and provides sub-millimeter precision for $|h| < 10\,000\text{ km}$:
+Given Cartesian coordinates $[x, y, z]^T$ in ECEF (km), Bowring's 1976 closed-form vector method avoids iteration. This is a single pass, so its error grows with altitude (largest altitude error over latitudes up to 89°, checked numerically by a round trip through the exact forward transform): 2.3 mm at 500 km, 25 mm at 2,000 km, 160 mm at 10,000 km and 309 mm at 35,786 km:
 
 1. Distance from Earth rotation axis:
    $$
@@ -304,7 +309,7 @@ $$
 Topocentric elevation ($El$) and geographic azimuth ($Az$):
 
 $$
-El = \arcsin\left(\frac{\rho_Z}{\rho}\right)
+El = \arcsin\left(\text{clamp}\left(\frac{\rho_Z}{\rho}, -1, 1\right)\right)
 $$
 
 $$
@@ -312,6 +317,8 @@ Az = \operatorname{atan2}(\rho_E, -\rho_S) \pmod{360^\circ}
 $$
 
 *(Because $-\rho_S = \rho_N$, $\operatorname{atan2}(\rho_E, \rho_N)$ represents True North-referenced clockwise azimuth: $0^\circ = \text{North}, 90^\circ = \text{East}, 180^\circ = \text{South}, 270^\circ = \text{West}$).*
+
+The direction is undefined when $\rho < 10^{-6}\text{ km}$ or $\rho$ is not finite; that is an error, not an angle. No refraction is modelled.
 
 ### 2.6 Topocentric Angular Tracking Rates ($\dot{\text{Az}}, \dot{\text{El}}, \dot{\rho}$) & Mount Dynamics
 In the Topocentric Horizon (SEZ: South, East, Zenith) frame:
@@ -342,7 +349,9 @@ $$
 \dot{Az}_{\text{deg/s}} = \dot{Az} \cdot \frac{180^\circ}{\pi}
 $$
 
-**Zenith Keyhole Singularity**: As the satellite approaches the zenith ($\rho_h \to 0$, $El \to 90^\circ$), the azimuth tracking rate $\dot{Az} \to \infty$. Standard altitude-azimuth (Alt-Az) telescope and tracking antenna mounts possess finite maximum slew rates $\dot{Az}_{\text{max}}$. If $\dot{Az}_{\text{peak}} > \dot{Az}_{\text{max}}$ or $El_{\text{peak}} > El_{\text{max}}$, the pass is flagged as mechanically infeasible (`is_mount_feasible = false`).
+**Zenith Keyhole Singularity**: As the satellite approaches the zenith ($\rho_h \to 0$, $El \to 90^\circ$), the azimuth tracking rate $\dot{Az} \to \infty$. Standard altitude-azimuth (Alt-Az) telescope and tracking antenna mounts possess finite maximum slew rates $\dot{Az}_{\text{max}}$. If $\dot{Az}_{\text{peak}} > \dot{Az}_{\text{max}}$ or $El_{\text{peak}} > El_{\text{max}}$, the pass is flagged as mechanically infeasible (`is_mount_feasible = false`). At exactly $\rho_h = 0$ the azimuth rate of a moving target is returned as infinity, so any finite rate limit is exceeded; in responses rates are limited to $\pm 10^6$ deg/s because JSON has no infinity. $\rho < 10^{-6}\text{ km}$ is an error.
+
+**Peak rates over a pass.** A near-zenith azimuth peak has a width of about $2\rho_{h,\min}/v$, often under a second. Both rates are sampled every $5\text{ s}$ (span / 2880 for passes over 4 h) and the largest sample is refined by golden-section search over the neighbouring samples to $10\text{ ms}$; the azimuth rate at the elevation peak is also considered.
 
 #### 3. Elevation Tracking Rate
 Topocentric elevation is $El = \arcsin\left(\frac{\rho_Z}{\rho}\right)$. Differentiating with respect to time:
@@ -363,6 +372,8 @@ $$
 \dot{El}_{\text{deg/s}} = \dot{El} \cdot \frac{180^\circ}{\pi}
 $$
 
+At exactly $\rho_h = 0$ the limit after zenith is used: $\dot{El} = -\sqrt{\dot{\rho}_S^2 + \dot{\rho}_E^2}\,/\,\rho$ for a target overhead.
+
 ### 2.7 Terrain Horizon Elevation Masking (Circular Piecewise-Linear Interpolation)
 Ground station sites are obstructed by local topography, buildings, dome limits, and tree lines. A terrain mask profile is specified as an ordered or unordered set of $N$ horizon points:
 
@@ -370,7 +381,7 @@ $$
 \mathcal{M} = \left\{(Az_k, El_k) \mid k = 0, \dots, N-1\right\}, \quad Az_k \in [0^\circ, 360^\circ), \; El_k \in [-10^\circ, 90^\circ]
 $$
 
-Points are sorted by azimuth: $0^\circ \le Az_0 < Az_1 < \dots < Az_{N-1} < 360^\circ$. For any instantaneous satellite azimuth $Az \in [0^\circ, 360^\circ)$:
+Azimuths are reduced modulo $360^\circ$ and points are sorted once per sensor (non-finite points are an error): $0^\circ \le Az_0 < Az_1 < \dots < Az_{N-1} < 360^\circ$. For any instantaneous satellite azimuth $Az \in [0^\circ, 360^\circ)$:
 
 1. **Interior Segment**: If $Az_i \le Az \le Az_{i+1}$:
 $$
@@ -403,28 +414,31 @@ $$
 M(t) = El(t) - El_{\text{cutoff}}(Az(t))
 $$
 
-The target satellite is in line-of-sight if and only if $M(t) \ge 0$. The roots $M(t_{\text{AOS}}) = 0$ and $M(t_{\text{LOS}}) = 0$ are refined via 1-second bisection root finding.
+The target satellite is in line-of-sight if and only if $M(t) \ge 0$. The roots $M(t_{\text{AOS}}) = 0$ and $M(t_{\text{LOS}}) = 0$ are found as in §5.1, including windows shorter than the sampling step. An obstruction narrower than the 60 s grid inside a visible window is not detected.
 
 ### 2.8 Multi-Station Sensor Network Scheduling & Handover Geometry
-A multi-station sensor network $\mathcal{S} = \{S_1, S_2, \dots, S_M\}$ schedules tracking passes across target satellites. For a given satellite, let consecutive passes over distinct sensors $S_A$ and $S_B$ be:
+A multi-station sensor network $\mathcal{S} = \{S_1, S_2, \dots, S_M\}$ schedules tracking passes across target satellites. For a given satellite, let two passes over distinct sensors $S_A$ and $S_B$ be:
 
 $$
 \mathcal{P}_A = [t_{\text{AOS}, A}, t_{\text{LOS}, A}], \qquad \mathcal{P}_B = [t_{\text{AOS}, B}, t_{\text{LOS}, B}] \quad \text{with } t_{\text{AOS}, A} \le t_{\text{AOS}, B}
 $$
 
 1. **Simultaneous Dual-Station Coverage Overlap**:
-If $t_{\text{AOS}, B} \le t_{\text{LOS}, A}$, both sensors simultaneously track the satellite. The overlap window duration is:
+Every pair with $t_{\text{AOS}, B} \le t_{\text{LOS}, A}$ is tracked simultaneously and reported, whether or not the passes are adjacent in time. The overlap window duration is:
 $$
-\Delta t_{\text{overlap}} = t_{\text{LOS}, A} - t_{\text{AOS}, B} \ge 0
+\Delta t_{\text{overlap}} = \min\left(t_{\text{LOS}, A}, t_{\text{LOS}, B}\right) - t_{\text{AOS}, B} \ge 0
 $$
+so a pass nested inside another overlaps it for its own duration only.
 The handover epoch is scheduled at $t_{\text{handover}} = t_{\text{AOS}, B}$, providing a dual-visibility handover window during which telemetry and tracking lock can be handed over seamlessly.
 
 2. **Sequential Handover with Tracking Gap**:
-If $t_{\text{AOS}, B} > t_{\text{LOS}, A}$, the satellite traverses an untracked gap:
+If no earlier pass overlaps $\mathcal{P}_B$, let $\mathcal{P}_A$ be the earlier pass that ended last. When it belongs to another sensor, the satellite traverses an untracked gap:
 $$
 \Delta t_{\text{gap}} = t_{\text{AOS}, B} - t_{\text{LOS}, A} > 0
 $$
 For adjacent tracking stations along the same orbital revolution ($\Delta t_{\text{gap}} \le 3600\text{ s}$), the event is recorded with negative overlap $\Delta t_{\text{overlap}} = -\Delta t_{\text{gap}}$, alerting ground operators to the acquisition gap.
+
+A satellite whose orbit cannot be propagated over the whole window is listed in `skipped` and has no passes; the others are scheduled. When every satellite fails, the request is an error.
 
 ---
 
@@ -437,14 +451,14 @@ $$
 R_{\phi} = \frac{R_E\, b}{\sqrt{b^2\cos^2\phi_{gc} + R_E^2 \sin^2\phi_{gc}}}, \qquad \tan\phi_{gc} = (1 - e^2)\tan\phi_0
 $$
 
-For altitude $h_{\text{km}}$ above the ellipsoid:
+For altitude $h_{\text{km}} \ge 0$ above the ellipsoid (a negative or non-finite altitude is an error):
 
 $$
-\cos\sigma = \frac{R_{\phi}}{R_{\phi} + \max(h, 0)}
+\cos\sigma = \frac{R_{\phi}}{R_{\phi} + h}
 $$
 
 $$
-\sigma = \arccos\left(\frac{R_{\phi}}{R_{\phi} + \max(h, 0)}\right) \quad (\text{Central Earth Angular Radius in radians})
+\sigma = \arccos\left(\frac{R_{\phi}}{R_{\phi} + h}\right) \quad (\text{Central Earth Angular Radius in radians})
 $$
 
 $$
@@ -453,7 +467,7 @@ $$
 
 *(Approximation: the true ellipsoidal horizon is not exactly a circle; $R_\phi$ removes the dominant latitude-dependent error, leaving a residual of order the curvature variation, $\lesssim 10\text{ km}$ in footprint radius.)*
 
-The 36 boundary vertices ($k = 0, \dots, 36$) around azimuth $\alpha_k = k \cdot 10^\circ$ from the sub-satellite point $(\phi_0, \lambda_0)$:
+The boundary ring has 37 vertices ($k = 0, \dots, 36$; the last repeats the first to close it) at azimuth $\alpha_k = -k \cdot 10^\circ$ from the sub-satellite point $(\phi_0, \lambda_0)$, which is counter-clockwise as RFC 7946 requires of an exterior ring:
 
 $$
 \sin\phi_k = \sin\phi_0 \cos\sigma + \cos\phi_0 \sin\sigma \cos\alpha_k
@@ -491,7 +505,7 @@ Otherwise, a spherical cap is topologically simple on a planar map projection if
    \lambda_0 - \Delta\lambda_{\text{half}} > -180^\circ \quad \text{and} \quad \lambda_0 + \Delta\lambda_{\text{half}} < 180^\circ
    $$
 
-When continuous trajectory LineStrings traverse the $\pm 180^\circ$ meridian ($|\lambda_{k} - \lambda_{k-1}| > 180^\circ$), the geometry is dynamically segmented into a GeoJSON `MultiLineString` to prevent rendering wraparound streaks.
+When continuous trajectory LineStrings traverse the $\pm 180^\circ$ meridian ($|\lambda_{k} - \lambda_{k-1}| > 180^\circ$), the geometry is dynamically segmented into a GeoJSON `MultiLineString` to prevent rendering wraparound streaks. The third GeoJSON coordinate is height above the WGS-84 ellipsoid in **metres** (RFC 7946).
 
 ---
 
@@ -559,7 +573,7 @@ The Moon's position vector in ECI (mean equator and equinox of date $\approx$ TE
    \end{bmatrix}
    $$
 
-**Accuracy.** Only the equation-of-centre term is kept. The largest neglected terms (Meeus Table 47.A/47.B) are the evection ($1.274^\circ$ in longitude, $\approx 3\,700\text{ km}$ in distance), the variation ($0.658^\circ$, $\approx 3\,000\text{ km}$), the $2M'$ term ($0.213^\circ$) and the annual equation ($0.186^\circ$), so the longitude error can reach $\sim 2^\circ$ and the distance error several thousand km. The Moon's angular diameter is $\approx 0.5^\circ$, so lunar transit results are screening-level only; use a full lunar theory or JPL ephemeris for event-grade timing.
+**Accuracy.** Only the equation-of-centre term is kept. The largest neglected terms (Meeus Table 47.A/47.B) are the evection ($1.274^\circ$ in longitude, $\approx 3\,700\text{ km}$ in distance), the variation ($0.658^\circ$, $\approx 3\,000\text{ km}$), the $2M'$ term ($0.213^\circ$) and the annual equation ($0.186^\circ$), so the longitude error can reach $\sim 2^\circ$ and the distance error several thousand km. The Moon's angular diameter is $\approx 0.5^\circ$, so the model cannot decide whether a satellite crosses the lunar disc. Lunar transit responses say so in `accuracyLimitation` and omit `crossesDisc`; use a full lunar theory or JPL ephemeris for event-grade timing.
 
 ### 4.3 Dual-Cone Solar Shadow Geometry (Umbra & Penumbra)
 To determine whether a satellite is in Earth's shadow without spherical cylinder simplifications:
@@ -582,10 +596,11 @@ To determine whether a satellite is in Earth's shadow without spherical cylinder
    $$
    \text{State} = \begin{cases}
    \mathbf{Umbra} \quad (\text{Total eclipse}), & \theta < \theta_E - \theta_{\odot} \\
-   \mathbf{Penumbra} \quad (\text{Partial eclipse}), & |\theta_E - \theta_{\odot}| \le \theta < \theta_E + \theta_{\odot} \\
+   \mathbf{Penumbra} \quad (\text{Partial or annular eclipse}), & \theta_E - \theta_{\odot} \le \theta < \theta_E + \theta_{\odot} \\
    \mathbf{FullSunlight}, & \theta \ge \theta_E + \theta_{\odot}
    \end{cases}
    $$
+   Beyond the tip of the umbra cone ($\theta_E < \theta_{\odot}$) there is no umbra and the axis is in annular eclipse, classed as penumbra. A position that is non-finite or below the Earth's surface has no lighting state and is an error.
 
 ### 4.4 Ground Observer Twilight States & Optical Visibility
 Observer sun elevation $El_{\odot}$ determines ambient optical background sky conditions:
@@ -593,10 +608,10 @@ Observer sun elevation $El_{\odot}$ determines ambient optical background sky co
 $$
 \text{Twilight State} = \begin{cases}
 \mathbf{Daylight}, & El_{\odot} > 0^\circ \\
-\mathbf{CivilTwilight}, & 0^\circ \ge El_{\odot} > -6^\circ \\
-\mathbf{NauticalTwilight}, & -6^\circ \ge El_{\odot} > -12^\circ \\
-\mathbf{AstronomicalTwilight}, & -12^\circ \ge El_{\odot} > -18^\circ \\
-\mathbf{Night}, & El_{\odot} \le -18^\circ
+\mathbf{CivilTwilight}, & 0^\circ \ge El_{\odot} \ge -6^\circ \\
+\mathbf{NauticalTwilight}, & -6^\circ > El_{\odot} \ge -12^\circ \\
+\mathbf{AstronomicalTwilight}, & -12^\circ > El_{\odot} \ge -18^\circ \\
+\mathbf{Night}, & El_{\odot} < -18^\circ
 \end{cases}
 $$
 
@@ -605,6 +620,8 @@ A satellite is optically observable if:
 $$
 \text{is\_visibly\_observable} \iff (\text{LightingState} \ne \mathbf{Umbra}) \land (El_{\odot} \le -6.0^\circ) \land (El_{\text{sat}} > 0.0^\circ)
 $$
+
+A pass is visible if this holds at its elevation peak or at any instant of a grid of at most $10\text{ s}$ over the pass (span / 1440 for passes over 4 h). `bestVisibleTime` is the highest such instant and the visual magnitude (§5.3) is evaluated there. A failure to compute the geometry is an error, not "not visible".
 
 ### 4.5 Solar & Lunar Satellite Transits
 For an observer looking along unit vector $\hat{u}_{\text{target}}$ towards the center of the Sun or Moon, and along unit vector $\hat{u}_{\text{sat}}$ towards the satellite:
@@ -623,7 +640,9 @@ $$
 
 A transit event occurs when $\Delta\theta \le \theta_{\text{threshold}}$ while both bodies have positive elevation above the local horizon.
 
-*Implementation:* detection samples $\Delta\theta$ on a 1-minute grid, so a transit shorter than the grid spacing can be missed unless $\theta_{\text{threshold}}$ is large enough to span it. Each run of consecutive in-threshold samples is reported as one transit. Its start and end are the boundaries of $\Delta\theta \le \theta_{\text{threshold}}$ (or elevation $\le 0$), found by bisection between the adjacent samples to $0.1\text{ s}$; its centre is the minimum of $\Delta\theta$ within one minute of the best sample (ternary search, $0.1\text{ s}$). A run touching the start or end of the forecast window is clipped to that window. Duration is end minus start.
+*Implementation:* the transit margin $\min(\theta_{\text{threshold}} - \Delta\theta,\; El_{\text{sat}},\; El_{\text{target}})$ is searched for windows as in §5.1. Closest approaches between the one-minute samples are refined, so transits lasting about a second are found. Start and end are the edges of the window (to $0.1\text{ s}$); the centre minimises $\Delta\theta$ over the window (to $10\text{ ms}$). Duration is end minus start, i.e. time within the *requested separation*, not in front of the disc. A window touching the start or end of the forecast is clipped to it.
+
+The disc's angular radius is $\arcsin(R_{\text{target}} / \rho_{\text{target}})$ from the topocentric distance, with $R_{\odot} = 696\,340\text{ km}$ and $R_{☾} = 1737.4\text{ km}$; for the Sun, `crossesDisc` is $\Delta\theta_{\min} \le$ that radius. Satellites that could not be screened are listed in `skipped`, and one-minute samples that SGP4 could not produce are counted in `droppedSamples`.
 
 ---
 
@@ -636,22 +655,18 @@ $$
 g(t) = El(t) - El_{\text{th}} = 0
 $$
 
-When coarse 60-second scanning brackets a crossing $[t_{\text{below}}, t_{\text{above}}]$:
+$g$ is evaluated every 60 s. A sign change brackets a crossing $[t_{\text{out}}, t_{\text{in}}]$, which is bisected until
 
 $$
-t_{\text{mid}} = t_{\text{below}} + \frac{t_{\text{above}} - t_{\text{below}}}{2}
+|t_{\text{in}} - t_{\text{out}}| \le 100\text{ ms}
 $$
 
-The bisection loop iterates until convergence:
+taking the inside end as the Acquisition ($t_{\text{AOS}}$) or Loss of Signal ($t_{\text{LOS}}$).
 
-$$
-|t_{\text{above}} - t_{\text{below}}| \le 1000\text{ ms}
-$$
-
-Yielding sub-second resolution for Acquisition of Signal ($t_{\text{AOS}}$) and Loss of Signal ($t_{\text{LOS}}$).
+**Windows shorter than the grid.** Where a negative sample is not lower than its neighbours, the maximum of $g$ between those neighbours is refined (§5.2). If it is $\ge 0$ the window around it is reported. This finds windows of any length provided $g$ has a single maximum between the two neighbours, which holds for elevation because orbital periods are far longer than 2 min. A gap shorter than the grid inside a window is not detected. Passes in progress at the start or end of the search are clipped to it.
 
 ### 5.2 Peak Elevation Refinement (Golden-Section Search)
-Between AOS and LOS, single-pass elevation is strictly unimodal. To refine the peak without numerical derivatives, the Golden-Section Search operates on interval $[a, b]$ with ratio $\tau$:
+The best sample of a 60 s grid over $[t_{\text{AOS}}, t_{\text{LOS}}]$ is refined within its neighbouring samples (long GEO and HEO passes can have several maxima, so the whole pass is not assumed unimodal). The Golden-Section Search operates on interval $[a, b]$ with ratio $\tau$:
 
 $$
 \tau = \frac{\sqrt{5}-1}{2} \approx 0.61803398875
@@ -665,7 +680,7 @@ Since $\tau > 0.5$, $m_1 < m_2$.
 - If $El(m_1) > El(m_2)$, then $b \leftarrow m_2$.
 - Else, $a \leftarrow m_1$.
 
-Convergence terminates when $(b - a) \le 1000\text{ ms}$, isolating the Time of Closest Approach ($t_{\text{TCA}}$) and maximum elevation ($El_{\text{max}}$).
+Convergence terminates when $(b - a) \le 10\text{ ms}$, giving the time of maximum elevation ($El_{\text{max}}$). Pass schedules report it as `tcaTime`; it can differ slightly from the time of minimum range. `next-visible` stops its peak search at $1\text{ s}$ and its AOS at $1\text{ s}$, and checks line of sight only, not illumination.
 
 ### 5.3 Optical Visual Magnitude Approximation
 When a satellite is visibly observable at slant range $\rho_{\text{km}}$ and solar phase angle $\gamma$, the satellite is modeled as a diffuse (Lambertian) sphere:
@@ -686,7 +701,7 @@ $$
 \cos\gamma = \frac{(\vec{r}_{\odot} - \vec{r}_{\text{sat}}) \cdot (\vec{r}_{\text{obs}} - \vec{r}_{\text{sat}})}{\|\vec{r}_{\odot} - \vec{r}_{\text{sat}}\| \; \|\vec{r}_{\text{obs}} - \vec{r}_{\text{sat}}\|}, \quad \gamma = \arccos(\text{clamp}(\cos\gamma, -1.0, 1.0))
 $$
 
-$M_0 = 2.5$ is the magnitude at $\rho = 1000\text{ km}$ and **zero phase** ($\gamma = 0$). A catalog value quoted at the common $90^\circ$-phase convention converts as $M_0(0^\circ) = M_0(90^\circ) - 1.24$. Real satellites are partly specular and attitude dependent, so this is a planning-grade estimate (typically $\pm 1$–$2$ mag), not a photometric model.
+$M_0 = 2.5$ is the magnitude at $\rho = 1000\text{ km}$ and **zero phase** ($\gamma = 0$). A catalog value quoted at the common $90^\circ$-phase convention converts as $M_0(0^\circ) = M_0(90^\circ) - 1.24$. Real satellites are partly specular and attitude dependent, and **$M_0$ is the same assumed value for every object**: no size, albedo or catalogued standard magnitude is available. The result therefore describes the geometry, and can be wrong by many magnitudes for an object unlike the assumed one.
 
 ---
 
@@ -761,8 +776,8 @@ $$
 $$
 
 ### 6.4 Proximity Operations Operational Regimes
-The separation distance $\rho$ is categorized according to standard DoD/NASA RPO safety standards:
-- **$\rho < 1\text{ km}$**: Mating / Docking Box
+The separation distance $\rho$ is labelled by range. The labels describe distance only and imply neither intent nor a safety assessment:
+- **$\rho < 1\text{ km}$**: Within TLE Error (the separation is no larger than the position error of a fresh TLE, so the relative position is unreliable)
 - **$1 \le \rho < 10\text{ km}$**: Close Proximity / Inspection Zone
 - **$10 \le \rho < 100\text{ km}$**: Intermediate Proximity Operations
 - **$100 \le \rho < 1000\text{ km}$**: Far-Field Rendezvous Operations

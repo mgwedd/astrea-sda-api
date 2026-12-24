@@ -78,6 +78,8 @@ pub struct SkippedObject {
     pub reason: String,
 }
 
+/// Next rise above an elevation threshold. Geometric line of sight only: neither the satellite's
+/// illumination nor the darkness of the observer's sky is checked.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NextVisiblePassResponse {
@@ -224,6 +226,7 @@ pub struct SatellitePass {
     pub aos_time: DateTime<Utc>,
     pub aos_azimuth_deg: f64,
     pub aos_elevation_deg: f64,
+    /// Time of maximum elevation, which can differ slightly from the time of minimum range
     pub tca_time: DateTime<Utc>,
     pub tca_azimuth_deg: f64,
     pub max_elevation_deg: f64,
@@ -232,7 +235,14 @@ pub struct SatellitePass {
     pub los_azimuth_deg: f64,
     pub los_elevation_deg: f64,
     pub duration_seconds: f64,
+    /// True if the satellite is lit and the observer in nautical twilight or darker at any time in
+    /// the pass (checked at least every 10 s for passes up to 4 h)
     pub is_visible: bool,
+    /// Highest visible instant of the pass
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_visible_time: Option<DateTime<Utc>>,
+    /// Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of
+    /// magnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visual_magnitude: Option<f64>,
 }

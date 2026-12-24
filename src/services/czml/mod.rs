@@ -396,7 +396,7 @@ pub fn compose_scene(
                     for pt in points {
                         let lst = calculate_local_sidereal_time(pt.timestamp, 0.0);
                         let sat_eci = ecf_to_eci(pt.position_ecf_km, lst);
-                        let state = get_satellite_lighting_state(sat_eci, pt.timestamp);
+                        let state = get_satellite_lighting_state(sat_eci, pt.timestamp)?;
 
                         if let Some(last_seg) = segments.last_mut() {
                             if last_seg.0 == state {

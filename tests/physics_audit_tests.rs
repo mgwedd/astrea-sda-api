@@ -140,14 +140,14 @@ fn a06_look_angles_observer_due_east_of_subpoint() {
 #[test]
 fn a07_look_angles_pure_geometry_azimuth_convention() {
     // Observer at (0,0) on equator; target 100 km due north, 100 km up. Az must be 0 (north).
-    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 0.0, 100.0]);
+    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 0.0, 100.0]).unwrap();
     assert!(
         ang_diff(la.azimuth, 0.0) < 1e-6,
         "az north expected 0, got {}",
         la.azimuth
     );
     // Target due east: az must be 90.
-    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 100.0, 0.0]);
+    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 100.0, 0.0]).unwrap();
     assert!(
         ang_diff(la.azimuth, 90.0) < 1e-6,
         "az east expected 90, got {}",
@@ -301,7 +301,7 @@ fn a19_footprint_is_instantaneous_and_omitted_when_ring_is_not_simple() {
     .unwrap();
     assert_eq!(
         gt.footprint_radius_km,
-        calculate_footprint_radius(gt.trajectory[0].alt_km, gt.trajectory[0].lat)
+        calculate_footprint_radius(gt.trajectory[0].alt_km, gt.trajectory[0].lat).unwrap()
     );
     assert!(footprint_ring_is_simple(0.0, 0.0, 2000.0));
     assert!(
