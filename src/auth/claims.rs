@@ -1,5 +1,7 @@
 //! JWT Claims & Role-Based Access Control (RBAC) Module
 
+use crate::auth::audit;
+use crate::auth::jwt::verify_access_token;
 use crate::auth::mtls::{verify_mtls_cert_binding, CnfClaim};
 use crate::error::AppError;
 use axum::{
@@ -30,6 +32,34 @@ impl UserRole {
             UserRole::Admin => "admin",
         }
     }
+
+    /// Role for a stored or claimed name, including the accepted aliases.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "admin" | "superuser" => Some(UserRole::Admin),
+            "editor" | "operator" | "writer" => Some(UserRole::Editor),
+            "viewer" | "reader" | "user" => Some(UserRole::Viewer),
+            _ => None,
+        }
+    }
+
+    /// Every scope the role grants, space-separated.
+    pub fn scope(&self) -> &'static str {
+        match self {
+            UserRole::Viewer => "read:satellites",
+            UserRole::Editor => "read:satellites write:satellites",
+            UserRole::Admin => "read:satellites write:satellites admin:satellites",
+        }
+    }
+
+    /// The one scope an action at this level needs.
+    pub fn required_scope(&self) -> &'static str {
+        match self {
+            UserRole::Viewer => "read:satellites",
+            UserRole::Editor => "write:satellites",
+            UserRole::Admin => "admin:satellites",
+        }
+    }
 }
 
 /// JWT Claims payload structure containing standard OIDC and OAuth 2.0 claim fields.
@@ -48,6 +78,12 @@ pub struct Claims {
     pub exp: usize,
     /// Issued-at timestamp in seconds since Unix epoch
     pub iat: usize,
+    /// Not-before timestamp in seconds since Unix epoch
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<usize>,
+    /// Unique token identifier
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
     /// User role ("viewer", "editor", or "admin")
     #[serde(default)]
     pub role: String,
@@ -65,57 +101,58 @@ pub struct Claims {
 impl Claims {
     /// Evaluates role hierarchy level (Admin: 3 > Editor/Operator: 2 > Viewer/Reader: 1).
     pub fn role_level(&self) -> u8 {
-        match self.role.to_lowercase().as_str() {
-            "admin" | "superuser" => 3,
-            "editor" | "operator" | "writer" => 2,
-            "viewer" | "reader" | "user" => 1,
-            _ => 0,
-        }
+        UserRole::from_name(&self.role).map_or(0, |role| role as u8 + 1)
     }
 
     /// Role normalised to the canonical name for its level (`superuser` -> `admin`, `reader` -> `viewer`...),
     /// so per-role configuration matches the same aliases `role_level` accepts. Unknown roles pass through lowercased.
     pub fn canonical_role(&self) -> String {
-        match self.role_level() {
-            3 => "admin".to_string(),
-            2 => "editor".to_string(),
-            1 => "viewer".to_string(),
-            _ => self.role.to_lowercase(),
+        match UserRole::from_name(&self.role) {
+            Some(role) => role.as_str().to_string(),
+            None => self.role.to_lowercase(),
         }
     }
 
     /// Checks whether caller has at least the minimum required role in the hierarchy.
     pub fn has_role(&self, minimum_role: UserRole) -> bool {
-        let req_level = match minimum_role {
-            UserRole::Admin => 3,
-            UserRole::Editor => 2,
-            UserRole::Viewer => 1,
-        };
-        self.role_level() >= req_level
+        UserRole::from_name(&self.role).is_some_and(|role| role >= minimum_role)
     }
 
-    /// Enforces minimum role requirement. Returns `AppError::Forbidden` if caller has insufficient privileges.
+    /// Requires both the role and the scope that goes with it, so that a token issued with a
+    /// narrowed scope cannot use the rest of its role. `AppError::Forbidden` otherwise.
     pub fn require_role(&self, minimum_role: UserRole) -> Result<(), AppError> {
-        if self.has_role(minimum_role) {
-            Ok(())
+        let scope = minimum_role.required_scope();
+        let (reason, message) = if !self.has_role(minimum_role) {
+            (
+                "insufficient_role",
+                format!(
+                    "Action requires '{:?}' role or higher (caller has '{}')",
+                    minimum_role, self.role
+                ),
+            )
+        } else if !self.has_scope(scope) {
+            (
+                "insufficient_scope",
+                format!("Action requires the '{scope}' scope"),
+            )
         } else {
-            Err(AppError::Forbidden(format!(
-                "Action requires '{:?}' role or higher (caller has '{}')",
-                minimum_role, self.role
-            )))
-        }
+            return Ok(());
+        };
+        audit::record(
+            "authorization",
+            audit::FAILURE,
+            &self.sub,
+            &self.role,
+            reason,
+        );
+        Err(AppError::Forbidden(message))
     }
 
     /// Checks if token contains a specific OAuth 2.0 scope.
     pub fn has_scope(&self, required_scope: &str) -> bool {
-        if self.role_level() >= 3 {
-            return true; // Admin bypasses scope check
-        }
-        if let Some(ref scope_str) = self.scope {
-            scope_str.split_whitespace().any(|s| s == required_scope)
-        } else {
-            false
-        }
+        self.scope
+            .as_deref()
+            .is_some_and(|scopes| scopes.split_whitespace().any(|s| s == required_scope))
     }
 }
 
@@ -133,23 +170,29 @@ where
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| AppError::Unauthorized("Missing Authorization header".into()))?;
 
-        let auth_header_trim = auth_header.trim();
-        if auth_header_trim.len() < 7 || !auth_header_trim[..6].eq_ignore_ascii_case("bearer") {
-            return Err(AppError::Unauthorized(
-                "Invalid Authorization header scheme, expected 'Bearer <token>'".into(),
-            ));
-        }
+        let token = match auth_header.trim().split_once(' ') {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token.trim(),
+            _ => {
+                return Err(AppError::Unauthorized(
+                    "Invalid Authorization header, expected 'Bearer <token>'".into(),
+                ))
+            }
+        };
 
-        let token = auth_header_trim[6..].trim();
-        if token.is_empty() {
-            return Err(AppError::Unauthorized("Bearer token is empty".into()));
-        }
-
-        let claims = crate::auth::jwt::decode_jwt_token(token)?;
+        let claims = verify_access_token(token).map_err(|reason| {
+            audit::record("token", audit::FAILURE, "", "", reason);
+            AppError::Unauthorized("Invalid or expired access token".into())
+        })?;
 
         // Enforce RFC 8705 mTLS Certificate Binding if `cnf` claim is present in token
         if let Some(ref cnf) = claims.cnf {
-            verify_mtls_cert_binding(parts, cnf)?;
+            verify_mtls_cert_binding(parts, cnf).map_err(|reason| {
+                audit::record("token", audit::FAILURE, &claims.sub, &claims.role, reason);
+                AppError::Unauthorized(
+                    "Access token is bound to a client certificate this request did not prove"
+                        .into(),
+                )
+            })?;
         }
 
         Ok(claims)

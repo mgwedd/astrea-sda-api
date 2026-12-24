@@ -1,644 +1,426 @@
-use crate::auth::claims::Claims;
-use crate::auth::jwt::{create_jwt_token_full, decode_jwt_token};
-use crate::auth::mtls::CnfClaim;
-use crate::auth::{AuthResponse, ClientAssertionRequest, LoginRequest, SignupRequest};
-use crate::error::AppError;
+//! Account stores. A provider only registers accounts and checks credentials; tokens, signup
+//! policy, lockout and auditing are the handlers' job and identical for every provider.
+
+use crate::auth::claims::UserRole;
+use crate::auth::password;
+use crate::config::{redact_url, Environment};
 use axum::async_trait;
 use serde::Deserialize;
 use sqlx::Row;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
-#[async_trait]
-pub trait AuthProvider: Send + Sync {
-    async fn signup(&self, req: &SignupRequest) -> Result<AuthResponse, AppError>;
-    async fn login(&self, req: &LoginRequest) -> Result<AuthResponse, AppError>;
-    async fn client_assertion_token_exchange(
-        &self,
-        req: &ClientAssertionRequest,
-        client_cert_fingerprint: Option<String>,
-    ) -> Result<AuthResponse, AppError>;
-    async fn verify_token(&self, token: &str) -> Result<Claims, AppError>;
+/// An authenticated account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// Becomes the token's `sub`.
+    pub subject: String,
+    pub role: UserRole,
 }
 
-/// In-Memory AuthProvider for local development, pre-seeded dev accounts, and offline testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registration {
+    Created(Account),
+    /// The account exists only once its email address has been confirmed.
+    PendingConfirmation,
+}
+
+/// Errors are details for the log; callers of the API get a generic message.
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    /// Creates a `viewer` account. `email` is normalised and `password` meets the policy.
+    async fn register(&self, email: &str, password: &str) -> Result<Registration, String>;
+
+    /// `None` when the account does not exist or the password is wrong.
+    async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String>;
+}
+
+const SEED_PASSWORD: &str = "password123";
+const SEED_ACCOUNTS: [(&str, UserRole); 3] = [
+    ("admin@astrea.local", UserRole::Admin),
+    ("editor@astrea.local", UserRole::Editor),
+    ("viewer@astrea.local", UserRole::Viewer),
+];
+
+/// Development-only accounts in memory, seeded with well-known credentials.
 pub struct MemoryAuthProvider {
-    users: Arc<RwLock<HashMap<String, (String, String)>>>, // email -> (password_hash/pass, role)
+    users: RwLock<HashMap<String, (String, UserRole)>>, // email -> (PHC hash, role)
 }
 
 impl MemoryAuthProvider {
-    pub fn new() -> Self {
-        let mut users = HashMap::new();
-        users.insert(
-            "admin@astrea.local".to_string(),
-            ("password123".to_string(), "admin".to_string()),
-        );
-        users.insert(
-            "editor@astrea.local".to_string(),
-            ("password123".to_string(), "editor".to_string()),
-        );
-        users.insert(
-            "viewer@astrea.local".to_string(),
-            ("password123".to_string(), "viewer".to_string()),
-        );
-        Self {
-            users: Arc::new(RwLock::new(users)),
+    pub fn new(environment: Environment) -> Result<Self, String> {
+        if environment.is_production() {
+            return Err("in-memory accounts are only available with ASTREA_ENV=development".into());
         }
-    }
-}
-
-impl Default for MemoryAuthProvider {
-    fn default() -> Self {
-        Self::new()
+        static SEED_HASH: OnceLock<String> = OnceLock::new();
+        let hash = SEED_HASH
+            .get_or_init(|| password::hash_blocking(SEED_PASSWORD).expect("argon2 defaults"));
+        Ok(Self {
+            users: RwLock::new(
+                SEED_ACCOUNTS
+                    .iter()
+                    .map(|(email, role)| (email.to_string(), (hash.clone(), *role)))
+                    .collect(),
+            ),
+        })
     }
 }
 
 #[async_trait]
 impl AuthProvider for MemoryAuthProvider {
-    async fn signup(&self, req: &SignupRequest) -> Result<AuthResponse, AppError> {
-        let email = req.email.trim().to_lowercase();
-        if email.is_empty() || !email.contains('@') {
-            return Err(AppError::BadRequest("Valid email is required".into()));
+    async fn register(&self, email: &str, password: &str) -> Result<Registration, String> {
+        let hash = password::hash(password).await?;
+        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        if users.contains_key(email) {
+            return Err("email already registered".into());
         }
-        if req.password.trim().len() < 6 {
-            return Err(AppError::BadRequest(
-                "Password must be at least 6 characters".into(),
-            ));
-        }
-
-        let role = req
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("viewer");
-
-        let sanitized_role = match role.to_lowercase().as_str() {
-            "admin" => "admin",
-            "editor" | "operator" => "editor",
-            _ => "viewer",
-        };
-
-        {
-            let mut users = self
-                .users
-                .write()
-                .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-            if users.contains_key(&email) {
-                return Err(AppError::BadRequest(
-                    "User with this email already exists".into(),
-                ));
-            }
-            users.insert(
-                email.clone(),
-                (req.password.clone(), sanitized_role.to_string()),
-            );
-        }
-
-        let scope = match sanitized_role {
-            "admin" => "read:satellites write:satellites admin:satellites",
-            "editor" => "read:satellites write:satellites",
-            _ => "read:satellites",
-        };
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &email,
-            sanitized_role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope.to_string()),
-            None,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
+        users.insert(email.to_string(), (hash, UserRole::Viewer));
+        Ok(Registration::Created(Account {
+            subject: email.to_string(),
+            role: UserRole::Viewer,
+        }))
     }
 
-    async fn login(&self, req: &LoginRequest) -> Result<AuthResponse, AppError> {
-        let email = req.email.trim().to_lowercase();
-        let (pass, role) = {
-            let users = self
-                .users
-                .read()
-                .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-            users
-                .get(&email)
-                .cloned()
-                .ok_or_else(|| AppError::Unauthorized("Invalid email or password".into()))?
+    async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String> {
+        let (hash, role) = {
+            let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
+            users.get(email).cloned().unzip()
         };
-
-        if req.password != pass {
-            return Err(AppError::Unauthorized("Invalid email or password".into()));
-        }
-
-        let scope = match role.as_str() {
-            "admin" => "read:satellites write:satellites admin:satellites",
-            "editor" => "read:satellites write:satellites",
-            _ => "read:satellites",
-        };
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &email,
-            &role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope.to_string()),
-            None,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
-    }
-
-    async fn client_assertion_token_exchange(
-        &self,
-        req: &ClientAssertionRequest,
-        client_cert_fingerprint: Option<String>,
-    ) -> Result<AuthResponse, AppError> {
-        if req.grant_type != "client_credentials"
-            && req.grant_type != "urn:ietf:params:oauth:grant-type:jwt-bearer"
-        {
-            return Err(AppError::BadRequest(
-                "Unsupported grant_type. Expected 'client_credentials'".into(),
-            ));
-        }
-        if req.client_assertion_type != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
-            return Err(AppError::BadRequest(
-                "Unsupported client_assertion_type. Expected 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'".into(),
-            ));
-        }
-
-        let assertion_claims = decode_jwt_token(&req.client_assertion)?;
-        let client_id = assertion_claims.sub;
-        let role = if assertion_claims.role.is_empty() {
-            "editor".to_string()
-        } else {
-            assertion_claims.role
-        };
-
-        let scope = req
-            .scope
-            .clone()
-            .or(assertion_claims.scope)
-            .unwrap_or_else(|| "read:satellites write:satellites".to_string());
-
-        let cnf = client_cert_fingerprint.map(CnfClaim::new);
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &client_id,
-            &role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope),
-            cnf,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
-    }
-
-    async fn verify_token(&self, token: &str) -> Result<Claims, AppError> {
-        decode_jwt_token(token)
+        let matches = password::verify(password, hash).await?;
+        Ok(role.filter(|_| matches).map(|role| Account {
+            subject: email.to_string(),
+            role,
+        }))
     }
 }
 
-/// Supabase AuthProvider module interacting with Supabase GoTrue Auth REST API.
+/// Checks credentials against Supabase GoTrue. Its tokens are discarded: the API issues its own.
 pub struct SupabaseAuthProvider {
-    supabase_url: String,
+    base_url: String,
     anon_key: String,
     client: reqwest::Client,
 }
 
-#[derive(Debug, Deserialize)]
-struct SupabaseAuthResponse {
-    access_token: String,
-    expires_in: Option<usize>,
-    user: Option<SupabaseUser>,
-}
-
-#[derive(Debug, Deserialize)]
+/// The GoTrue user fields used here. `user_metadata` is deliberately absent: users can edit it.
+#[derive(Deserialize)]
 struct SupabaseUser {
     id: String,
-    #[allow(dead_code)]
-    email: Option<String>,
-    user_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    app_metadata: SupabaseAppMetadata,
+}
+
+#[derive(Default, Deserialize)]
+struct SupabaseAppMetadata {
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SupabaseSession {
+    user: SupabaseUser,
+}
+
+impl SupabaseUser {
+    fn into_account(self) -> Account {
+        Account {
+            subject: self.id,
+            role: self
+                .app_metadata
+                .role
+                .as_deref()
+                .and_then(UserRole::from_name)
+                .unwrap_or(UserRole::Viewer),
+        }
+    }
 }
 
 impl SupabaseAuthProvider {
-    pub fn new(supabase_url: String, anon_key: String) -> Self {
-        Self {
-            supabase_url: supabase_url.trim_end_matches('/').to_string(),
-            anon_key,
-            client: reqwest::Client::new(),
+    pub fn new(environment: Environment, url: &str, anon_key: &str) -> Result<Self, String> {
+        let base_url = url.trim().trim_end_matches('/').to_string();
+        let allowed = base_url.starts_with("https://")
+            || (!environment.is_production() && base_url.starts_with("http://"));
+        if !allowed {
+            return Err("SUPABASE_URL must start with https://: passwords are sent to it".into());
         }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("Supabase HTTP client: {e}"))?;
+        Ok(Self {
+            base_url,
+            anon_key: anon_key.trim().to_string(),
+            client,
+        })
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<reqwest::Response, String> {
+        self.client
+            .post(format!("{}/auth/v1/{path}", self.base_url))
+            .header("apikey", &self.anon_key)
+            .json(&serde_json::json!({"email": email, "password": password}))
+            .send()
+            .await
+            .map_err(|e| format!("Supabase request failed: {e}"))
     }
 }
 
 #[async_trait]
 impl AuthProvider for SupabaseAuthProvider {
-    async fn signup(&self, req: &SignupRequest) -> Result<AuthResponse, AppError> {
-        let url = format!("{}/auth/v1/signup", self.supabase_url);
-        let role = req
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("viewer");
-
-        let sanitized_role = match role.to_lowercase().as_str() {
-            "admin" => "admin",
-            "editor" | "operator" => "editor",
-            _ => "viewer",
-        };
-
-        let body = serde_json::json!({
-            "email": req.email,
-            "password": req.password,
-            "data": {
-                "role": sanitized_role
-            }
-        });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("apikey", &self.anon_key)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
+    async fn register(&self, email: &str, password: &str) -> Result<Registration, String> {
+        let response = self.post("signup", email, password).await?;
+        let status = response.status();
+        if !status.is_success() {
+            // GoTrue's `error_code` is a fixed identifier such as `weak_password`.
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            let code = body["error_code"].as_str().unwrap_or("no error code");
+            return Err(format!("Supabase signup returned {status}: {code}"));
+        }
+        let body: serde_json::Value = response
+            .json()
             .await
-            .map_err(|e| AppError::InternalServerError(format!("Supabase auth failed: {}", e)))?;
-
-        if !resp.status().is_success() {
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(AppError::BadRequest(format!(
-                "Supabase registration failed: {}",
-                err_text
-            )));
+            .map_err(|e| format!("invalid Supabase signup response: {e}"))?;
+        // A session means the account is usable now; a bare user means its email address has to
+        // be confirmed first.
+        if body.get("access_token").is_none_or(|t| t.is_null()) {
+            return Ok(Registration::PendingConfirmation);
         }
-
-        let auth_res: SupabaseAuthResponse = resp.json().await.map_err(|e| {
-            AppError::InternalServerError(format!("Invalid Supabase payload: {}", e))
-        })?;
-
-        let user_id = auth_res
-            .user
-            .as_ref()
-            .map(|u| u.id.clone())
-            .unwrap_or_else(|| req.email.clone());
-
-        let scope = match sanitized_role {
-            "admin" => "read:satellites write:satellites admin:satellites",
-            "editor" => "read:satellites write:satellites",
-            _ => "read:satellites",
-        };
-
-        let ttl_seconds = auth_res.expires_in.unwrap_or(86400);
-        let token = auth_res.access_token;
-        let claims = Claims {
-            sub: user_id,
-            iss: Some(self.supabase_url.clone()),
-            aud: Some("authenticated".into()),
-            exp: chrono::Utc::now().timestamp() as usize + ttl_seconds,
-            iat: chrono::Utc::now().timestamp() as usize,
-            role: sanitized_role.to_string(),
-            roles: Some(vec![sanitized_role.to_string()]),
-            scope: Some(scope.to_string()),
-            cnf: None,
-        };
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds,
-            claims,
-        })
+        serde_json::from_value::<SupabaseSession>(body)
+            .map(|session| Registration::Created(session.user.into_account()))
+            .map_err(|_| "Supabase signup response has no usable user".into())
     }
 
-    async fn login(&self, req: &LoginRequest) -> Result<AuthResponse, AppError> {
-        let url = format!("{}/auth/v1/token?grant_type=password", self.supabase_url);
-
-        let body = serde_json::json!({
-            "email": req.email,
-            "password": req.password
-        });
-
-        let resp = self
-            .client
-            .post(&url)
-            .header("apikey", &self.anon_key)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AppError::InternalServerError(format!("Supabase login failed: {}", e)))?;
-
-        if !resp.status().is_success() {
-            return Err(AppError::Unauthorized(
-                "Invalid Supabase email or password".into(),
-            ));
+    async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String> {
+        let response = self
+            .post("token?grant_type=password", email, password)
+            .await?;
+        match response.status().as_u16() {
+            200 => response
+                .json::<SupabaseSession>()
+                .await
+                .map(|session| Some(session.user.into_account()))
+                .map_err(|e| format!("invalid Supabase login response: {e}")),
+            400 | 401 | 403 | 422 => Ok(None),
+            status => Err(format!("Supabase login returned {status}")),
         }
-
-        let auth_res: SupabaseAuthResponse = resp.json().await.map_err(|e| {
-            AppError::InternalServerError(format!("Invalid Supabase payload: {}", e))
-        })?;
-
-        let (user_id, role) = if let Some(ref u) = auth_res.user {
-            let r = u
-                .user_metadata
-                .as_ref()
-                .and_then(|m| m.get("role"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("viewer");
-            (u.id.clone(), r.to_string())
-        } else {
-            (req.email.clone(), "viewer".to_string())
-        };
-
-        let ttl_seconds = auth_res.expires_in.unwrap_or(86400);
-        let claims = Claims {
-            sub: user_id,
-            iss: Some(self.supabase_url.clone()),
-            aud: Some("authenticated".into()),
-            exp: chrono::Utc::now().timestamp() as usize + ttl_seconds,
-            iat: chrono::Utc::now().timestamp() as usize,
-            role: role.clone(),
-            roles: Some(vec![role]),
-            scope: Some("read:satellites".into()),
-            cnf: None,
-        };
-
-        Ok(AuthResponse {
-            token: auth_res.access_token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds,
-            claims,
-        })
-    }
-
-    async fn client_assertion_token_exchange(
-        &self,
-        req: &ClientAssertionRequest,
-        client_cert_fingerprint: Option<String>,
-    ) -> Result<AuthResponse, AppError> {
-        if req.grant_type != "client_credentials"
-            && req.grant_type != "urn:ietf:params:oauth:grant-type:jwt-bearer"
-        {
-            return Err(AppError::BadRequest(
-                "Unsupported grant_type. Expected 'client_credentials'".into(),
-            ));
-        }
-        if req.client_assertion_type != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
-            return Err(AppError::BadRequest(
-                "Unsupported client_assertion_type. Expected 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'".into(),
-            ));
-        }
-
-        let assertion_claims = decode_jwt_token(&req.client_assertion)?;
-        let client_id = assertion_claims.sub;
-        let role = if assertion_claims.role.is_empty() {
-            "editor".to_string()
-        } else {
-            assertion_claims.role
-        };
-
-        let scope = req
-            .scope
-            .clone()
-            .or(assertion_claims.scope)
-            .unwrap_or_else(|| "read:satellites write:satellites".to_string());
-
-        let cnf = client_cert_fingerprint.map(CnfClaim::new);
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &client_id,
-            &role,
-            Some(self.supabase_url.clone()),
-            Some("authenticated".to_string()),
-            Some(scope),
-            cnf,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
-    }
-
-    async fn verify_token(&self, token: &str) -> Result<Claims, AppError> {
-        decode_jwt_token(token)
     }
 }
 
-/// Native PostgreSQL AuthProvider storing developer credentials in database `users` table.
+/// The administrator named by `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD`.
+pub(crate) struct BootstrapAdmin {
+    email: String,
+    password: String,
+}
+
+impl BootstrapAdmin {
+    pub(crate) fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let email = lookup("BOOTSTRAP_ADMIN_EMAIL").filter(|v| !v.trim().is_empty());
+        let password = lookup("BOOTSTRAP_ADMIN_PASSWORD").filter(|v| !v.is_empty());
+        match (email, password) {
+            (None, None) => Ok(None),
+            (Some(email), Some(password)) => {
+                let email =
+                    normalize_email(&email).ok_or("BOOTSTRAP_ADMIN_EMAIL is not an email")?;
+                password::check_policy(&password)
+                    .map_err(|e| format!("BOOTSTRAP_ADMIN_PASSWORD: {e}"))?;
+                Ok(Some(Self { email, password }))
+            }
+            _ => Err(
+                "set both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD, or neither".into(),
+            ),
+        }
+    }
+}
+
+/// Trimmed and lowercased, or `None` if it cannot be an email address.
+pub(crate) fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    let valid = !local.is_empty()
+        && !domain.is_empty()
+        && email.len() <= 254
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    valid.then_some(email)
+}
+
+/// Accounts in the PostgreSQL `users` table, with argon2id password hashes.
 pub struct PostgresAuthProvider {
     pool: sqlx::PgPool,
 }
 
 impl PostgresAuthProvider {
-    pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+    /// Connects now, checks that the `users` table is readable and applies the bootstrap
+    /// administrator. The schema has to exist already.
+    pub(crate) async fn connect(
+        url: &str,
+        bootstrap: Option<BootstrapAdmin>,
+    ) -> Result<Self, String> {
+        let database = redact_url(url);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(url)
+            .await
+            .map_err(|e| format!("cannot connect to the account database {database}: {e}"))?;
+        sqlx::query("SELECT id, email, password_hash, role FROM users LIMIT 1")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| format!("cannot read the users table in {database}: {e}"))?;
+        let provider = Self { pool };
+        if let Some(admin) = bootstrap {
+            provider.apply_bootstrap(&admin).await?;
+        }
+        Ok(provider)
+    }
+
+    /// Sets the password as well as the role: promoting an account that someone else registered
+    /// under this address first would hand them administrator access.
+    async fn apply_bootstrap(&self, admin: &BootstrapAdmin) -> Result<(), String> {
+        let failed = |e: sqlx::Error| format!("cannot create the bootstrap administrator: {e}");
+        let hash = password::hash(&admin.password).await?;
+        let updated = sqlx::query(
+            "UPDATE users SET password_hash = $2, role = 'admin', updated_at = NOW() \
+             WHERE LOWER(email) = $1",
+        )
+        .bind(&admin.email)
+        .bind(&hash)
+        .execute(&self.pool)
+        .await
+        .map_err(failed)?;
+        if updated.rows_affected() == 0 {
+            // The conflict arm covers another replica bootstrapping at the same moment.
+            sqlx::query(
+                "INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, $3, 'admin') \
+                 ON CONFLICT (email) DO UPDATE \
+                 SET password_hash = EXCLUDED.password_hash, role = 'admin', updated_at = NOW()",
+            )
+            .bind(uuid::Uuid::new_v4())
+            .bind(&admin.email)
+            .bind(&hash)
+            .execute(&self.pool)
+            .await
+            .map_err(failed)?;
+        }
+        tracing::info!(email = %admin.email, "bootstrap administrator is in place");
+        Ok(())
     }
 }
 
 #[async_trait]
 impl AuthProvider for PostgresAuthProvider {
-    async fn signup(&self, req: &SignupRequest) -> Result<AuthResponse, AppError> {
-        let email = req.email.trim().to_lowercase();
-        if email.is_empty() || !email.contains('@') {
-            return Err(AppError::BadRequest("Valid email is required".into()));
-        }
-        if req.password.trim().len() < 6 {
-            return Err(AppError::BadRequest(
-                "Password must be at least 6 characters".into(),
-            ));
-        }
-
-        let role = req
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("viewer");
-
-        let sanitized_role = match role.to_lowercase().as_str() {
-            "admin" => "admin",
-            "editor" | "operator" => "editor",
-            _ => "viewer",
-        };
-
-        let user_id = uuid::Uuid::new_v4();
-        let now = chrono::Utc::now();
-
-        let insert_res = sqlx::query(
-            "INSERT INTO users (id, email, password_hash, role, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)"
+    async fn register(&self, email: &str, password: &str) -> Result<Registration, String> {
+        let hash = password::hash(password).await?;
+        // The unique constraint is on the text as stored, so older mixed-case rows need the
+        // explicit check.
+        let inserted = sqlx::query(
+            "INSERT INTO users (id, email, password_hash, role) \
+             SELECT $1, $2, $3, 'viewer' \
+             WHERE NOT EXISTS (SELECT 1 FROM users WHERE LOWER(email) = $2)",
         )
-        .bind(user_id)
-        .bind(&email)
-        .bind(&req.password) // In production, hash with argon2/bcrypt; plain/salted string for test DB
-        .bind(sanitized_role)
-        .bind(now)
-        .bind(now)
+        .bind(uuid::Uuid::new_v4())
+        .bind(email)
+        .bind(&hash)
         .execute(&self.pool)
-        .await;
-
-        if let Err(e) = insert_res {
-            return Err(AppError::BadRequest(format!(
-                "Failed to register user: {}",
-                e
-            )));
+        .await
+        .map_err(|e| e.to_string())?;
+        if inserted.rows_affected() == 0 {
+            return Err("email already registered".into());
         }
-
-        let scope = match sanitized_role {
-            "admin" => "read:satellites write:satellites admin:satellites",
-            "editor" => "read:satellites write:satellites",
-            _ => "read:satellites",
-        };
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &email,
-            sanitized_role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope.to_string()),
-            None,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
+        Ok(Registration::Created(Account {
+            subject: email.to_string(),
+            role: UserRole::Viewer,
+        }))
     }
 
-    async fn login(&self, req: &LoginRequest) -> Result<AuthResponse, AppError> {
-        let email = req.email.trim().to_lowercase();
+    async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String> {
         let row =
             sqlx::query("SELECT email, password_hash, role FROM users WHERE LOWER(email) = $1")
-                .bind(&email)
+                .bind(email)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-
-        let user = row.ok_or_else(|| AppError::Unauthorized("Invalid email or password".into()))?;
-        let db_email: String = user
-            .try_get("email")
-            .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-        let password_hash: String = user
-            .try_get("password_hash")
-            .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-        let role: String = user
-            .try_get("role")
-            .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-
-        if req.password != password_hash {
-            return Err(AppError::Unauthorized("Invalid email or password".into()));
-        }
-
-        let scope = match role.as_str() {
-            "admin" => "read:satellites write:satellites admin:satellites",
-            "editor" => "read:satellites write:satellites",
-            _ => "read:satellites",
+                .map_err(|e| e.to_string())?;
+        let user = match row {
+            Some(row) => {
+                let field = |name: &str| row.try_get::<String, _>(name).map_err(|e| e.to_string());
+                Some((field("email")?, field("password_hash")?, field("role")?))
+            }
+            None => None,
         };
+        let hash = user.as_ref().map(|(_, hash, _)| hash.clone());
+        if !password::verify(password, hash).await? {
+            return Ok(None);
+        }
+        let Some((subject, _, role)) = user else {
+            return Ok(None);
+        };
+        let role = UserRole::from_name(&role)
+            .ok_or_else(|| format!("account {subject:?} has unknown role {role:?}"))?;
+        Ok(Some(Account { subject, role }))
+    }
+}
 
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &db_email,
-            &role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope.to_string()),
-            None,
-            ttl_seconds,
-        )?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
+    #[test]
+    fn seeded_accounts_do_not_exist_in_production() {
+        assert!(MemoryAuthProvider::new(Environment::Production).is_err());
+        assert!(MemoryAuthProvider::new(Environment::Development).is_ok());
     }
 
-    async fn client_assertion_token_exchange(
-        &self,
-        req: &ClientAssertionRequest,
-        client_cert_fingerprint: Option<String>,
-    ) -> Result<AuthResponse, AppError> {
-        if req.grant_type != "client_credentials"
-            && req.grant_type != "urn:ietf:params:oauth:grant-type:jwt-bearer"
-        {
-            return Err(AppError::BadRequest(
-                "Unsupported grant_type. Expected 'client_credentials'".into(),
-            ));
+    #[tokio::test]
+    async fn memory_accounts_are_stored_hashed() {
+        let provider = MemoryAuthProvider::new(Environment::Development).unwrap();
+        provider
+            .register("new@astrea.local", "a long enough one")
+            .await
+            .unwrap();
+        for (hash, _) in provider.users.read().unwrap().values() {
+            assert!(hash.starts_with("$argon2id$"));
         }
-        if req.client_assertion_type != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
-            return Err(AppError::BadRequest(
-                "Unsupported client_assertion_type. Expected 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'".into(),
-            ));
-        }
-
-        let assertion_claims = decode_jwt_token(&req.client_assertion)?;
-        let client_id = assertion_claims.sub;
-        let role = if assertion_claims.role.is_empty() {
-            "editor".to_string()
-        } else {
-            assertion_claims.role
-        };
-
-        let scope = req
-            .scope
-            .clone()
-            .or(assertion_claims.scope)
-            .unwrap_or_else(|| "read:satellites write:satellites".to_string());
-
-        let cnf = client_cert_fingerprint.map(CnfClaim::new);
-
-        let ttl_seconds = 86400;
-        let (token, claims) = create_jwt_token_full(
-            &client_id,
-            &role,
-            Some("astrea-sda-api".to_string()),
-            Some("astrea-sda-api".to_string()),
-            Some(scope),
-            cnf,
-            ttl_seconds,
-        )?;
-
-        Ok(AuthResponse {
-            token,
-            token_type: "Bearer".to_string(),
-            expires_in: ttl_seconds as usize,
-            claims,
-        })
     }
 
-    async fn verify_token(&self, token: &str) -> Result<Claims, AppError> {
-        decode_jwt_token(token)
+    #[test]
+    fn bootstrap_admin_needs_both_values_and_a_strong_password() {
+        let load = |pairs: &'static [(&str, &str)]| {
+            BootstrapAdmin::from_lookup(|k| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        const EMAIL: &str = "BOOTSTRAP_ADMIN_EMAIL";
+        const PASSWORD: &str = "BOOTSTRAP_ADMIN_PASSWORD";
+        assert!(load(&[]).unwrap().is_none());
+        assert!(load(&[(EMAIL, "root@ops.example")]).is_err());
+        assert!(load(&[(PASSWORD, "a long enough one")]).is_err());
+        assert!(load(&[(EMAIL, "root@ops.example"), (PASSWORD, "short")]).is_err());
+        assert!(load(&[(EMAIL, "root"), (PASSWORD, "a long enough one")]).is_err());
+        let admin = load(&[
+            (EMAIL, " Root@Ops.example "),
+            (PASSWORD, "a long enough one"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(admin.email, "root@ops.example");
+    }
+
+    #[test]
+    fn supabase_must_be_https_in_production() {
+        let new = |env, url| SupabaseAuthProvider::new(env, url, "anon").is_ok();
+        assert!(new(Environment::Production, "https://x.supabase.co/"));
+        assert!(!new(Environment::Production, "http://x.supabase.co"));
+        assert!(new(Environment::Development, "http://127.0.0.1:54321"));
     }
 }

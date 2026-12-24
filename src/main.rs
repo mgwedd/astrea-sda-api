@@ -38,11 +38,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .into();
 
-    let app = astrea_sda_api::create_router_with_auth_and_limiter(
-        repo,
-        astrea_sda_api::default_auth_provider(),
-        limiter,
-    );
+    // Also loads and checks the signing keys. After the repository, which creates the schema.
+    let auth_state = astrea_sda_api::auth::AuthState::from_env(config.environment).await?;
+    let app = astrea_sda_api::create_router_with_auth_and_limiter(repo, auth_state, limiter);
 
     let addr = config.socket_addr();
     tracing::info!("🛰️ Astrea SDA API listening on http://{}", addr);

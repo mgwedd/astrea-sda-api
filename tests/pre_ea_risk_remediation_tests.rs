@@ -300,11 +300,11 @@ fn test_ea_risk_postgres_multi_statement_query_isolation_logic() {
 }
 
 // ==============================================================================
-// 3. M2M PK JWTCA Assertion Deserialization (RFC 7523) Without Role
+// 3. M2M Client Assertion (RFC 7523): the server's own key authenticates nobody
 // ==============================================================================
 
 #[tokio::test]
-async fn test_ea_risk_m2m_pk_jwtca_assertion_deserialization_without_role() {
+async fn test_ea_risk_m2m_assertion_signed_with_the_server_key_is_rejected() {
     ensure_keys_exist();
     let repo = SatelliteRepository::new(None).await;
     let app = create_router(repo);
@@ -314,16 +314,20 @@ async fn test_ea_risk_m2m_pk_jwtca_assertion_deserialization_without_role() {
 
     let now = chrono::Utc::now().timestamp() as usize;
 
-    // RFC 7523 Client Assertion JSON payload WITHOUT a `role` field:
-    // Standard OAuth 2.0 client assertions do NOT provide a role claim.
+    // Well-formed in every respect, but no such client is registered.
     let raw_assertion_claims = json!({
         "sub": "m2m_autonomous_tracker",
         "iss": "m2m_autonomous_tracker",
         "aud": "astrea-sda-api",
-        "exp": now + 600,
+        "exp": now + 300,
         "iat": now,
-        "scope": "read:satellites write:satellites"
+        "jti": "pre-ea-1"
     });
+
+    // A missing role must never become a role: it deserializes to one that grants nothing.
+    let decoded_claims: Claims = serde_json::from_value(raw_assertion_claims.clone()).unwrap();
+    assert_eq!(decoded_claims.role, "");
+    assert_eq!(decoded_claims.role_level(), 0);
 
     let assertion_token = encode(
         &Header::new(jsonwebtoken::Algorithm::RS256),
@@ -331,15 +335,6 @@ async fn test_ea_risk_m2m_pk_jwtca_assertion_deserialization_without_role() {
         &encoding_key,
     )
     .unwrap();
-
-    // Verify Claims deserializes without error despite missing `role` field due to #[serde(default)]
-    let decoded_claims: Claims = serde_json::from_value(raw_assertion_claims.clone()).unwrap();
-    assert_eq!(
-        decoded_claims.role, "",
-        "#[serde(default)] on Claims.role must populate empty string when field is missing in assertion"
-    );
-
-    // Perform RFC 7523 M2M token exchange at /v1/auth/token
     let token_exchange_payload = json!({
         "grantType": "client_credentials",
         "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
@@ -356,22 +351,13 @@ async fn test_ea_risk_m2m_pk_jwtca_assertion_deserialization_without_role() {
         .unwrap();
 
     let response = app.oneshot(req).await.unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "RFC 7523 M2M assertion without role field must exchange successfully for an API Bearer token"
-    );
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let auth_res: Value = serde_json::from_slice(&body_bytes).unwrap();
-    assert!(auth_res["token"].is_string());
-    assert_eq!(auth_res["claims"]["sub"], "m2m_autonomous_tracker");
-    assert_eq!(
-        auth_res["claims"]["role"], "editor",
-        "Client assertions without an explicit role default to 'editor' for operational M2M capability"
-    );
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert!(body.get("token").is_none());
 }
 
 // ==============================================================================
