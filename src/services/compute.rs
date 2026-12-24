@@ -1,14 +1,11 @@
 use crate::config::{RoleQuota, ServerConfig};
 use axum::http::StatusCode;
 use dashmap::DashMap;
-use deadpool_redis::{Config as DeadpoolConfig, Pool as RedisPool, Runtime};
-use moka::future::Cache as MokaCache;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
 
 /// Semaphores are keyed by (user, quota) so a role change cannot reuse a semaphore of the wrong size.
 pub type QuotaKey = (String, usize);
@@ -58,8 +55,6 @@ pub struct AstreaComputeEngine {
     pub job_quota: RoleQuota,
     /// How long a job may wait for a free pool slot (bounds queueing behind long jobs).
     pub queue_wait: Duration,
-    pub flight_tracker: MokaCache<u64, String>,
-    pub redis_pool: Option<RedisPool>,
 }
 
 impl AstreaComputeEngine {
@@ -84,32 +79,6 @@ impl AstreaComputeEngine {
         let heavy_limit = Arc::new(Semaphore::new(config.heavy_cores));
         let user_limits = Arc::new(DashMap::new());
 
-        let flight_tracker = MokaCache::builder()
-            .max_capacity(10_000)
-            .time_to_live(Duration::from_secs(300))
-            .build();
-
-        let redis_pool = if let Some(ref url) = config.redis_url {
-            if !url.trim().is_empty() {
-                match DeadpoolConfig::from_url(url).create_pool(Some(Runtime::Tokio1)) {
-                    Ok(pool) => {
-                        tracing::info!(
-                            "Initialized Redis L2 connection pool for AstreaComputeEngine"
-                        );
-                        Some(pool)
-                    }
-                    Err(err) => {
-                        warn!("Failed to create Redis L2 connection pool: {:?}", err);
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         Self {
             express_pool,
             heavy_pool,
@@ -118,8 +87,6 @@ impl AstreaComputeEngine {
             user_limits,
             job_quota: config.compute_job_quota.clone(),
             queue_wait: QUEUE_WAIT,
-            flight_tracker,
-            redis_pool,
         }
     }
 
@@ -216,70 +183,5 @@ impl AstreaComputeEngine {
             .await
             .map_err(|_| TIMED_OUT.to_string())?
             .map_err(|_| WORKER_PANICKED.to_string())
-    }
-
-    /// Executes compute within the L1/L2 Coalescing Swimlane Pipeline
-    pub async fn execute_compute<F>(
-        &self,
-        request_hash: u64,
-        estimated_ms: u64,
-        user_id: String,
-        user_role: String,
-        compute_closure: F,
-    ) -> Result<String, (StatusCode, String)>
-    where
-        F: FnOnce(CancellationToken) -> Result<String, String> + Send + 'static,
-    {
-        let cache_key = format!("astrea:compute:{}", request_hash);
-
-        let redis_pool = self.redis_pool.clone();
-        let this = self.clone();
-        let user_role_clone = user_role.clone();
-        let user_id_clone = user_id.clone();
-
-        let result = self
-            .flight_tracker
-            .try_get_with(request_hash, async move {
-                // 1. L2 Distributed Cache (Cluster-Global) via persistent Connection Pool
-                if let Some(ref pool) = redis_pool {
-                    if let Ok(mut conn) = pool.get().await {
-                        if let Ok(cached) = redis::cmd("GET")
-                            .arg(&cache_key)
-                            .query_async::<_, String>(&mut *conn)
-                            .await
-                        {
-                            debug!("L2 Redis HIT for compute key: {}", cache_key);
-                            return Ok(cached);
-                        }
-                    }
-                }
-
-                let data = this
-                    .run(
-                        estimated_ms,
-                        user_id_clone,
-                        user_role_clone,
-                        compute_closure,
-                    )
-                    .await?
-                    .map_err(|e: String| e)?;
-
-                // 6. Populate L2 Cache via persistent Connection Pool
-                if let Some(ref pool) = redis_pool {
-                    if let Ok(mut conn) = pool.get().await {
-                        let _ = redis::cmd("SETEX")
-                            .arg(&cache_key)
-                            .arg(300)
-                            .arg(&data)
-                            .query_async::<_, ()>(&mut *conn)
-                            .await;
-                    }
-                }
-
-                Ok(data)
-            })
-            .await;
-
-        result.map_err(|e: std::sync::Arc<String>| (error_status(&e), e.as_ref().clone()))
     }
 }

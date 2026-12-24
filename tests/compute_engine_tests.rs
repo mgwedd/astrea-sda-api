@@ -32,65 +32,6 @@ fn test_complexity_gatekeeper_rejection_and_estimation() {
 }
 
 #[tokio::test]
-async fn test_compute_engine_coalescing_swimlane_and_user_quota() {
-    let config = ServerConfig::from_env();
-    let engine = AstreaComputeEngine::new(&config);
-
-    let counter = Arc::new(AtomicUsize::new(0));
-
-    // 1. Single-Flight L1 Request Coalescing under 20 concurrent tasks
-    let mut handles = Vec::new();
-    for _ in 0..20 {
-        let eng = engine.clone();
-        let cnt = counter.clone();
-        handles.push(tokio::spawn(async move {
-            eng.execute_compute(
-                9999, // request_hash
-                100,  // estimated_ms <= 500 -> express pool
-                "user_123".to_string(),
-                "viewer".to_string(),
-                move |token| {
-                    if token.is_cancelled() {
-                        return Err("Cancelled".to_string());
-                    }
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    Ok("compute_result_data".to_string())
-                },
-            )
-            .await
-        }));
-    }
-
-    for h in handles {
-        let res = h.await.unwrap();
-        assert_eq!(res.unwrap(), "compute_result_data");
-    }
-
-    // Exactly 1 compute execution despite 20 concurrent requests due to L1 flight_tracker coalescing
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn test_admin_role_runs_under_its_own_quota() {
-    let config = ServerConfig::from_env();
-    let engine = AstreaComputeEngine::new(&config);
-
-    // Admin user should succeed without user quota restriction
-    let res = engine
-        .execute_compute(
-            12345,
-            50,
-            "admin_user_99".to_string(),
-            "admin".to_string(),
-            |_token| Ok("admin_success".to_string()),
-        )
-        .await;
-
-    assert!(res.is_ok());
-    assert_eq!(res.unwrap(), "admin_success");
-}
-
-#[tokio::test]
 async fn run_executes_on_rayon_express_pool_and_returns_inner_error_untouched() {
     let engine = AstreaComputeEngine::new(&ServerConfig::from_env());
     let name = engine
