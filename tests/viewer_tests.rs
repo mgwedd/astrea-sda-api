@@ -11,18 +11,26 @@ async fn get(app: axum::Router, path: &str) -> axum::response::Response {
 
 #[tokio::test]
 async fn shell_pages_carry_strict_security_headers() {
-    for path in ["/viewer", "/viewer/app.js", "/viewer/app.css"] {
+    for path in [
+        "/viewer",
+        "/viewer/app.js",
+        "/viewer/scene.js",
+        "/viewer/cesium-shim.js",
+        "/viewer/app.css",
+    ] {
         let res = get(viewer::router(None), path).await;
         assert_eq!(res.status(), 200, "{path}");
         let h = res.headers();
         let csp = h["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("default-src 'none'"), "{path}: {csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
         let script_src = csp
             .split(';')
             .find(|d| d.trim_start().starts_with("script-src"))
             .unwrap();
         assert!(!script_src.contains("unsafe-inline"), "{path}: {csp}");
+        assert!(!csp.contains("'unsafe-eval'"), "{path}: {csp}");
+        assert!(!script_src.contains("blob:"), "{path}: {csp}");
         assert!(
             !csp.contains("http"),
             "{path}: no third-party origin: {csp}"
@@ -64,7 +72,10 @@ async fn cesium_is_served_only_from_the_configured_dir() {
 
 #[test]
 fn token_is_never_persisted_by_the_client() {
-    let js = include_str!("../viewer/app.js");
+    let js = concat!(
+        include_str!("../viewer/app.js"),
+        include_str!("../viewer/scene.js")
+    );
     for banned in [
         "localStorage",
         "sessionStorage",
@@ -75,99 +86,86 @@ fn token_is_never_persisted_by_the_client() {
     }
 }
 
+/// The deep-link, request-building and error-text rules live in `viewer/scene.js` and are tested
+/// by behaviour in `viewer/tests/scene.test.mjs`. Node is required in CI; elsewhere (for example
+/// the image build stage, which has none) the run is skipped with a message.
 #[test]
-fn deep_link_hash_never_encodes_auth_tokens_or_observer_coordinates() {
-    let js = include_str!("../viewer/app.js");
-
-    // location.hash is supported exclusively for #scene= deep links
-    assert!(
-        js.contains("location.hash"),
-        "app.js must support #scene= hash deep linking"
-    );
-    assert!(
-        js.contains("#scene="),
-        "app.js must use #scene= prefix for deep linking"
-    );
-
-    // Strict security rule: tokens must NEVER be placed in the hash or storage
-    assert!(
-        !js.contains("location.hash = token"),
-        "token must never be assigned to location.hash"
-    );
-    assert!(
-        !js.contains("location.hash = `Bearer"),
-        "Bearer token must never be in location.hash"
-    );
-    assert!(
-        !js.contains("location.hash = 'Bearer"),
-        "Bearer token must never be in location.hash"
-    );
-
-    // Sanitization must explicitly strip token/auth keys and observer coordinates
-    assert!(
-        js.contains("sanitizeSceneConfig"),
-        "app.js must sanitize scene configurations"
-    );
-    for banned_key in [
-        "token", "auth", "jwt", "password", "observer", "lat", "lon", "altm",
-    ] {
-        assert!(
-            js.contains(banned_key),
-            "sanitizer in app.js must handle {banned_key}"
-        );
+fn scene_module_behaviour() {
+    let out = std::process::Command::new("node")
+        .args(["--test", "viewer/tests/scene.test.mjs"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    match out {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) if std::env::var_os("CI").is_none() => {
+            eprintln!("SKIPPED viewer/tests/scene.test.mjs: node not available ({e})")
+        }
+        Err(e) => panic!("node is required in CI: {e}"),
     }
 }
 
 #[test]
-fn compare_mode_ui_and_color_differentiation_are_present() {
+fn client_never_builds_markup_from_strings() {
+    for (file, js) in [
+        ("app.js", include_str!("../viewer/app.js")),
+        ("scene.js", include_str!("../viewer/scene.js")),
+    ] {
+        for banned in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "new Function",
+        ] {
+            assert!(!js.contains(banned), "{file} must not use {banned}");
+        }
+    }
+}
+
+#[test]
+fn every_element_the_client_looks_up_exists_once() {
     let html = include_str!("../viewer/index.html");
-    let css = include_str!("../viewer/app.css");
     let js = include_str!("../viewer/app.js");
+    let ids: std::collections::BTreeSet<&str> = js
+        .split("$(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(ids.len() > 20, "id scan found only {ids:?}");
+    for id in ids {
+        let n = html.matches(&format!("id=\"{id}\"")).count();
+        assert_eq!(n, 1, "#{id} appears {n} times in index.html");
+    }
+}
 
-    // UI elements in index.html
-    assert!(
-        html.contains("id=\"compare-mode\""),
-        "index.html must have compare-mode checkbox"
-    );
-    assert!(
-        html.contains("id=\"sat-b\""),
-        "index.html must have sat-b comparison selector"
-    );
-    assert!(
-        html.contains("id=\"layer-type\""),
-        "index.html must have layer-type selector"
-    );
-    assert!(
-        html.contains("id=\"share-link\""),
-        "index.html must have share-link button"
-    );
-    assert!(
-        html.contains("id=\"compare-legend\""),
-        "index.html must have compare legend"
-    );
+#[test]
+fn page_loads_nothing_from_another_origin() {
+    for (file, text) in [
+        ("index.html", include_str!("../viewer/index.html")),
+        ("app.css", include_str!("../viewer/app.css")),
+        ("app.js", include_str!("../viewer/app.js")),
+        ("scene.js", include_str!("../viewer/scene.js")),
+    ] {
+        for banned in ["http://", "https://", "\"//"] {
+            assert!(!text.contains(banned), "{file} refers to {banned}");
+        }
+    }
+}
 
-    // Differentiated color schemes in css and js
-    // Scene A: Cyan (#00e5ff / [0, 229, 255, 255])
-    // Scene B: Amber / Neon Orange (#ff9100 / [255, 145, 0, 255])
-    assert!(css.contains("#00e5ff"), "css must style Scene A in Cyan");
-    assert!(
-        css.contains("#ff9100"),
-        "css must style Scene B in Amber/Orange"
-    );
-    assert!(
-        js.contains("255, 145, 0, 255"),
-        "js must color Scene B entities in Orange"
-    );
-    assert!(
-        js.contains("0, 229, 255, 255"),
-        "js must color Scene A entities in Cyan"
-    );
-
-    // Entity collision prevention
-    assert!(
-        js.contains("compare_"),
-        "js must namespace comparison packet IDs to avoid entity collision"
-    );
-    assert!(js.contains("[A]"), "js must badge Scene A entities");
-    assert!(js.contains("[B]"), "js must badge Scene B entities");
+#[tokio::test]
+async fn assets_dir_without_cesium_is_not_served() {
+    // `VIEWER_ASSETS_DIR=""` resolves to the working directory, which holds Cargo.toml here.
+    let res = get(viewer::router(Some("".into())), "/viewer/cesium/Cargo.toml").await;
+    assert_eq!(res.status(), 404);
+    let res = get(
+        viewer::router(Some(env!("CARGO_MANIFEST_DIR").into())),
+        "/viewer/cesium/Cargo.toml",
+    )
+    .await;
+    assert_eq!(res.status(), 404);
 }
