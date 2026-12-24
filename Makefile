@@ -1,191 +1,137 @@
-# ==============================================================================
-# Astrea Space Domain Awareness (SDA) API - Self-Documenting Developer Makefile
-# ==============================================================================
+# Astrea SDA API developer tasks. `make` lists them.
 
-USER ?= admin_user
+SUBJECT ?= admin_user
 ROLE ?= admin
+TTL ?= 3600
+IMAGE ?= astrea-sda-api:latest
+
+# Exact versions, so every machine and CI generate and build with the same tools.
+FERN := npx --yes fern-api@5.143.1
+CARGO_WATCH_VERSION := 8.5.3
+CARGO_DENY_VERSION := 0.22.3
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build dev-hot dev prod prod-run prod-up check fmt lint test test-watch keys jwt qa smoke ui openapi sdk sdk-all sdk-ts sdk-typescript sdk-py sdk-python sdk-go sdk-java sdk-rust hooks install install-dev logs stop clean build-dev-hot build-dev build-prod urls
+.PHONY: help build prod prod-run dev dev-hot install install-dev keys hooks check fmt lint test \
+	test-watch bench-views deny jwt qa qa-all smoke ui openapi sdk sdk-ts sdk-python sdk-go sdk-java \
+	sdk-rust logs urls stop clean
 
-help: ## Display this self-documenting developer help menu
-	@echo "=============================================================================="
-	@echo "🛰️  Astrea SDA API Developer Makefile"
-	@echo "=============================================================================="
-	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
-	@echo ""
+help: ## List the targets
+	@awk 'BEGIN {FS = ":.*## "} \
+		/^##@ / {printf "\n%s\n", substr($$0, 5)} \
+		/^[a-zA-Z_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-##@ Build & Containers
+##@ Setup
 
-build: ## Build production container image (alias for make prod)
-	@if [ "$(filter-out build,$(MAKECMDGOALS))" = "" ]; then \
-		./scripts/docker-build.sh; \
-	fi
+install-dev: keys hooks ## Create keys and .env, enable the git hooks, install cargo-watch and commitlint
+	command -v cargo-watch > /dev/null || cargo install cargo-watch --version $(CARGO_WATCH_VERSION) --locked
+	npm ci
 
-dev-hot: ## Run host app + Docker dev stack (Postgres + Redis + Caddy) with sub-second hot-reload
-	@./scripts/docker-dev-hot.sh
+install: ## Install the binary into ~/.cargo/bin
+	cargo install --path . --locked
 
-dev: ## Run containerized local dev stack (cargo-watch + Postgres + Redis + Caddy)
-	@./scripts/docker-dev.sh
-
-prod-run: ## Run production multi-container stack locally (api + Postgres + Redis + Caddy)
-	@./scripts/docker-prod.sh
-
-prod-up: prod-run ## Alias for make prod-run
-
-prod: ## Build optimized production container image with build verification tests
-	@./scripts/docker-build.sh
-
-build-dev-hot: dev-hot
-build-dev: dev
-build-prod: prod
-
-
-
-##@ Installation & Setup
-
-install: ## Install compiled binary locally into ~/.cargo/bin
-	@echo "Installing astrea-sda-api binary locally..."
-	cargo install --path .
-	@echo "✅ Installed astrea-sda-api binary into ~/.cargo/bin/astrea-sda-api"
-
-install-dev: keys hooks install ## Full developer onboarding (keys, hooks, cargo-watch, fern, binary)
-	@echo "=========================================================="
-	@echo "🛠️ Installing Local Developer Tooling & Dependencies..."
-	@echo "=========================================================="
-	@if ! command -v cargo-watch &> /dev/null; then \
-		echo "📦 Installing cargo-watch for hot reloading..."; \
-		cargo install cargo-watch; \
-	else \
-		echo "✅ cargo-watch is already installed"; \
-	fi
-	@if ! command -v fern &> /dev/null && command -v npm &> /dev/null; then \
-		echo "📦 Installing fern-api CLI for SDK generation..."; \
-		npm install -g fern-api || true; \
-	fi
-	@if command -v npm &> /dev/null; then \
-		echo "📦 Installing commitlint dependencies..."; \
-		npm install --silent; \
-	fi
-	@echo "=========================================================="
-	@echo "✅ Developer environment fully initialized!"
-	@echo "=========================================================="
-
-keys: ## Auto-generate local RSA 2048 keypair in .keys/ (TLS managed by Caddy)
+keys: ## Create .keys/ (JWT signing pair) and .env (compose passwords); keeps existing values
 	@./scripts/setup-keys.sh
 
-hooks: ## Install Git quality hooks (pre-commit fmt/lint & commit-msg commitlint)
+hooks: ## Enable the git hooks in .githooks
 	@./scripts/setup-hooks.sh
 
-##@ Code Quality & Testing
+##@ Run
 
-check: ## Fast offline compilation check without generating binaries
-	cargo check --offline
+dev-hot: ## API on the host with reload; PostgreSQL, Redis and Caddy in Docker
+	@./scripts/docker-dev-hot.sh
 
-fmt: ## Format Rust codebase using cargo fmt
-	cargo fmt
+dev: ## Everything in Docker, with reload
+	@./scripts/docker-dev.sh
 
-lint: ## Run cargo clippy lints with strict warning enforcement (-D warnings)
-	cargo clippy --all-targets --all-features --offline -- -D warnings
+prod-run: ## Release image in production mode on this machine, with PostgreSQL, Redis and Caddy
+	@./scripts/docker-prod.sh
 
-test: ## Run full workspace test suite offline
-	cargo test --offline
-
-bench-views: ## Run empirical view compute cost benchmarks across orbit regimes
-	cargo test --test view_benchmarks_tests --release --offline -- --ignored --nocapture
-
-test-watch: ## Continuously run workspace test suite on source file changes
-	cargo watch -x 'test --offline'
-
-##@ Authentication & Testing
-
-jwt: keys ## Generate signed RS256 Bearer JWT test token (usage: make jwt USER=admin_user ROLE=admin)
-	@./scripts/make-jwt.sh $(USER) $(ROLE)
-
-qa: ## Run comprehensive end-to-end QA suite across In-Memory and Distributed stacks
-	@python3 scripts/run_e2e_qa.py
-
-smoke: ## Run 10-step live smoke test against running API server (default: http://localhost:8080)
-	@./scripts/qa-smoke-test.sh
-
-##@ OpenAPI & SDK Generation
-
-ui: ## Launch interactive OpenAPI UI documentation selector
+ui: ## API on the host with in-memory storage, Swagger UI on http://localhost:8080
 	@./scripts/dev-ui.sh
 
-openapi: ## Verify OpenAPI 3.0 schema contract stability and JSON sync
-	cargo test --test openapi_contract_tests
+urls: ## Print the local addresses
+	@echo "Gateway (all stacks)   https://sda.localtest.me:8443   https://localhost:8443"
+	@echo "API, dev and prod-run  http://localhost:8880"
+	@echo "API, dev-hot and ui    http://localhost:8080"
+	@echo "Paths                  /  /docs  /viewer  /v1/...  /health  /ready"
 
-sdk: sdk-all ## Generate all client SDKs (TypeScript, Python, Go, Java, Rust)
-
-sdk-all: ## Generate all SDKs via Fern
-	@if command -v fern &> /dev/null; then \
-		fern generate --group local; \
-	else \
-		npx fern generate --group local; \
-	fi
-
-sdk-ts: sdk-typescript ## Shortcut for make sdk-typescript
-sdk-typescript: ## Generate TypeScript / Node.js SDK
-	@if command -v fern &> /dev/null; then \
-		fern generate --group ts; \
-	else \
-		npx fern generate --group ts; \
-	fi
-
-sdk-py: sdk-python ## Shortcut for make sdk-python
-sdk-python: ## Generate Python SDK
-	@if command -v fern &> /dev/null; then \
-		fern generate --group python; \
-	else \
-		npx fern generate --group python; \
-	fi
-
-sdk-go: ## Generate Go SDK
-	@if command -v fern &> /dev/null; then \
-		fern generate --group go; \
-	else \
-		npx fern generate --group go; \
-	fi
-
-sdk-java: ## Generate Java SDK
-	@if command -v fern &> /dev/null; then \
-		fern generate --group java; \
-	else \
-		npx fern generate --group java; \
-	fi
-
-sdk-rust: ## Generate Rust SDK
-	@if command -v fern &> /dev/null; then \
-		fern generate --group rust; \
-	else \
-		npx fern generate --group rust; \
-	fi
-
-##@ Docker Operations & Gateway
-logs: ## Stream Docker container logs
+logs: ## Follow the container logs of prod-run
 	docker compose logs -f
 
-urls: ## Print all accessible Caddy HTTPS and HTTP URLs
-	@echo "=========================================================="
-	@echo "⚡ Astrea SDA API - Caddy Gateway Endpoints"
-	@echo "=========================================================="
-	@echo "   - HTTPS (Automatic TLS) : https://sda.localtest.me:8443 (or https://localhost:8443)"
-	@echo "   - Interactive Swagger UI: https://sda.localtest.me:8443/ (or /swagger-ui/)"
-	@echo "   - ReDoc Interactive Docs: https://sda.localtest.me:8443/docs"
-	@echo "   - Direct API Endpoints  : https://sda.localtest.me:8443/v1/... (or /api/v1/...)"
-	@echo "   - HTTP Local Gateway    : http://sda.localtest.me:8888 (or http://localhost:8888)"
-	@echo "   - Direct Container Port : http://localhost:8880"
-	@echo "   (Zero accounts, zero signups, zero /etc/hosts edits required)"
-	@echo "=========================================================="
-
-stop: ## Stop all running Docker containers across environments
-	-docker compose down
+stop: ## Stop the containers of every stack (volumes are kept)
+	-docker compose --profile local down
 	-docker compose -f docker-compose.dev.yml down
 	-docker compose -f docker-compose.dev-hot.yml down
 
-clean: stop ## Stop Docker containers and clean target build directory
+clean: stop ## Stop the containers and delete target/
 	cargo clean
 
+##@ Build
 
+build: ## Build the production image; the tests run inside the build (IMAGE=name:tag)
+	@./scripts/docker-build.sh $(IMAGE)
+
+prod: build ## Alias for build
+
+##@ Checks
+
+check: ## Compile without producing binaries
+	cargo check --offline
+
+fmt: ## Format the Rust code
+	cargo fmt
+
+lint: ## Clippy with warnings as errors
+	cargo clippy --all-targets --all-features --offline -- -D warnings
+
+test: ## Run the test suite
+	cargo test --offline
+
+test-watch: ## Run the test suite on every change
+	cargo watch -x 'test --offline'
+
+openapi: ## Check that api-docs/openapi.json matches the code
+	cargo test --offline --test openapi_contract_tests
+
+deny: ## Check dependencies for advisories, licences and sources (deny.toml)
+	@command -v cargo-deny > /dev/null || { \
+		echo "cargo-deny is missing: cargo install cargo-deny --version $(CARGO_DENY_VERSION) --locked"; exit 1; }
+	cargo deny --locked check
+
+bench-views: ## Measure the compute cost of the views
+	cargo test --test view_benchmarks_tests --release --offline -- --ignored --nocapture
+
+##@ Test a running API
+
+jwt: ## Print a development access token (SUBJECT, ROLE, TTL)
+	@./scripts/make-jwt.sh "$(SUBJECT)" "$(ROLE)" "$(TTL)"
+
+smoke: ## Read-only smoke test (API_URL, TOKEN)
+	@./scripts/qa-smoke-test.sh
+
+qa: ## End-to-end checks with in-memory storage
+	@python3 scripts/run_e2e_qa.py --profile memory
+
+qa-all: ## End-to-end checks, also against PostgreSQL and Redis (needs the dev-hot containers)
+	@python3 scripts/run_e2e_qa.py --profile all
+
+##@ Client SDKs (Fern)
+
+sdk: ## Generate every SDK
+	$(FERN) generate --group local
+
+sdk-ts: ## Generate the TypeScript SDK
+	$(FERN) generate --group ts
+
+sdk-python: ## Generate the Python SDK
+	$(FERN) generate --group python
+
+sdk-go: ## Generate the Go SDK
+	$(FERN) generate --group go
+
+sdk-java: ## Generate the Java SDK
+	$(FERN) generate --group java
+
+sdk-rust: ## Generate the Rust SDK
+	$(FERN) generate --group rust
