@@ -37,11 +37,18 @@ else
   key=.keys/rsa_private.pem
 fi
 
+# The same scopes the API grants each role when it issues a token itself.
+case "$role" in
+  viewer) scope="read:satellites" ;;
+  editor) scope="read:satellites write:satellites" ;;
+  admin) scope="read:satellites write:satellites admin:satellites" ;;
+esac
+
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
 now="$(date +%s)"
 header='{"alg":"RS256","typ":"JWT"}'
-claims="{\"iss\":\"astrea-sda-api\",\"aud\":\"astrea-sda-api\",\"sub\":\"$subject\",\"role\":\"$role\",\"iat\":$now,\"exp\":$((now + ttl))}"
+claims="{\"iss\":\"astrea-sda-api\",\"aud\":\"astrea-sda-api\",\"sub\":\"$subject\",\"role\":\"$role\",\"scope\":\"$scope\",\"iat\":$now,\"nbf\":$now,\"exp\":$((now + ttl))}"
 input="$(printf '%s' "$header" | b64url).$(printf '%s' "$claims" | b64url)"
 signature="$(printf '%s' "$input" | openssl dgst -sha256 -sign "$key" -binary | b64url)"
 
