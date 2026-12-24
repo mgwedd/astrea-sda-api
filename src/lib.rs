@@ -184,17 +184,28 @@ pub fn default_auth_provider() -> std::sync::Arc<dyn auth::provider::AuthProvide
 pub fn create_router_with_auth_and_limiter(
     repo: SatelliteRepository,
     auth_provider: std::sync::Arc<dyn auth::provider::AuthProvider>,
-    limiter: std::sync::Arc<dyn services::ratelimit::RateLimiter>,
+    limits: services::ratelimit::RateLimits,
 ) -> Router {
+    let limit = |limiter: services::ratelimit::RouteLimiter| {
+        axum::middleware::from_fn_with_state(
+            limiter,
+            services::ratelimit::middleware::rate_limit_layer,
+        )
+    };
+
+    // Credential endpoints have their own, stricter budget; `/me` is charged to the API's.
     let auth_routes = Router::new()
         .route("/signup", post(auth::signup_handler))
         .route("/login", post(auth::login_handler))
         .route("/token", post(auth::token_exchange_handler))
-        .route("/me", get(auth::me_handler))
+        .route_layer(limit(limits.auth))
+        .route(
+            "/me",
+            get(auth::me_handler).layer(limit(limits.api.clone())),
+        )
         .with_state(auth_provider);
 
     let api_routes = Router::new()
-        .nest("/auth", auth_routes)
         .route(
             "/satellites",
             post(handlers::create_satellite).get(handlers::list_satellites),
@@ -270,10 +281,8 @@ pub fn create_router_with_auth_and_limiter(
             post(handlers::evaluate_sensor_passes_handler),
         )
         .with_state(repo)
-        .layer(axum::middleware::from_fn_with_state(
-            limiter,
-            services::ratelimit::middleware::rate_limit_layer,
-        ));
+        .layer(limit(limits.api))
+        .nest("/auth", auth_routes);
 
     const REDOC_HTML: &str = r#"<!DOCTYPE html>
 <html>
@@ -312,7 +321,7 @@ pub fn create_router_with_auth(
     create_router_with_auth_and_limiter(
         repo,
         auth_provider,
-        std::sync::Arc::new(services::ratelimit::NoOpRateLimiter),
+        services::ratelimit::RateLimits::disabled(),
     )
 }
 

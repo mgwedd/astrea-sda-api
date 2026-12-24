@@ -1,175 +1,101 @@
-//! Token Bucket Rate Limiter — Redis-backed with atomic Lua script.
+//! Token bucket.
 //!
-//! Classic token-bucket: a bucket holds up to `max_tokens` tokens. Tokens refill at
-//! `refill_rate` tokens per second continuously. Each request consumes one token.
-//! Allows controlled bursts up to bucket capacity while enforcing a steady average rate.
-//!
-//! Uses a Redis HASH with two fields: `tokens` (current count) and `last_refill`
-//! (timestamp of last refill in seconds with fractional precision). The entire
-//! refill-check-consume cycle runs inside a single Lua EVAL call for atomicity.
+//! A bucket holds up to `capacity` tokens and refills continuously at `refill_per_sec`. Each
+//! request takes one token, so bursts up to the capacity are allowed while the average rate is
+//! held to the refill rate.
 //!
 //! Reference: <https://redis.io/tutorials/howtos/ratelimiting/#4-token-bucket>
 
-use super::{RateLimitDecision, RateLimitError, RateLimiter};
-use async_trait::async_trait;
-use redis::aio::ConnectionManager;
-use std::time::{SystemTime, UNIX_EPOCH};
+use super::{retry_after, RateLimitDecision};
 
-/// Atomic Lua script for the token bucket algorithm.
+/// Atomic Lua script, equivalent to [`Bucket::take`].
 ///
-/// On each invocation:
-/// 1. Reads current state via `HGETALL`. On first request the hash doesn't exist,
-///    so tokens defaults to `max_tokens` (a full bucket).
-/// 2. Computes `elapsed * refill_rate` to determine accumulated tokens since last
-///    request. Caps at `max_tokens` so tokens don't grow unbounded.
-/// 3. If at least one token is available, decrements and sets `allowed = 1`.
-/// 4. Persists updated state via `HSET` with a TTL of `max_tokens / refill_rate + 1`
-///    (time to fully refill plus a buffer) so idle keys auto-delete.
-/// 5. Timestamp comes from the caller, not Redis's clock — deterministic and testable.
+/// KEYS[1] = hash with fields `tokens` and `last_refill`; absent means a full bucket
+/// ARGV[1] = capacity
+/// ARGV[2] = tokens per second
+/// ARGV[3] = caller's time in seconds. Replica clocks differ slightly, so a time behind
+///           `last_refill` adds nothing and never moves `last_refill` back.
 ///
-/// Returns: `{allowed (0|1), remaining_tokens}`
+/// The key expires once the bucket would be full again.
+///
+/// Returns `{allowed (0|1), tokens left (string, fractional)}`
 pub const TOKEN_BUCKET_SCRIPT: &str = r#"
 local key = KEYS[1]
 local max_tokens = tonumber(ARGV[1])
 local refill_rate = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 
-local data = redis.call('HGETALL', key)
-local tokens = max_tokens
-local last_refill = now
+local data = redis.call('HMGET', key, 'tokens', 'last_refill')
+local tokens = tonumber(data[1] or '') or max_tokens
+local last_refill = tonumber(data[2] or '') or now
 
-if #data > 0 then
-    local fields = {}
-    for i = 1, #data, 2 do
-        fields[data[i]] = data[i + 1]
-    end
-    tokens = tonumber(fields['tokens']) or max_tokens
-    last_refill = tonumber(fields['last_refill']) or now
-end
-
--- Refill tokens based on elapsed time (continuous)
-local elapsed = now - last_refill
-local new_tokens = elapsed * refill_rate
-tokens = math.min(max_tokens, tokens + new_tokens)
+now = math.max(now, last_refill)
+tokens = math.min(max_tokens, tokens + (now - last_refill) * refill_rate)
 
 local allowed = 0
-local remaining = tokens
-
 if tokens >= 1 then
     tokens = tokens - 1
-    remaining = tokens
     allowed = 1
 end
 
-redis.call('HSET', key, 'tokens', tostring(tokens), 'last_refill', tostring(now))
+redis.call('HSET', key, 'tokens', tostring(tokens), 'last_refill', string.format('%.6f', now))
 redis.call('EXPIRE', key, math.ceil(max_tokens / refill_rate) + 1)
 
-return { allowed, math.floor(remaining) }
+return { allowed, tostring(tokens) }
 "#;
 
-/// Token bucket rate limiter backed by Redis.
-pub struct TokenBucketLimiter {
-    redis_conn: ConnectionManager,
-    max_tokens: u64,
-    refill_rate: f64,
-    key_prefix: String,
-    script: redis::Script,
-    trust_forwarded_for: bool,
+/// One client's bucket.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bucket {
+    capacity: u32,
+    refill_per_sec: f64,
+    tokens: f64,
+    last_refill: f64,
 }
 
-impl TokenBucketLimiter {
-    /// Create a new token bucket limiter.
-    ///
-    /// * `max_tokens` — maximum tokens the bucket can hold (burst capacity).
-    /// * `refill_rate` — tokens added per second (continuous refill).
-    /// * `key_prefix` — Redis key prefix (e.g., `"rl:"`).
-    pub fn new(
-        redis_conn: ConnectionManager,
-        max_tokens: u64,
-        refill_rate: f64,
-        key_prefix: String,
-    ) -> Self {
-        Self::with_trust(redis_conn, max_tokens, refill_rate, key_prefix, false)
-    }
-
-    /// Create a new token bucket limiter with explicit `trust_forwarded_for` configuration.
-    pub fn with_trust(
-        redis_conn: ConnectionManager,
-        max_tokens: u64,
-        refill_rate: f64,
-        key_prefix: String,
-        trust_forwarded_for: bool,
-    ) -> Self {
+impl Bucket {
+    pub(super) fn new(now: f64, capacity: u32, refill_per_sec: f64) -> Self {
         Self {
-            redis_conn,
-            max_tokens,
-            refill_rate,
-            key_prefix,
-            script: redis::Script::new(TOKEN_BUCKET_SCRIPT),
-            trust_forwarded_for,
+            capacity,
+            refill_per_sec,
+            tokens: f64::from(capacity),
+            last_refill: now,
         }
     }
-}
 
-#[async_trait]
-impl RateLimiter for TokenBucketLimiter {
-    fn trust_forwarded_for(&self) -> bool {
-        self.trust_forwarded_for
-    }
-    async fn check(&self, key: &str) -> Result<RateLimitDecision, RateLimitError> {
-        let redis_key = format!("{}tb:{}", self.key_prefix, key);
-
-        // Seconds with fractional precision (matches tutorial: Date.now() / 1000)
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-
-        let mut conn = self.redis_conn.clone();
-        let result: Vec<i64> = self
-            .script
-            .key(&redis_key)
-            .arg(self.max_tokens)
-            .arg(self.refill_rate)
-            .arg(now)
-            .invoke_async(&mut conn)
-            .await?;
-
-        let allowed = result.first().copied().unwrap_or(0) == 1;
-        let remaining = result.get(1).copied().unwrap_or(0).max(0) as u64;
-
-        let retry_after = if !allowed {
-            // Time until one token refills: 1 / refill_rate seconds
-            Some(std::time::Duration::from_secs_f64(
-                (1.0 / self.refill_rate).ceil(),
-            ))
-        } else {
-            None
-        };
-
-        Ok(RateLimitDecision {
-            allowed,
-            remaining,
-            limit: self.max_tokens,
-            retry_after,
-        })
+    fn refill(&mut self, now: f64) {
+        let now = now.max(self.last_refill);
+        self.tokens = (self.tokens + (now - self.last_refill) * self.refill_per_sec)
+            .min(self.capacity.into());
+        self.last_refill = now;
     }
 
-    fn algorithm_name(&self) -> &'static str {
-        "token_bucket"
+    /// Share of the capacity in use at `now`; 0 for an idle client.
+    pub(super) fn usage(mut self, now: f64) -> f64 {
+        self.refill(now);
+        1.0 - self.tokens / f64::from(self.capacity)
     }
 
-    fn is_enabled(&self) -> bool {
-        true
+    pub(super) fn take(&mut self, now: f64) -> RateLimitDecision {
+        self.refill(now);
+        let allowed = self.tokens >= 1.0;
+        if allowed {
+            self.tokens -= 1.0;
+        }
+        decision(allowed, self.tokens, self.capacity, self.refill_per_sec)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_lua_script_parses() {
-        let _script = redis::Script::new(TOKEN_BUCKET_SCRIPT);
+pub(super) fn decision(
+    allowed: bool,
+    tokens: f64,
+    capacity: u32,
+    refill_per_sec: f64,
+) -> RateLimitDecision {
+    RateLimitDecision {
+        allowed,
+        remaining: tokens.max(0.0) as u64,
+        limit: u64::from(capacity),
+        retry_after: (!allowed).then(|| retry_after((1.0 - tokens) / refill_per_sec)),
     }
 }
