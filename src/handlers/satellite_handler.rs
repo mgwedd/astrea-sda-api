@@ -1455,7 +1455,7 @@ pub async fn calculate_collision_probability(
         req.sigma_1_m,
         req.sigma_2_m,
         req.miss_angle_deg.unwrap_or(0.0),
-    );
+    )?;
 
     Ok(Json(res))
 }

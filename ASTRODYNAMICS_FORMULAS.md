@@ -1014,6 +1014,8 @@ $$
 R_{\text{hbr}} = R_1 + R_2
 $$
 
+`hardBodyRadiusM` is used exactly as supplied; there is no lower floor. A value that is not finite and positive is an error.
+
 ### 10.5 Foster 2D Integral & Akella-Alfriend Closed Form
 The exact collision probability is the integral of the 2D Gaussian density over the hard-body disk of radius $R_{\text{hbr}}$, with Gaussian mean at the miss vector:
 
@@ -1050,7 +1052,9 @@ $$
 P_c \approx \exp\left( -\frac{d^2}{2\sigma^2} \right) \left[ 1 - \exp\left( -\frac{R_{\text{hbr}}^2}{2\sigma^2} \right) \right] \;\approx\; \frac{R_{\text{hbr}}^2}{2\sigma^2} \exp\left( -\frac{d^2}{2\sigma^2} \right)
 $$
 
-**Implementation.** `POST /v1/conjunctions/collision-probability` takes the principal-axis $1\sigma$ values `sigma1M`, `sigma2M` (required, $>0$) and optionally `missAngleDeg`, the angle of the miss vector from the $\sigma_1$ axis (default $0$), so $m_1 = d\cos\alpha$, $m_2 = d\sin\alpha$. $P_c$ is always computed with the erf quadrature (substitution $u_1 = R_{\text{hbr}}\sin t$, composite Simpson, 20 000 panels). Conjunction screening (§10.1) reports no $P_c$ because TLEs carry no covariance.
+**Implementation.** `POST /v1/conjunctions/collision-probability` takes the principal-axis $1\sigma$ values `sigma1M`, `sigma2M` (required, $>0$) and optionally `missAngleDeg`, the angle of the miss vector from the $\sigma_1$ axis (default $0$), so $m_1 = d\cos\alpha$, $m_2 = d\sin\alpha$. $P_c$ is always computed with the erf quadrature (substitution $u_1 = R_{\text{hbr}}\sin t$, composite Simpson). The range is limited to $\pm 10\sigma_1$ around the density's largest value on the disk, $\operatorname{clamp}(m_1, \pm R_{\text{hbr}})$, and split there and where the chord half-width $w(u_1)$ equals $|m_2|$ and $|m_2| \pm 8\sigma_2$, with 1000 panels per piece, so a covariance much thinner than the disk is resolved. The erf difference is evaluated with $\operatorname{erfc}$ to avoid cancellation. Verified to $10^{-8}$ relative against $1 - e^{-R^2/2\sigma^2}$ for $\sigma / R$ from $10^{-5}$ to $10^{2}$, and to $10^{-7}$ against the noncentral $\chi^2$ (Rician) series.
+
+**Validity.** A miss distance that is negative or not finite, a non-finite angle, a $\sigma_i$, $R_{\text{hbr}}$ or relative speed that is not finite and positive, or a non-finite result is an error. The integral assumes rectilinear relative motion while the objects cross the covariance ellipsoid. `shortEncounterValid` is false when the half-crossing time $3\sigma_{\max}/v_{\text{rel}}$ exceeds 75 s: differential gravity bends the path by about $\tfrac{3}{2}(n t)^2$ of the separation, i.e. $1\%$ at 75 s in LEO. Conjunction screening (§10.1) reports no $P_c$ because TLEs carry no covariance.
 
 ### 10.6 Probability Dilution Region & Operational Thresholds
 - **Direct Hit ($d = 0$, isotropic only)**:
@@ -1058,9 +1062,15 @@ $$
   P_c = 1 - \exp\left( -\frac{R_{\text{hbr}}^2}{2\sigma^2} \right)
   $$
   For anisotropic covariance with $d = 0$ no elementary closed form exists; use the quadrature of §10.5.
-- **Dilution Phenomenon**: As tracking uncertainty becomes arbitrarily large (both $\sigma_i \to \infty$), $P_c \to 0$. NASA CARA conjunction monitoring flags low-$P_c$ events with high uncertainty as indeterminate rather than safe.
-- **Risk Categorization (NASA CARA Guidelines)**:
-  - **Critical ($P_c \ge 10^{-4}$)**: Collision Avoidance Maneuver (CAM) mandatory.
+- **Dilution Phenomenon**: As tracking uncertainty becomes arbitrarily large (both $\sigma_i \to \infty$), $P_c \to 0$. A low $P_c$ caused by high uncertainty is therefore indeterminate rather than safe. With the covariance scaled as $\sigma_i \to k\sigma_i$, the supplied covariance is diluted (`isDiluted`) when $P_c(k)$ peaks at $k^\ast < 1$, and `maxCollisionProbability` is then $\max_k P_c(k)$. For $R_{\text{hbr}} \ll \sigma_{\min}$ the peak is at
+  $$
+  k^{\ast 2} = \frac{1}{2}\left(\frac{m_1^2}{\sigma_1^2} + \frac{m_2^2}{\sigma_2^2}\right), \qquad P_{c,\max} \approx \frac{R_{\text{hbr}}^2}{2 e\, k^{\ast 2} \sigma_1 \sigma_2}
+  $$
+  The code starts from this $k^\ast$ and searches $\ln k$ within $\pm 8$ on the full quadrature (step 0.25, then ternary search to $10^{-4}$). If $d \le R_{\text{hbr}}$ the maximum is 1, as $k \to 0$.
+- **Risk Categorization** (first match applies):
+  - **Critical ($P_c \ge 10^{-4}$)**: Collision Avoidance Maneuver (CAM) planning recommended.
+  - **Indeterminate (slow encounter)**: `shortEncounterValid` is false.
+  - **Indeterminate (diluted covariance)**: `isDiluted` is true.
   - **Elevated ($10^{-5} \le P_c < 10^{-4}$)**: Heightened radar tasking and maneuver planning.
   - **Low ($10^{-7} \le P_c < 10^{-5}$)**: Routine tracking monitoring.
   - **Negligible ($P_c < 10^{-7}$)**: Nominal pass, no action required.

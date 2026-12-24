@@ -747,33 +747,103 @@ pub fn calculate_illumination(
 /// spec 10.5 (substitution u1 = R sin(t) removes the endpoint singularity; Simpson in t).
 /// All lengths in metres; (m1, m2) is the miss vector in the principal-axis frame.
 pub fn foster_pc_principal_axes(r_hbr: f64, sigma_1: f64, sigma_2: f64, m1: f64, m2: f64) -> f64 {
-    const STEPS: usize = 20_000; // even
+    foster_pc_with_steps(r_hbr, sigma_1, sigma_2, m1, m2, 1000)
+}
+
+/// `foster_pc_principal_axes` with `steps` (even) Simpson panels between breakpoints. The
+/// breakpoints follow the integrand's own length scales, so a covariance much thinner than the
+/// disk is resolved instead of falling between fixed nodes.
+fn foster_pc_with_steps(r: f64, sigma_1: f64, sigma_2: f64, m1: f64, m2: f64, steps: usize) -> f64 {
     let s2 = sigma_2 * std::f64::consts::SQRT_2;
     let m2 = m2.abs();
     let integrand = |t: f64| {
         let (sin_t, cos_t) = t.sin_cos();
-        let u1 = r_hbr * sin_t;
-        let w = r_hbr * cos_t;
+        let u1 = r * sin_t;
+        let w = r * cos_t;
         let g = (-(u1 - m1).powi(2) / (2.0 * sigma_1 * sigma_1)).exp()
             / (sigma_1 * (2.0 * std::f64::consts::PI).sqrt());
         // 0.5 [erf((w - m2)/s2) - erf((-w - m2)/s2)], rewritten with erfc to avoid cancellation
         let band = 0.5 * (libm::erfc((m2 - w) / s2) - libm::erfc((m2 + w) / s2));
-        g * band * r_hbr * cos_t
+        g * band * r * cos_t
     };
-    let (lo, hi) = (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-    let h = (hi - lo) / STEPS as f64;
-    let mut sum = integrand(lo) + integrand(hi);
-    for k in 1..STEPS {
-        let w = if k % 2 == 1 { 4.0 } else { 2.0 };
-        sum += w * integrand(lo + k as f64 * h);
+
+    // Along axis 1 the density is negligible 10 sigma from its largest value on the disk.
+    let centre = m1.clamp(-r, r);
+    let (lo, hi) = (
+        (centre - 10.0 * sigma_1).max(-r),
+        (centre + 10.0 * sigma_1).min(r),
+    );
+    let mut cuts = vec![lo, centre, hi];
+    // Along axis 2 the band switches on where the chord half-width w passes |m2|.
+    for k in [-8.0, 0.0, 8.0] {
+        let w = m2 + k * sigma_2;
+        if w > 0.0 && w < r {
+            let u = (r * r - w * w).sqrt();
+            cuts.extend([-u, u]);
+        }
     }
-    (sum * h / 3.0).clamp(0.0, 1.0)
+    cuts.retain(|u| (lo..=hi).contains(u));
+    cuts.sort_by(f64::total_cmp);
+
+    let total: f64 = cuts
+        .windows(2)
+        .map(|c| {
+            let (a, b) = ((c[0] / r).asin(), (c[1] / r).asin());
+            let h = (b - a) / steps as f64;
+            let inner: f64 = (1..steps)
+                .map(|k| if k % 2 == 1 { 4.0 } else { 2.0 } * integrand(a + k as f64 * h))
+                .sum();
+            (integrand(a) + integrand(b) + inner) * h / 3.0
+        })
+        .sum();
+    total.min(1.0)
 }
+
+/// Largest Pc over every scaling k of the covariance (sigma -> k sigma), with the k that gives it
+/// (spec 10.6). A miss inside the hard-body disk tends to certain collision as k -> 0.
+fn max_pc_over_covariance_scale(
+    r: f64,
+    sigma_1: f64,
+    sigma_2: f64,
+    m1: f64,
+    m2: f64,
+) -> (f64, f64) {
+    if m1.hypot(m2) <= r {
+        return (0.0, 1.0);
+    }
+    let pc = |ln_k: f64, steps| {
+        let k = ln_k.exp();
+        foster_pc_with_steps(r, k * sigma_1, k * sigma_2, m1, m2, steps)
+    };
+    // Constant-density optimum k^2 = (m1^2/s1^2 + m2^2/s2^2)/2; a finite disk only shifts it.
+    let k0 = ((m1 / sigma_1).hypot(m2 / sigma_2) / std::f64::consts::SQRT_2).ln();
+    const GRID: f64 = 0.25;
+    let best = (-32..=32)
+        .map(|i| k0 + f64::from(i) * GRID)
+        .max_by(|a, b| pc(*a, 64).total_cmp(&pc(*b, 64)))
+        .unwrap_or(k0);
+    let (mut lo, mut hi) = (best - GRID, best + GRID);
+    while hi - lo > 1e-4 {
+        let third = (hi - lo) / 3.0;
+        if pc(lo + third, 64) < pc(hi - third, 64) {
+            lo += third;
+        } else {
+            hi -= third;
+        }
+    }
+    let ln_k = (lo + hi) / 2.0;
+    (ln_k.exp(), pc(ln_k, 1000))
+}
+
+/// Longest half-crossing time 3 sigma_max / v_rel (s) for which relative motion counts as linear.
+/// Differential gravity bends the path by about 1.5 (n t)^2 of the separation, 1 % at 75 s in LEO.
+const MAX_LINEAR_ENCOUNTER_S: f64 = 75.0;
 
 /// Computes Foster 2D encounter-plane collision probability (Pc) from principal-axis
 /// 1-sigma uncertainties (sigma_1_m, sigma_2_m) of the combined encounter-plane covariance.
 /// `miss_angle_deg` is the angle of the miss vector from the sigma_1 axis.
-/// The covariance is never circularized (spec 10.5).
+/// The covariance is never circularized (spec 10.5). Inputs that are non-finite, or not positive
+/// where they must be, are errors; a diluted or slow encounter is never labelled as safe.
 pub fn calculate_foster_collision_probability(
     miss_distance_km: f64,
     relative_velocity_kms: f64,
@@ -781,22 +851,60 @@ pub fn calculate_foster_collision_probability(
     sigma_1_m: f64,
     sigma_2_m: f64,
     miss_angle_deg: f64,
-) -> CollisionProbabilityResponse {
-    let d_m = (miss_distance_km * 1000.0).max(0.0);
-    let r_hbr = hard_body_radius_m.max(0.1);
+) -> Result<CollisionProbabilityResponse, AppError> {
+    if !(miss_distance_km.is_finite() && miss_distance_km >= 0.0) {
+        return Err(AppError::BadRequest(
+            "miss distance must be a finite number >= 0".into(),
+        ));
+    }
+    if !miss_angle_deg.is_finite() {
+        return Err(AppError::BadRequest("miss angle must be finite".into()));
+    }
+    for (name, v) in [
+        ("relative velocity", relative_velocity_kms),
+        ("hard-body radius", hard_body_radius_m),
+        ("sigma 1", sigma_1_m),
+        ("sigma 2", sigma_2_m),
+    ] {
+        if !(v.is_finite() && v > 0.0) {
+            return Err(AppError::BadRequest(format!(
+                "{name} must be a positive finite number"
+            )));
+        }
+    }
+
+    let d_m = miss_distance_km * 1000.0;
     let alpha = miss_angle_deg.to_radians();
-    let pc = foster_pc_principal_axes(
-        r_hbr,
-        sigma_1_m,
-        sigma_2_m,
-        d_m * alpha.cos(),
-        d_m * alpha.sin(),
-    );
+    let (m1, m2) = (d_m * alpha.cos(), d_m * alpha.sin());
+    let pc = foster_pc_principal_axes(hard_body_radius_m, sigma_1_m, sigma_2_m, m1, m2);
+    let (k_max, max_pc) =
+        max_pc_over_covariance_scale(hard_body_radius_m, sigma_1_m, sigma_2_m, m1, m2);
+    if !(pc.is_finite() && max_pc.is_finite()) {
+        return Err(AppError::BadRequest(
+            "collision probability is not computable for these inputs".into(),
+        ));
+    }
+    // Diluted: a better-known (smaller) covariance would give a higher probability.
+    let is_diluted = k_max < 1.0 && max_pc > pc * (1.0 + 1e-6);
+    let short_encounter_valid =
+        3.0 * sigma_1_m.max(sigma_2_m) / 1000.0 / relative_velocity_kms <= MAX_LINEAR_ENCOUNTER_S;
 
     let (risk_category, recommendation) = if pc >= 1e-4 {
         (
             "Critical (Pc >= 1e-4)".to_string(),
             "Immediate collision avoidance maneuver (CAM) planning recommended.".to_string(),
+        )
+    } else if !short_encounter_valid {
+        (
+            "Indeterminate (slow encounter)".to_string(),
+            "Relative velocity is too low for the short-encounter model; this Pc does not bound the risk. Use a long-encounter method.".to_string(),
+        )
+    } else if is_diluted {
+        (
+            "Indeterminate (diluted covariance)".to_string(),
+            format!(
+                "Pc is low because the uncertainty is large, not because the miss is safe; it could reach {max_pc:.1e} with better tracking. Obtain more tracking data."
+            ),
         )
     } else if pc >= 1e-5 {
         (
@@ -815,17 +923,20 @@ pub fn calculate_foster_collision_probability(
         )
     };
 
-    CollisionProbabilityResponse {
+    Ok(CollisionProbabilityResponse {
         miss_distance_km,
         relative_velocity_kms,
-        hard_body_radius_m: r_hbr,
+        hard_body_radius_m,
         sigma_1_m,
         sigma_2_m,
         miss_angle_deg,
         collision_probability: pc,
+        is_diluted,
+        max_collision_probability: is_diluted.then_some(max_pc),
+        short_encounter_valid,
         risk_category,
         recommendation,
-    }
+    })
 }
 
 /// Multi-threaded conjunction and satellite collision radar using Rayon `par_iter()`

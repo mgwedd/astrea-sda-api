@@ -354,6 +354,14 @@ pub struct CollisionProbabilityResponse {
     pub sigma_2_m: f64,
     pub miss_angle_deg: f64,
     pub collision_probability: f64,
+    /// True when a smaller covariance would give a higher probability: a low Pc then reflects
+    /// poor tracking rather than a safe miss
+    pub is_diluted: bool,
+    /// Largest Pc over all scalings of the supplied covariance; present when `isDiluted`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_collision_probability: Option<f64>,
+    /// False when the encounter is too slow for the linear relative motion this Pc assumes
+    pub short_encounter_valid: bool,
     pub risk_category: String,
     pub recommendation: String,
 }

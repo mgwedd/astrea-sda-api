@@ -177,13 +177,13 @@ fn test_decay_risk_and_decay_watch() {
 fn test_foster_collision_probability() {
     // 50 m miss, isotropic 50 m sigma, 10 m HBR
     let res: CollisionProbabilityResponse =
-        calculate_foster_collision_probability(0.05, 14.5, 10.0, 50.0, 50.0, 0.0);
+        calculate_foster_collision_probability(0.05, 14.5, 10.0, 50.0, 50.0, 0.0).unwrap();
     assert_eq!(res.hard_body_radius_m, 10.0);
     assert_eq!((res.sigma_1_m, res.sigma_2_m), (50.0, 50.0));
     assert_eq!(res.risk_category, "Critical (Pc >= 1e-4)");
 
     // Far miss: 10 km -> negligible
-    let far = calculate_foster_collision_probability(10.0, 10.0, 10.0, 50.0, 50.0, 0.0);
+    let far = calculate_foster_collision_probability(10.0, 10.0, 10.0, 50.0, 50.0, 0.0).unwrap();
     assert!(far.collision_probability < 1e-10);
     assert_eq!(far.risk_category, "Negligible (Pc < 1e-7)");
 }
@@ -191,7 +191,7 @@ fn test_foster_collision_probability() {
 // Oracle: isotropic direct hit has the exact closed form 1 - exp(-R^2 / 2 sigma^2).
 #[test]
 fn foster_pc_isotropic_direct_hit_matches_closed_form() {
-    let r = calculate_foster_collision_probability(0.0, 7.0, 10.0, 50.0, 50.0, 0.0);
+    let r = calculate_foster_collision_probability(0.0, 7.0, 10.0, 50.0, 50.0, 0.0).unwrap();
     let exact = 1.0 - (-(10.0f64 * 10.0) / (2.0 * 50.0 * 50.0)).exp();
     assert!((r.collision_probability - exact).abs() < 1e-9 * exact.max(1.0));
 }
@@ -205,6 +205,7 @@ fn foster_pc_anisotropic_matches_constant_density_form() {
     let expected =
         r * r / (2.0 * s1 * s2) * (-0.5 * (m1 * m1 / (s1 * s1) + m2 * m2 / (s2 * s2))).exp();
     let got = calculate_foster_collision_probability(d / 1000.0, 7.0, r, s1, s2, 35.0)
+        .unwrap()
         .collision_probability;
     assert!(
         ((got - expected) / expected).abs() < 5e-3,
@@ -215,9 +216,10 @@ fn foster_pc_anisotropic_matches_constant_density_form() {
 // Circularizing the covariance must change the answer materially for anisotropic input.
 #[test]
 fn foster_pc_is_not_circularized() {
-    let aniso = calculate_foster_collision_probability(0.2, 7.0, 10.0, 500.0, 20.0, 90.0);
+    let aniso = calculate_foster_collision_probability(0.2, 7.0, 10.0, 500.0, 20.0, 90.0).unwrap();
     let sigma_iso = ((500.0f64 * 500.0 + 20.0 * 20.0) / 2.0).sqrt();
-    let iso = calculate_foster_collision_probability(0.2, 7.0, 10.0, sigma_iso, sigma_iso, 90.0);
+    let iso =
+        calculate_foster_collision_probability(0.2, 7.0, 10.0, sigma_iso, sigma_iso, 90.0).unwrap();
     let ratio = aniso.collision_probability / iso.collision_probability;
     assert!(ratio > 2.0 || ratio < 0.5, "ratio {ratio}");
 }
