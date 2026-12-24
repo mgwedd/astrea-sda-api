@@ -71,3 +71,51 @@ async fn test_l1_l2_single_flight_coalescing_funnel() {
         "Expected exactly 1 execution of the fallback function due to single-flight coalescing"
     );
 }
+
+#[tokio::test]
+async fn undecodable_cached_value_is_a_miss_and_is_overwritten() {
+    use astrea_sda_api::cache::TieredCache;
+    use std::time::Duration;
+
+    let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+    cache
+        .set_raw("k", "\"not a number\"".into(), Duration::from_secs(60))
+        .await;
+    let recomputed = cache.get_or_compute("k", || async { Ok(42_u32) }).await;
+    assert_eq!(recomputed.unwrap(), 42);
+    assert_eq!(cache.get_raw("k").await.as_deref(), Some("42"));
+}
+
+#[tokio::test]
+async fn compute_errors_keep_their_type_and_are_not_cached() {
+    use astrea_sda_api::{cache::TieredCache, error::AppError};
+    use std::time::Duration;
+
+    let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+    // The text mentions "Satellite not found", which used to turn any error into a 404.
+    let bad = cache
+        .get_or_compute("k", || async {
+            Err::<u32, _>(AppError::BadRequest("Satellite not found in input".into()))
+        })
+        .await;
+    assert!(matches!(bad, Err(AppError::BadRequest(_))), "{bad:?}");
+    let good = cache.get_or_compute("k", || async { Ok(1_u32) }).await;
+    assert_eq!(good.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn raw_values_expire_after_their_own_ttl() {
+    use astrea_sda_api::cache::TieredCache;
+    use std::time::Duration;
+
+    let cache = TieredCache::new(None, Duration::from_millis(50)).await;
+    cache
+        .set_raw("long", "1".into(), Duration::from_secs(60))
+        .await;
+    cache
+        .set_raw("short", "1".into(), Duration::from_millis(50))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cache.get_raw("long").await.as_deref(), Some("1"));
+    assert_eq!(cache.get_raw("short").await, None);
+}

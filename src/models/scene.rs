@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 /// Query parameters for scene generation.
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct SceneQueryParams {
     /// Format of the response: `json` (default, returns `SceneResponse`) or `czml` (returns raw CZML array).
     pub format: Option<String>,
