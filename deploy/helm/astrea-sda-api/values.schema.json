@@ -1,0 +1,85 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "definitions": {
+    "stringMap": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+      "additionalProperties": { "type": ["string", "null"] }
+    },
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "properties": {
+        "registry": { "type": "string" },
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "digest": { "type": "string", "pattern": "^(sha256:[a-f0-9]{64})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      },
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "image": { "$ref": "#/definitions/image" },
+    "imagePullSecrets": { "type": "array", "items": { "type": "object", "required": ["name"] } },
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "config": {
+      "allOf": [
+        { "$ref": "#/definitions/stringMap" },
+        {
+          "required": ["ASTREA_ENV"],
+          "properties": {
+            "ASTREA_ENV": { "enum": ["production", "prod", "development", "dev", "test"] },
+            "RSA_PRIVATE_KEY": false,
+            "BOOTSTRAP_ADMIN_PASSWORD": false,
+            "POSTGRES_URI": false,
+            "DATABASE_URL": false,
+            "REDIS_URL": false
+          }
+        }
+      ]
+    },
+    "extraEnv": { "type": "array", "items": { "type": "object", "required": ["name"] } },
+    "secretEnv": { "$ref": "#/definitions/stringMap" },
+    "optionalSecretEnv": { "$ref": "#/definitions/stringMap" },
+    "secretFiles": { "$ref": "#/definitions/stringMap" },
+    "secrets": {
+      "type": "object",
+      "properties": { "existingSecret": { "type": "string" }, "revision": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "postgres": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["external", "bundled", "none"] },
+        "bundled": { "type": "object", "properties": { "image": { "$ref": "#/definitions/image" } } }
+      },
+      "additionalProperties": false
+    },
+    "redis": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["external", "bundled", "none"] },
+        "bundled": { "type": "object", "properties": { "image": { "$ref": "#/definitions/image" } } }
+      },
+      "additionalProperties": false
+    },
+    "discovery": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["dedicated", "inline", "disabled"] },
+        "config": { "$ref": "#/definitions/stringMap" },
+        "podConfig": { "$ref": "#/definitions/stringMap" },
+        "feedVolume": { "type": "object" },
+        "resources": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "ingress": { "type": "object", "properties": { "hosts": { "type": "array", "items": { "type": "string" } } } },
+    "topologySpread": {
+      "type": "object",
+      "properties": { "whenUnsatisfiable": { "enum": ["ScheduleAnyway", "DoNotSchedule"] } }
+    }
+  }
+}

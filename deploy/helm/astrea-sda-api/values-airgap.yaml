@@ -1,0 +1,69 @@
+# Disconnected single-site install, as set up by deploy/k3s: bundled PostgreSQL and Redis, images
+# from the node's store or a private registry, catalogue from files. Nothing leaves the cluster.
+#
+# The Secret needs: postgres-password, redis-password, rsa-private.pem, rsa-public.pem, and for the
+# first start bootstrap-admin-email and bootstrap-admin-password.
+replicaCount: 1
+
+# Images imported into the node are found by tag; a digest does not survive `docker save`.
+# With a private registry set `registry` on all three (and `digest`, as your registry reports it), and pullPolicy: IfNotPresent.
+image:
+  pullPolicy: Never
+postgres:
+  mode: bundled
+  bundled:
+    image: {digest: "", pullPolicy: Never}
+redis:
+  mode: bundled
+  bundled:
+    image: {digest: "", pullPolicy: Never}
+
+discovery:
+  mode: inline
+  feedVolume:
+    persistentVolumeClaim: {claimName: astrea-feeds, readOnly: true}
+# The `restricted` Pod Security Standard forbids hostPath in pods, so the node directory is offered
+# as a volume. With several nodes, keep the directory in sync on all of them.
+extraObjects:
+  - apiVersion: v1
+    kind: PersistentVolume
+    metadata: {name: astrea-feeds}
+    spec:
+      capacity: {storage: 1Gi}
+      accessModes: [ReadOnlyMany]
+      persistentVolumeReclaimPolicy: Retain
+      storageClassName: ""
+      claimRef: {namespace: "{{ .Release.Namespace }}", name: astrea-feeds}
+      hostPath: {path: /var/lib/astrea/feeds, type: Directory}
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata: {name: astrea-feeds}
+    spec:
+      accessModes: [ReadOnlyMany]
+      storageClassName: ""
+      volumeName: astrea-feeds
+      resources: {requests: {storage: 1Gi}}
+
+# express + heavy + 1 = 3 cores. Raise all three on larger machines.
+config:
+  MAX_EXPRESS_CORES: "1"
+  # Traefik.
+  RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
+resources:
+  requests: {cpu: "1", memory: 512Mi}
+  limits: {cpu: "3", memory: 1Gi}
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+  hosts: [astrea.example.internal]
+  tls:
+    - secretName: astrea-tls
+      hosts: [astrea.example.internal]
+
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}

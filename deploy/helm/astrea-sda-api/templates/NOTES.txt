@@ -1,0 +1,33 @@
+{{- $full := include "astrea.fullname" . -}}
+Astrea SDA API is installed as "{{ $full }}" in namespace "{{ .Release.Namespace }}".
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ $full }}
+  helm -n {{ .Release.Namespace }} test {{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $full }} 8080:{{ .Values.service.port }}
+{{- if .Values.secrets.existingSecret }}
+
+Pods stay in CreateContainerConfigError or ContainerCreating until Secret
+"{{ .Values.secrets.existingSecret }}" exists with every key this configuration uses.
+{{- end }}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.ingressFrom) }}
+
+WARNING: networkPolicy.ingressFrom is empty, so no ingress controller or other pod can reach the API.
+{{- end }}
+{{- if and (ne .Values.discovery.mode "disabled") (not .Values.discovery.feedVolume) .Values.networkPolicy.enabled (not .Values.networkPolicy.feed.enabled) }}
+
+WARNING: the catalogue sync is on but networkPolicy.feed.enabled is false, so it cannot reach its feed.
+{{- end }}
+{{- if and (or .Values.ingress.enabled .Values.httpRoute.enabled) (eq (toString .Values.config.RATE_LIMIT_TRUSTED_PROXY_HOPS) "0") }}
+
+WARNING: exposed through a proxy with RATE_LIMIT_TRUSTED_PROXY_HOPS=0: all clients share one rate limit.
+{{- end }}
+{{- if and (eq .Values.redis.mode "none") (include "astrea.multiReplica" .) }}
+
+WARNING: several replicas without Redis. Each one counts rate limits on its own.
+{{- end }}
+{{- if eq .Values.postgres.mode "none" }}
+{{- if not .Values.config.SUPABASE_URL }}
+
+DEVELOPMENT MODE: data lives in memory and demo accounts exist. Do not expose this release.
+{{- end }}
+{{- end }}

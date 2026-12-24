@@ -1,0 +1,45 @@
+{{- $inline := eq .Values.discovery.mode "inline" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "astrea.fullname" . }}
+  labels:
+    {{- include "astrea.labels" (dict "root" . "component" "api") | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    {{- if include "astrea.multiReplica" . }}
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1, maxSurge: 1}
+    {{- else }}
+    # A single node may not have room for a second pod, so the old one goes first.
+    type: Recreate
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "astrea.selectorLabels" (dict "root" . "component" "api") | nindent 6 }}
+  template:
+    {{- include "astrea.pod" (dict "root" . "component" "api" "pipeline" $inline "resources" .Values.resources) | nindent 4 }}
+{{- if eq .Values.discovery.mode "dedicated" }}
+---
+# Same image, one replica, not behind the Service: runs the periodic catalogue sync.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "astrea.fullname" . }}-pipeline
+  labels:
+    {{- include "astrea.labels" (dict "root" . "component" "pipeline") | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "astrea.selectorLabels" (dict "root" . "component" "pipeline") | nindent 6 }}
+  template:
+    {{- include "astrea.pod" (dict "root" . "component" "pipeline" "pipeline" true "resources" .Values.discovery.resources) | nindent 4 }}
+{{- end }}

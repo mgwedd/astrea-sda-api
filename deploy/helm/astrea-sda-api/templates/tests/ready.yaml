@@ -1,0 +1,32 @@
+# `helm test`: passes when the Service routes to a pod whose storage answers.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "astrea.fullname" . }}-test
+  labels:
+    {{- include "astrea.labels" (dict "root" . "component" "test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: ready
+      image: {{ include "astrea.image" (dict "image" .Values.image "tag" .Chart.AppVersion) }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- include "astrea.containerSecurityContext" . | nindent 8 }}
+      command: [wget, -q, -T, "10", -O, /dev/null, "http://{{ include "astrea.fullname" . }}:{{ .Values.service.port }}/ready"]
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {memory: 32Mi}
