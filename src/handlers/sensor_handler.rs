@@ -1,8 +1,11 @@
 use axum::{extract::State, Json};
-use chrono::Utc;
+use std::collections::HashSet;
 
 use crate::auth::{Claims, UserRole};
-use crate::error::AppError;
+use crate::error::{AppError, ComputeErrors};
+use crate::handlers::validation::{
+    elevation_threshold, in_range, label, positive, timestamp, Observer,
+};
 use crate::models::{
     SensorDefinition, SensorScheduleRequest, SensorScheduleResponse, SingleSensorPassesRequest,
 };
@@ -17,71 +20,47 @@ fn validate_sensor(sensor: &SensorDefinition) -> Result<(), AppError> {
             "Sensor name cannot be empty".to_string(),
         ));
     }
-    if !(-90.0..=90.0).contains(&sensor.lat) {
-        return Err(AppError::BadRequest(format!(
-            "Sensor '{}': latitude must be between -90.0 and 90.0 degrees",
-            sensor.name
-        )));
-    }
-    if !(-180.0..=180.0).contains(&sensor.lon) {
-        return Err(AppError::BadRequest(format!(
-            "Sensor '{}': longitude must be between -180.0 and 180.0 degrees",
-            sensor.name
-        )));
-    }
-    if !(-500.0..=100_000.0).contains(&sensor.alt_m) {
-        return Err(AppError::BadRequest(format!(
-            "Sensor '{}': altitude must be between -500 and 100,000 metres",
-            sensor.name
-        )));
-    }
+    label("Sensor name", &sensor.name)?;
+    check_sensor_geometry(sensor).map_err(|e| match e {
+        AppError::BadRequest(msg) => {
+            AppError::BadRequest(format!("Sensor '{}': {msg}", sensor.name))
+        }
+        other => other,
+    })
+}
+
+fn check_sensor_geometry(sensor: &SensorDefinition) -> Result<(), AppError> {
+    Observer::new(sensor.lat, sensor.lon, Some(sensor.alt_m))?;
     if let Some(mask) = &sensor.horizon_mask {
         if mask.len() > 360 {
-            return Err(AppError::BadRequest(format!(
-                "Sensor '{}': horizon mask cannot exceed 360 points",
-                sensor.name
-            )));
+            return Err(AppError::BadRequest(
+                "horizon mask cannot exceed 360 points".to_string(),
+            ));
         }
         for (idx, p) in mask.iter().enumerate() {
-            if !(-10.0..=90.0).contains(&p.elevation_deg) {
-                return Err(AppError::BadRequest(format!(
-                    "Sensor '{}': mask point {} elevation must be between -10.0 and 90.0 degrees",
-                    sensor.name, idx
-                )));
-            }
+            in_range(
+                &format!("mask point {idx} azimuth"),
+                p.azimuth_deg,
+                0.0..=360.0,
+            )?;
+            in_range(
+                &format!("mask point {idx} elevation"),
+                p.elevation_deg,
+                -10.0..=90.0,
+            )?;
         }
     }
     if let Some(max_el) = sensor.max_elevation_deg {
-        if !(0.0..=90.0).contains(&max_el) {
-            return Err(AppError::BadRequest(format!(
-                "Sensor '{}': maxElevationDeg must be between 0.0 and 90.0 degrees",
-                sensor.name
-            )));
-        }
+        in_range("maxElevationDeg", max_el, 0.0..=90.0)?;
     }
     if let Some(min_el) = sensor.min_elevation_deg {
-        if !(-10.0..=89.0).contains(&min_el) {
-            return Err(AppError::BadRequest(format!(
-                "Sensor '{}': minElevationDeg must be between -10.0 and 89.0 degrees",
-                sensor.name
-            )));
-        }
+        elevation_threshold("minElevationDeg", min_el)?;
     }
     if let Some(rate) = sensor.max_azimuth_rate_deg_s {
-        if rate <= 0.0 {
-            return Err(AppError::BadRequest(format!(
-                "Sensor '{}': maxAzimuthRateDegS must be positive",
-                sensor.name
-            )));
-        }
+        positive("maxAzimuthRateDegS", rate)?;
     }
     if let Some(rate) = sensor.max_elevation_rate_deg_s {
-        if rate <= 0.0 {
-            return Err(AppError::BadRequest(format!(
-                "Sensor '{}': maxElevationRateDegS must be positive",
-                sensor.name
-            )));
-        }
+        positive("maxElevationRateDegS", rate)?;
     }
     Ok(())
 }
@@ -93,9 +72,8 @@ fn validate_sensor(sensor: &SensorDefinition) -> Result<(), AppError> {
     request_body = SensorScheduleRequest,
     responses(
         (status = 200, description = "Sensor network tracking pass schedule and handovers", body = SensorScheduleResponse),
-        (status = 400, description = "Invalid sensor parameters or limits exceeded", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 403, description = "Forbidden - Insufficient permissions", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Sensors"
@@ -128,27 +106,33 @@ pub async fn schedule_sensor_network_handler(
         ));
     }
 
-    let duration_days = req.duration_days.unwrap_or(3.0);
-    if !(0.1..=14.0).contains(&duration_days) {
-        return Err(AppError::BadRequest(
-            "durationDays must be between 0.1 and 14.0 days".to_string(),
-        ));
-    }
+    let duration_days = in_range("durationDays", req.duration_days.unwrap_or(3.0), 0.1..=14.0)?;
+    let start_time = timestamp("start", req.start)?;
 
     for sensor in &req.sensors {
         validate_sensor(sensor)?;
     }
 
+    let mut sensor_ids = HashSet::new();
+    if let Some(id) = req
+        .sensors
+        .iter()
+        .filter_map(|s| s.id)
+        .find(|id| !sensor_ids.insert(*id))
+    {
+        return Err(AppError::BadRequest(format!("Duplicate sensor id {id}")));
+    }
+
+    // A repeated satellite id would only repeat its passes.
+    let mut seen = HashSet::new();
     let mut satellites = Vec::with_capacity(req.satellite_ids.len());
-    for id in &req.satellite_ids {
+    for id in req.satellite_ids.iter().filter(|id| seen.insert(**id)) {
         let sat = repo.get_satellite_by_id(*id).await?;
         satellites.push(sat);
     }
 
-    let start_time = req.start.unwrap_or_else(Utc::now);
     let days_ceil = duration_days.ceil() as u64;
-    let est_cost_ms =
-        (req.sensors.len() * req.satellite_ids.len()) as u64 * days_ceil * PASS_DAY_COST_MS;
+    let est_cost_ms = (req.sensors.len() * satellites.len()) as u64 * days_ceil * PASS_DAY_COST_MS;
 
     let engine = repo.compute.clone();
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
@@ -170,9 +154,8 @@ pub async fn schedule_sensor_network_handler(
     request_body = SingleSensorPassesRequest,
     responses(
         (status = 200, description = "Satellite tracking passes over the sensor", body = SensorScheduleResponse),
-        (status = 400, description = "Invalid sensor or satellite parameters", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 403, description = "Forbidden - Insufficient permissions", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Sensors"
@@ -185,15 +168,10 @@ pub async fn evaluate_sensor_passes_handler(
     claims.require_role(UserRole::Viewer)?;
     validate_sensor(&req.sensor)?;
 
-    let duration_days = req.duration_days.unwrap_or(3.0);
-    if !(0.1..=14.0).contains(&duration_days) {
-        return Err(AppError::BadRequest(
-            "durationDays must be between 0.1 and 14.0 days".to_string(),
-        ));
-    }
+    let duration_days = in_range("durationDays", req.duration_days.unwrap_or(3.0), 0.1..=14.0)?;
+    let start_time = timestamp("start", req.start)?;
 
     let satellite = repo.get_satellite_by_id(req.satellite_id).await?;
-    let start_time = req.start.unwrap_or_else(Utc::now);
     let days_ceil = duration_days.ceil() as u64;
     let est_cost_ms = days_ceil * PASS_DAY_COST_MS;
 
