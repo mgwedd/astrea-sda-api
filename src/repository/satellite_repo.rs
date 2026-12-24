@@ -8,10 +8,16 @@ use crate::pagination::{
 use crate::repository::data_provider::{
     DataProvider, MemoryDataProvider, PostgresDataProvider, SupabaseDataProvider,
 };
+use crate::repository::element_set::{
+    validate_name, ElementSet, NamedElementSet, Provenance, UpsertOutcome,
+};
 use crate::services::compute::AstreaComputeEngine;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Provenance of element sets written through the REST API.
+pub const API_SOURCE: &str = "api";
 
 #[derive(Clone)]
 pub struct SatelliteRepository {
@@ -76,7 +82,13 @@ impl SatelliteRepository {
     }
 
     pub async fn create_satellite(&self, dto: CreateSatelliteDto) -> Result<Satellite, AppError> {
-        let sat = self.provider.create_satellite(dto).await?;
+        let name = validate_name(&dto.name).map_err(AppError::BadRequest)?;
+        let elements =
+            ElementSet::parse(&dto.line_one, &dto.line_two).map_err(AppError::BadRequest)?;
+        let sat = self
+            .provider
+            .create_satellite(name, elements, &Provenance::now(API_SOURCE))
+            .await?;
         self.cache.invalidate("satellites:list").await;
         Ok(sat)
     }
@@ -160,7 +172,7 @@ impl SatelliteRepository {
             })
             .await
             .map_err(|e| {
-                if e.contains("NotFound") || e.contains("not found") {
+                if e == AppError::NotFound.to_string() {
                     AppError::NotFound
                 } else {
                     AppError::InternalServerError(e)
@@ -173,7 +185,10 @@ impl SatelliteRepository {
         id: Uuid,
         dto: UpdateSatelliteDto,
     ) -> Result<Satellite, AppError> {
-        let updated = self.provider.update_satellite(id, dto).await?;
+        let updated = self
+            .provider
+            .update_satellite(id, dto, &Provenance::now(API_SOURCE))
+            .await?;
         self.cache.invalidate("satellites:list").await;
         self.cache.invalidate(&format!("satellite:{}", id)).await;
         Ok(updated)
@@ -191,25 +206,43 @@ impl SatelliteRepository {
         self.provider.list_tle_history(satellite_id).await
     }
 
+    /// Adds a past element set to an object's history without changing its current one.
     pub async fn add_tle_history(&self, satellite_id: Uuid, tle: Tle) -> Result<(), AppError> {
-        self.provider.add_tle_history(satellite_id, tle).await
+        let elements =
+            ElementSet::parse(&tle.line_one, &tle.line_two).map_err(AppError::BadRequest)?;
+        let satellite = self.provider.get_satellite(satellite_id).await?;
+        if elements.norad_cat_id != satellite.norad_cat_id {
+            return Err(AppError::BadRequest(format!(
+                "Element set is for catalogue number {}, but this satellite is {}",
+                elements.norad_cat_id, satellite.norad_cat_id
+            )));
+        }
+        self.provider
+            .add_tle_history(satellite_id, elements, &Provenance::now(API_SOURCE))
+            .await
     }
 
     pub async fn batch_upsert_satellites(
         &self,
-        dtos: Vec<CreateSatelliteDto>,
+        records: Vec<NamedElementSet>,
+        provenance: &Provenance,
         chunk_size: usize,
-    ) -> Result<usize, AppError> {
-        let mut total = 0;
+    ) -> Result<UpsertOutcome, AppError> {
+        let mut total = UpsertOutcome::default();
         let batch_size = if chunk_size == 0 { 500 } else { chunk_size };
-        for chunk in dtos.chunks(batch_size) {
-            let count = self
+        for chunk in records.chunks(batch_size) {
+            let outcome = self
                 .provider
-                .batch_upsert_satellites(chunk.to_vec())
+                .batch_upsert_satellites(chunk.to_vec(), provenance)
                 .await?;
-            total += count;
             // Cache invalidation takes place AFTER successful transaction commit per batch chunk
-            self.cache.invalidate("satellites:list").await;
+            for id in &outcome.changed_ids {
+                self.cache.invalidate(&format!("satellite:{}", id)).await;
+            }
+            if outcome.changed() > 0 {
+                self.cache.invalidate("satellites:list").await;
+            }
+            total.merge(outcome);
         }
         Ok(total)
     }
@@ -235,16 +268,17 @@ impl SatelliteRepository {
     }
 
     pub async fn record_pipeline_sync(&self, group: &str, count: usize) -> Result<(), AppError> {
-        let now = chrono::Utc::now();
+        self.provider
+            .record_pipeline_sync_time(group, count)
+            .await?;
         let cache_key = format!("pipeline:last_sync:{}", group);
         self.cache
             .set_raw(
                 &cache_key,
-                now.to_rfc3339(),
+                chrono::Utc::now().to_rfc3339(),
                 Duration::from_secs(86400 * 30),
             )
             .await;
-        let _ = self.provider.record_pipeline_sync_time(group, count).await;
         Ok(())
     }
 }

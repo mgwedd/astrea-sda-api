@@ -17,6 +17,7 @@ fn sample_iss_satellite() -> Satellite {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     }
 }
 

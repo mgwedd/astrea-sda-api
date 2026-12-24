@@ -558,6 +558,7 @@ mod tests {
             },
             created_date: Utc::now(),
             last_modified_date: Utc::now(),
+            ..Default::default()
         };
         let t0 = Utc.with_ymd_and_hms(2024, 3, 25, 0, 0, 0).unwrap();
         let live = CancellationToken::new();

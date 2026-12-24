@@ -15,6 +15,7 @@ fn mock_satellite(name: &str, line1: &str, line2: &str) -> Satellite {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     }
 }
 
