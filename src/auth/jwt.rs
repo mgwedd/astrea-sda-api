@@ -1,10 +1,18 @@
-//! RS256 JWT Encoding & Decoding Module
+//! RS256 access tokens: issue and verify.
 
-use crate::auth::claims::Claims;
-use crate::auth::keys::{get_rsa_private_key_pem, get_rsa_public_key_pem};
+use crate::auth::claims::{Claims, UserRole};
+use crate::auth::keys::signing_keys;
 use crate::auth::mtls::CnfClaim;
 use crate::error::AppError;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::{decode, encode, Algorithm, Header, Validation};
+
+/// `iss` of every access token.
+pub const TOKEN_ISSUER: &str = "astrea-sda-api";
+/// `aud` of every access token, and of every client assertion sent to `/v1/auth/token`.
+pub const TOKEN_AUDIENCE: &str = "astrea-sda-api";
+/// Clock skew tolerated on `exp` and `nbf`.
+pub(crate) const LEEWAY_SECS: u64 = 30;
 
 /// Generates a strictly RS256-signed JWT token string and Claims struct with full OIDC/OAuth2 metadata.
 pub fn create_jwt_token_full(
@@ -16,37 +24,38 @@ pub fn create_jwt_token_full(
     cnf: Option<CnfClaim>,
     ttl_seconds: u64,
 ) -> Result<(String, Claims), AppError> {
-    let sub_clean = sub.trim();
-    if sub_clean.is_empty() {
+    let sub = sub.trim();
+    if sub.is_empty() {
         return Err(AppError::BadRequest("Token subject cannot be empty".into()));
     }
-
-    let role_clean = role.trim();
-    if role_clean.is_empty() {
+    let role = role.trim();
+    if role.is_empty() {
         return Err(AppError::BadRequest("Token role cannot be empty".into()));
     }
 
     let now = chrono::Utc::now().timestamp() as usize;
-    let exp = now + ttl_seconds as usize;
     let claims = Claims {
-        sub: sub_clean.to_string(),
+        sub: sub.to_string(),
         iss,
         aud,
-        exp,
+        exp: now.saturating_add(ttl_seconds as usize),
         iat: now,
-        role: role_clean.to_string(),
-        roles: Some(vec![role_clean.to_string()]),
+        nbf: Some(now),
+        jti: Some(uuid::Uuid::new_v4().to_string()),
+        role: role.to_string(),
+        roles: Some(vec![role.to_string()]),
         scope,
         cnf,
     };
 
-    let private_pem = get_rsa_private_key_pem();
-    let encoding_key = EncodingKey::from_rsa_pem(private_pem.as_bytes())
-        .map_err(|e| AppError::InternalServerError(format!("Invalid RSA Private Key: {}", e)))?;
-
-    let header = Header::new(Algorithm::RS256);
-    let token = encode(&header, &claims, &encoding_key).map_err(|e| {
-        AppError::InternalServerError(format!("Failed to encode RS256 JWT token: {}", e))
+    let token = encode(
+        &Header::new(Algorithm::RS256),
+        &claims,
+        &signing_keys().encoding,
+    )
+    .map_err(|e| {
+        tracing::error!("cannot sign an access token: {e}");
+        AppError::InternalServerError("Could not issue an access token".into())
     })?;
 
     Ok((token, claims))
@@ -58,20 +67,7 @@ pub fn create_jwt_token(
     role: &str,
     ttl_seconds: u64,
 ) -> Result<(String, Claims), AppError> {
-    let default_scope = match role.to_lowercase().as_str() {
-        "admin" | "superuser" => "read:satellites write:satellites admin:satellites",
-        "editor" | "operator" | "writer" => "read:satellites write:satellites",
-        _ => "read:satellites",
-    };
-    create_jwt_token_full(
-        sub,
-        role,
-        Some("astrea-sda-api".to_string()),
-        Some("astrea-sda-api".to_string()),
-        Some(default_scope.to_string()),
-        None,
-        ttl_seconds,
-    )
+    create_jwt_token_bound(sub, role, None, ttl_seconds)
 }
 
 /// Generates a strictly RS256-signed JWT token bound to an RFC 8705 mTLS client certificate thumbprint.
@@ -81,42 +77,55 @@ pub fn create_jwt_token_bound(
     cnf: Option<CnfClaim>,
     ttl_seconds: u64,
 ) -> Result<(String, Claims), AppError> {
-    let default_scope = match role.to_lowercase().as_str() {
-        "admin" | "superuser" => "read:satellites write:satellites admin:satellites",
-        "editor" | "operator" | "writer" => "read:satellites write:satellites",
-        _ => "read:satellites",
-    };
+    let scope = UserRole::from_name(role)
+        .unwrap_or(UserRole::Viewer)
+        .scope();
     create_jwt_token_full(
         sub,
         role,
-        Some("astrea-sda-api".to_string()),
-        Some("astrea-sda-api".to_string()),
-        Some(default_scope.to_string()),
+        Some(TOKEN_ISSUER.to_string()),
+        Some(TOKEN_AUDIENCE.to_string()),
+        Some(scope.to_string()),
         cnf,
         ttl_seconds,
     )
 }
 
-/// Decodes and strictly verifies the RS256 signature and expiration of a JWT token string.
-/// Strictly rejects non-RS256 algorithms (e.g. HS256, HS384, alg=none) to prevent algorithm confusion attacks.
+/// RS256 only, with `iss`, `aud`, `exp`, `nbf` and `sub` required and checked.
 pub fn decode_jwt_token(token: &str) -> Result<Claims, AppError> {
-    let public_pem = get_rsa_public_key_pem();
-    let decoding_key = DecodingKey::from_rsa_pem(public_pem.as_bytes())
-        .map_err(|e| AppError::InternalServerError(format!("Invalid RSA Public Key: {}", e)))?;
+    verify_access_token(token)
+        .map_err(|_| AppError::Unauthorized("Invalid or expired access token".into()))
+}
 
+/// Same as `decode_jwt_token`, with the rejection reason for the audit log.
+pub(crate) fn verify_access_token(token: &str) -> Result<Claims, &'static str> {
     let mut validation = Validation::new(Algorithm::RS256);
-    validation.validate_exp = true;
-    validation.validate_aud = false;
+    validation.leeway = LEEWAY_SECS;
+    validation.validate_nbf = true;
+    validation.set_issuer(&[TOKEN_ISSUER]);
+    validation.set_audience(&[TOKEN_AUDIENCE]);
+    validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud", "sub"]);
 
-    let token_data = decode::<Claims>(token, &decoding_key, &validation).map_err(|e| {
-        AppError::Unauthorized(format!("Invalid or expired RS256 JWT token: {}", e))
-    })?;
-
-    if token_data.claims.sub.trim().is_empty() {
-        return Err(AppError::Unauthorized(
-            "JWT token contains empty subject".into(),
-        ));
+    let claims = decode::<Claims>(token, &signing_keys().decoding, &validation)
+        .map_err(|e| rejection_reason(&e))?
+        .claims;
+    if claims.sub.trim().is_empty() {
+        return Err("empty_subject");
     }
+    Ok(claims)
+}
 
-    Ok(token_data.claims)
+/// A fixed name per failure. The library's own messages can quote the token.
+pub(crate) fn rejection_reason(error: &jsonwebtoken::errors::Error) -> &'static str {
+    match error.kind() {
+        ErrorKind::ExpiredSignature => "expired",
+        ErrorKind::ImmatureSignature => "not_yet_valid",
+        ErrorKind::InvalidSignature => "bad_signature",
+        ErrorKind::InvalidIssuer => "wrong_issuer",
+        ErrorKind::InvalidAudience => "wrong_audience",
+        ErrorKind::InvalidSubject => "wrong_subject",
+        ErrorKind::InvalidAlgorithm | ErrorKind::InvalidAlgorithmName => "wrong_algorithm",
+        ErrorKind::MissingRequiredClaim(_) => "missing_claim",
+        _ => "malformed",
+    }
 }

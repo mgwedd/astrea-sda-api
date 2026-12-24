@@ -80,6 +80,7 @@ impl Modify for SecurityAddon {
             auth::LoginRequest,
             auth::ClientAssertionRequest,
             auth::AuthResponse,
+            auth::SignupPendingResponse,
             models::Satellite,
             models::Tle,
             models::CreateSatelliteDto,
@@ -159,42 +160,15 @@ impl Modify for SecurityAddon {
 )]
 pub struct ApiDoc;
 
-pub fn default_auth_provider() -> std::sync::Arc<dyn auth::provider::AuthProvider> {
-    if let (Ok(url), Ok(key)) = (
-        std::env::var("SUPABASE_URL"),
-        std::env::var("SUPABASE_ANON_KEY"),
-    ) {
-        if !url.trim().is_empty() && !key.trim().is_empty() {
-            return std::sync::Arc::new(auth::provider::SupabaseAuthProvider::new(url, key));
-        }
-    }
-    let db_url = std::env::var("POSTGRES_URI")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok();
-    if let Some(url) = db_url {
-        if !url.trim().is_empty() {
-            if let Ok(pool) = sqlx::PgPool::connect_lazy(&url) {
-                return std::sync::Arc::new(auth::provider::PostgresAuthProvider::new(pool));
-            }
-        }
-    }
-    std::sync::Arc::new(auth::provider::MemoryAuthProvider::new())
-}
-
 pub fn create_router_with_auth_and_limiter(
     repo: SatelliteRepository,
-    auth_provider: std::sync::Arc<dyn auth::provider::AuthProvider>,
+    auth_state: auth::AuthState,
     limiter: std::sync::Arc<dyn services::ratelimit::RateLimiter>,
 ) -> Router {
-    let auth_routes = Router::new()
-        .route("/signup", post(auth::signup_handler))
-        .route("/login", post(auth::login_handler))
-        .route("/token", post(auth::token_exchange_handler))
-        .route("/me", get(auth::me_handler))
-        .with_state(auth_provider);
+    let cert_policy = auth::client_cert_policy_layer(&auth_state.settings);
+    let auth_routes = auth::router(auth_state);
 
     let api_routes = Router::new()
-        .nest("/auth", auth_routes)
         .route(
             "/satellites",
             post(handlers::create_satellite).get(handlers::list_satellites),
@@ -270,6 +244,8 @@ pub fn create_router_with_auth_and_limiter(
             post(handlers::evaluate_sensor_passes_handler),
         )
         .with_state(repo)
+        .nest("/auth", auth_routes)
+        .layer(cert_policy)
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             services::ratelimit::middleware::rate_limit_layer,
@@ -305,17 +281,14 @@ pub fn create_router_with_auth_and_limiter(
         .layer(TraceLayer::new_for_http())
 }
 
-pub fn create_router_with_auth(
-    repo: SatelliteRepository,
-    auth_provider: std::sync::Arc<dyn auth::provider::AuthProvider>,
-) -> Router {
+pub fn create_router_with_auth(repo: SatelliteRepository, auth_state: auth::AuthState) -> Router {
     create_router_with_auth_and_limiter(
         repo,
-        auth_provider,
+        auth_state,
         std::sync::Arc::new(services::ratelimit::NoOpRateLimiter),
     )
 }
 
 pub fn create_router(repo: SatelliteRepository) -> Router {
-    create_router_with_auth(repo, default_auth_provider())
+    create_router_with_auth(repo, auth::AuthState::development())
 }
