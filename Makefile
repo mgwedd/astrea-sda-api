@@ -7,6 +7,7 @@ IMAGE ?= astrea-sda-api:latest
 
 # Exact versions, so every machine and CI generate and build with the same tools.
 FERN := npx --yes fern-api@5.143.1
+# --local runs the generators in Docker on this machine instead of uploading the API to Fern.
 CARGO_WATCH_VERSION := 8.5.3
 CARGO_DENY_VERSION := 0.22.3
 
@@ -119,19 +120,19 @@ qa-all: ## End-to-end checks, also against PostgreSQL and Redis (needs the dev-h
 ##@ Client SDKs (Fern)
 
 sdk: ## Generate every SDK
-	$(FERN) generate --group local
+	$(FERN) generate --local --group local
 
 sdk-ts: ## Generate the TypeScript SDK
-	$(FERN) generate --group ts
+	$(FERN) generate --local --group ts
 
 sdk-python: ## Generate the Python SDK
-	$(FERN) generate --group python
+	$(FERN) generate --local --group python
 
 sdk-go: ## Generate the Go SDK
-	$(FERN) generate --group go
+	$(FERN) generate --local --group go
 
 sdk-java: ## Generate the Java SDK
-	$(FERN) generate --group java
+	$(FERN) generate --local --group java
 
 sdk-rust: ## Generate the Rust SDK
-	$(FERN) generate --group rust
+	$(FERN) generate --local --group rust

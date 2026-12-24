@@ -58,6 +58,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    image: astrea-sda-api:latest
     container_name: astrea-api
     restart: unless-stopped
     # Your own uid, so the process can read the mode-0600 signing key mounted below.
@@ -81,7 +82,7 @@ services:
       RSA_PUBLIC_KEY_FILE: /run/astrea-keys/rsa_public.pem
       BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:?run ./scripts/setup-keys.sh to create .env}"
       BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:?run ./scripts/setup-keys.sh to create .env}"
-      ENABLE_DISCOVERY_PIPELINE: "true"
+      ENABLE_DISCOVERY_PIPELINE: "${ENABLE_DISCOVERY_PIPELINE:-true}"
     volumes:
       - ./.keys:/run/astrea-keys:ro
     networks:
