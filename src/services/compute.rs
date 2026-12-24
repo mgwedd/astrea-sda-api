@@ -1,47 +1,77 @@
 use crate::config::{RoleQuota, ServerConfig};
-use axum::http::StatusCode;
-use dashmap::DashMap;
+use crate::error::AppError;
+use dashmap::{mapref::entry::Entry, DashMap};
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::any::Any;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use thiserror::Error;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// Semaphores are keyed by (user, quota) so a role change cannot reuse a semaphore of the wrong size.
-pub type QuotaKey = (String, usize);
-pub const QUOTA_EXCEEDED: &str = "User quota exceeded";
-pub const CAPACITY_FULL: &str = "Compute capacity full";
-pub const TIMED_OUT: &str = "Execution timed out";
-const WORKER_PANICKED: &str = "Worker panicked";
 /// Longest a job waits for a free express/heavy slot before being turned away.
 const QUEUE_WAIT: Duration = Duration::from_secs(5);
+/// Longest a caller waits for its job's result.
+const JOB_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest estimated cost accepted for one job.
+const MAX_COST_MS: u64 = 300_000;
+/// Jobs estimated at or below this run in the express lane.
+const EXPRESS_MAX_MS: u64 = 500;
 
-/// HTTP status for an engine failure string (anything unrecognised is a 500).
-pub fn error_status(e: &str) -> StatusCode {
-    match e {
-        QUOTA_EXCEEDED => StatusCode::TOO_MANY_REQUESTS,
-        CAPACITY_FULL => StatusCode::SERVICE_UNAVAILABLE,
-        TIMED_OUT => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+/// Why the engine did not return the job's own result.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EngineError {
+    #[error("User quota exceeded")]
+    QuotaExceeded,
+    #[error("Compute capacity full")]
+    CapacityFull,
+    #[error("Execution timed out")]
+    TimedOut,
+    #[error("Worker panicked")]
+    WorkerPanicked,
+    #[error("Compute complexity limit exceeded. Estimated {0}ms exceeds maximum allowed limit of 300,000ms; narrow the request")]
+    TooCostly(u64),
+}
+
+impl From<EngineError> for AppError {
+    fn from(e: EngineError) -> Self {
+        let msg = e.to_string();
+        match e {
+            EngineError::QuotaExceeded => AppError::TooManyRequests(msg),
+            EngineError::CapacityFull => AppError::ServiceUnavailable(msg),
+            EngineError::TimedOut => AppError::GatewayTimeout(msg),
+            EngineError::WorkerPanicked => AppError::InternalServerError(msg),
+            EngineError::TooCostly(_) => AppError::LimitExceeded(msg),
+        }
     }
 }
 
-/// Holds one slot of a user's quota. On drop the user's semaphore is evicted once idle,
-/// so `user_limits` holds only users with work in flight.
+#[derive(Clone, Copy)]
+enum Lane {
+    Express,
+    Heavy,
+}
+
+/// One user's jobs in flight, indexed by `Lane`.
+pub type LaneCounts = [usize; 2];
+
+/// Counts one job against its user until dropped. Users with nothing in flight have no entry.
 struct UserPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    limits: Arc<DashMap<QuotaKey, Arc<Semaphore>>>,
-    key: QuotaKey,
+    in_flight: Arc<DashMap<String, LaneCounts>>,
+    user_id: String,
+    lane: Lane,
 }
 
 impl Drop for UserPermit {
     fn drop(&mut self) {
-        drop(self.permit.take());
-        // Acquisition happens under the same shard lock (see `acquire_user`), so an
-        // idle semaphore cannot gain a holder between this check and the removal.
-        let quota = self.key.1;
-        self.limits
-            .remove_if(&self.key, |_, s| s.available_permits() == quota);
+        // One entry guard for both steps, so no acquisition can slip in between.
+        if let Entry::Occupied(mut user) = self.in_flight.entry(self.user_id.clone()) {
+            user.get_mut()[self.lane as usize] -= 1;
+            if user.get().iter().all(|&n| n == 0) {
+                user.remove();
+            }
+        }
     }
 }
 
@@ -51,40 +81,43 @@ pub struct AstreaComputeEngine {
     pub heavy_pool: Arc<ThreadPool>,
     pub express_limit: Arc<Semaphore>,
     pub heavy_limit: Arc<Semaphore>,
-    pub user_limits: Arc<DashMap<QuotaKey, Arc<Semaphore>>>,
+    /// Jobs in flight per user; holds only users with work in flight.
+    pub user_limits: Arc<DashMap<String, LaneCounts>>,
     pub job_quota: RoleQuota,
     /// How long a job may wait for a free pool slot (bounds queueing behind long jobs).
     pub queue_wait: Duration,
 }
 
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+fn build_pool(lane: &'static str, threads: usize) -> Arc<ThreadPool> {
+    Arc::new(
+        ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(move |i| format!("rayon-{lane}-{i}"))
+            // Without a handler, a panic escaping a spawned job aborts the process.
+            .panic_handler(move |payload| {
+                tracing::error!(lane, panic = panic_message(&*payload), "Rayon job panicked");
+            })
+            .build()
+            .unwrap_or_else(|e| panic!("Failed to build {lane} Rayon thread pool: {e}")),
+    )
+}
+
 impl AstreaComputeEngine {
     pub fn new(config: &ServerConfig) -> Self {
-        let express_pool = Arc::new(
-            ThreadPoolBuilder::new()
-                .num_threads(config.express_cores)
-                .thread_name(|i| format!("rayon-express-{}", i))
-                .build()
-                .expect("Failed to build express Rayon thread pool"),
-        );
-
-        let heavy_pool = Arc::new(
-            ThreadPoolBuilder::new()
-                .num_threads(config.heavy_cores)
-                .thread_name(|i| format!("rayon-heavy-{}", i))
-                .build()
-                .expect("Failed to build heavy Rayon thread pool"),
-        );
-
-        let express_limit = Arc::new(Semaphore::new(config.express_cores));
-        let heavy_limit = Arc::new(Semaphore::new(config.heavy_cores));
-        let user_limits = Arc::new(DashMap::new());
-
         Self {
-            express_pool,
-            heavy_pool,
-            express_limit,
-            heavy_limit,
-            user_limits,
+            express_pool: build_pool("express", config.express_cores),
+            heavy_pool: build_pool("heavy", config.heavy_cores),
+            express_limit: Arc::new(Semaphore::new(config.express_cores)),
+            heavy_limit: Arc::new(Semaphore::new(config.heavy_cores)),
+            user_limits: Arc::new(DashMap::new()),
             job_quota: config.compute_job_quota.clone(),
             queue_wait: QUEUE_WAIT,
         }
@@ -95,93 +128,121 @@ impl AstreaComputeEngine {
         num_satellites: usize,
         duration_days: f64,
         step_seconds: f64,
-    ) -> Result<u64, (StatusCode, String)> {
-        if step_seconds <= 0.0 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "step_seconds must be greater than 0".to_string(),
-            ));
+    ) -> Result<u64, AppError> {
+        for (name, value) in [
+            ("duration_days", duration_days),
+            ("step_seconds", step_seconds),
+        ] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(AppError::BadRequest(format!(
+                    "{name} must be greater than 0"
+                )));
+            }
         }
         let num_pairs = (num_satellites * (num_satellites.saturating_sub(1))) / 2;
         let total_steps = (duration_days * 86400.0) / step_seconds;
         const COST_PER_STEP_CONSTANT: f64 = 0.001;
 
         let estimated_ms = (num_pairs as f64 * total_steps * COST_PER_STEP_CONSTANT) as u64;
+        Ok(Self::check_cost(estimated_ms)?)
+    }
 
-        if estimated_ms > 300_000 {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "Compute complexity limit exceeded. Estimated {}ms exceeds maximum allowed limit of 300,000ms",
-                    estimated_ms
-                ),
-            ));
+    fn check_cost(estimated_ms: u64) -> Result<u64, EngineError> {
+        if estimated_ms > MAX_COST_MS {
+            return Err(EngineError::TooCostly(estimated_ms));
         }
-
         Ok(estimated_ms)
     }
 
-    fn acquire_user(&self, user_id: String, user_role: &str) -> Result<UserPermit, String> {
+    /// Admits a job if the user is below both their role quota (all lanes together) and the
+    /// size of the lane it targets: slots beyond the lane size could only queue.
+    fn acquire_user(
+        &self,
+        user_id: String,
+        user_role: &str,
+        lane: Lane,
+        lane_size: usize,
+    ) -> Result<UserPermit, EngineError> {
         let quota = self.job_quota.for_role(user_role);
-        let key = (user_id, quota);
-        // `try_acquire` runs while the entry's shard lock is held; see `UserPermit::drop`.
-        let permit = self
-            .user_limits
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(quota)))
-            .value()
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| QUOTA_EXCEEDED.to_string())?;
+        // The entry guard holds the shard lock, so check and increment are atomic.
+        match self.user_limits.entry(user_id.clone()) {
+            Entry::Occupied(mut user) => {
+                let counts = user.get_mut();
+                if counts.iter().sum::<usize>() >= quota || counts[lane as usize] >= lane_size {
+                    return Err(EngineError::QuotaExceeded);
+                }
+                counts[lane as usize] += 1;
+            }
+            // Quotas are positive, so a user's first job always fits.
+            Entry::Vacant(user) => {
+                let mut counts = LaneCounts::default();
+                counts[lane as usize] = 1;
+                user.insert(counts);
+            }
+        }
         Ok(UserPermit {
-            permit: Some(permit),
-            limits: self.user_limits.clone(),
-            key,
+            in_flight: self.user_limits.clone(),
+            user_id,
+            lane,
         })
     }
 
     /// Per-user quota, swimlane choice, Rayon handoff and timeout, with no caching.
-    /// Outer `Err` is an engine failure (quota, capacity, timeout, panic); the
+    /// Outer `Err` is an engine failure (cost, quota, capacity, timeout, panic); the
     /// closure's own result comes back untouched in the inner `Result`.
+    ///
+    /// The job owns its user and lane slots until it really stops: a caller that times out
+    /// or disconnects cancels the token but does not free the slot under a running job.
     pub async fn run<T, E, F>(
         &self,
         estimated_ms: u64,
         user_id: String,
         user_role: String,
         compute_closure: F,
-    ) -> Result<Result<T, E>, String>
+    ) -> Result<Result<T, E>, EngineError>
     where
         T: Send + 'static,
         E: Send + 'static,
         F: FnOnce(CancellationToken) -> Result<T, E> + Send + 'static,
     {
-        let _user_permit = self.acquire_user(user_id, &user_role)?;
+        Self::check_cost(estimated_ms)?;
 
         // Swimlane routing (Rayon pool selection based on estimated_ms)
-        let (pool, global_sem) = if estimated_ms <= 500 {
-            (&self.express_pool, &self.express_limit)
+        let (lane, pool, slots) = if estimated_ms <= EXPRESS_MAX_MS {
+            (Lane::Express, &self.express_pool, &self.express_limit)
         } else {
-            (&self.heavy_pool, &self.heavy_limit)
+            (Lane::Heavy, &self.heavy_pool, &self.heavy_limit)
         };
-
-        let _global_permit = tokio::time::timeout(self.queue_wait, global_sem.acquire())
+        let user_permit =
+            self.acquire_user(user_id, &user_role, lane, pool.current_num_threads())?;
+        let lane_permit = tokio::time::timeout(self.queue_wait, slots.clone().acquire_owned())
             .await
-            .map_err(|_| CAPACITY_FULL.to_string())?
-            .map_err(|_| CAPACITY_FULL.to_string())?;
+            .map_err(|_| EngineError::CapacityFull)?
+            .map_err(|_| EngineError::CapacityFull)?;
 
         let (tx, rx) = oneshot::channel();
         let cancel_token = CancellationToken::new();
-        let token_clone = cancel_token.clone();
+        let job_token = cancel_token.clone();
+        // Cancels the job when this future ends: timeout, or the caller went away.
+        let _drop_guard = cancel_token.drop_guard();
 
         pool.spawn(move || {
-            let _ = tx.send(compute_closure(token_clone));
+            let slots = (user_permit, lane_permit);
+            // Nobody is waiting for a job cancelled while it was queued.
+            if job_token.is_cancelled() {
+                return;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| compute_closure(job_token)));
+            drop(slots);
+            let _ = tx.send(outcome.map_err(|payload| {
+                tracing::error!(panic = panic_message(&*payload), "Compute job panicked");
+                EngineError::WorkerPanicked
+            }));
         });
 
-        // Timeboxing & ghost task prevention
-        let _drop_guard = cancel_token.drop_guard();
-        tokio::time::timeout(Duration::from_secs(30), rx)
+        tokio::time::timeout(JOB_TIMEOUT, rx)
             .await
-            .map_err(|_| TIMED_OUT.to_string())?
-            .map_err(|_| WORKER_PANICKED.to_string())
+            .map_err(|_| EngineError::TimedOut)?
+            .map_err(|_| EngineError::WorkerPanicked)?
     }
 }

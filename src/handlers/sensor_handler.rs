@@ -3,7 +3,6 @@ use chrono::Utc;
 
 use crate::auth::{Claims, UserRole};
 use crate::error::AppError;
-use crate::handlers::satellite_handler::map_calculation_error;
 use crate::models::{
     SensorDefinition, SensorScheduleRequest, SensorScheduleResponse, SingleSensorPassesRequest,
 };
@@ -159,8 +158,7 @@ pub async fn schedule_sensor_network_handler(
         .run(est_cost_ms, user_id, role, move |cancel| {
             schedule_sensor_network(&satellites, &sensors, start_time, duration_days, &cancel)
         })
-        .await
-        .map_err(map_calculation_error)??;
+        .await??;
 
     Ok(Json(res))
 }
@@ -207,8 +205,7 @@ pub async fn evaluate_sensor_passes_handler(
         .run(est_cost_ms, user_id, role, move |cancel| {
             find_sensor_passes(&satellite, &sensor, start_time, duration_days, &cancel)
         })
-        .await
-        .map_err(map_calculation_error)??;
+        .await??;
 
     let end_time =
         start_time + chrono::Duration::milliseconds((duration_days * 86_400_000.0) as i64);

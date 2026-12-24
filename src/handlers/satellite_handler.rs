@@ -12,7 +12,7 @@ use crate::models::{
 };
 use crate::pagination::{PaginatedResponse, PaginationQuery};
 use crate::repository::SatelliteRepository;
-use crate::services::compute::{error_status, AstreaComputeEngine};
+use crate::services::compute::AstreaComputeEngine;
 use crate::services::ephemeris::Ephemeris;
 use crate::services::pipeline::{CelesTrakGroup, DiscoveryPipeline};
 use crate::services::{astrodynamics, czml, maneuver};
@@ -157,27 +157,6 @@ pub struct PipelineSyncResponse {
     pub max_age_hours: Option<f64>,
     /// Whether force mode was enabled to bypass freshness checks
     pub force: Option<bool>,
-}
-
-pub(crate) fn map_calculation_error(e: String) -> AppError {
-    if e.contains("NotFound")
-        || e.contains("Satellite not found")
-        || e.contains("No satellite overhead found")
-    {
-        AppError::NotFound
-    } else if e.contains("Sgp4Error")
-        || e.contains("SGP4 calculation error")
-        || e.contains("Failed to parse TLE")
-    {
-        AppError::Sgp4Error(e)
-    } else {
-        match error_status(&e) {
-            StatusCode::TOO_MANY_REQUESTS => AppError::TooManyRequests(e),
-            StatusCode::SERVICE_UNAVAILABLE => AppError::ServiceUnavailable(e),
-            StatusCode::GATEWAY_TIMEOUT => AppError::GatewayTimeout(e),
-            _ => AppError::InternalServerError(e),
-        }
-    }
 }
 
 /// Create Satellite
@@ -476,7 +455,7 @@ pub async fn get_overhead(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let overhead_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
                     astrodynamics::find_overhead_satellite(
@@ -486,14 +465,13 @@ pub async fn get_overhead(
                         alt,
                         time,
                     )
-                    .ok_or_else(|| "No satellite overhead found".to_string())
+                    .ok_or(AppError::NotFound)
                 })
                 .await?;
 
             overhead_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -541,7 +519,7 @@ pub async fn get_next_visible(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let pass_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
                     astrodynamics::find_next_visible_pass(
@@ -550,10 +528,9 @@ pub async fn get_next_visible(
                 })
                 .await?;
 
-            pass_res.map_err(|e| e.to_string())
+            pass_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -620,7 +597,7 @@ pub async fn get_ground_track(
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let track_res = engine
                 .run(
                     ((samples as f64 * SAMPLE_COST_MS).ceil() as u64).max(1),
@@ -640,10 +617,9 @@ pub async fn get_ground_track(
                 )
                 .await?;
 
-            track_res.map_err(|e| e.to_string())
+            track_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -704,7 +680,7 @@ pub async fn get_satellite_illumination(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let sat_clone = satellite.clone();
             let illum_res = engine
                 .run(1, user_id, role, move |_cancel| {
@@ -714,10 +690,9 @@ pub async fn get_satellite_illumination(
                 })
                 .await?;
 
-            illum_res.map_err(|e| e.to_string())
+            illum_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -772,22 +747,15 @@ pub async fn search_conjunctions(
         satellites.len(),
         duration_hours as f64 / 24.0,
         60.0,
-    )
-    .map_err(|(status, msg)| {
-        if status == StatusCode::BAD_REQUEST {
-            AppError::BadRequest(msg)
-        } else {
-            AppError::InternalServerError(msg)
-        }
-    })?
+    )?
     .max(1);
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let conjunction_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, String>(astrodynamics::find_conjunctions(
+                    Ok::<_, AppError>(astrodynamics::find_conjunctions(
                         &satellites,
                         start_time,
                         max_distance_km,
@@ -798,8 +766,7 @@ pub async fn search_conjunctions(
 
             conjunction_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -869,7 +836,7 @@ pub async fn get_satellite_doppler(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let sat_clone = satellite.clone();
             let doppler_res = engine
                 .run(1, user_id, role, move |_cancel| {
@@ -885,10 +852,9 @@ pub async fn get_satellite_doppler(
                 })
                 .await?;
 
-            doppler_res.map_err(|e| e.to_string())
+            doppler_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1020,11 +986,8 @@ pub async fn get_solar_transits(
                 days,
                 max_sep,
             )
-            .map_err(|e| e.to_string())
         })
-        .await
-        .map_err(map_calculation_error)?
-        .map_err(map_calculation_error)?;
+        .await??;
 
     Ok(Json(res))
 }
@@ -1073,11 +1036,8 @@ pub async fn get_lunar_transits(
                 days,
                 max_sep,
             )
-            .map_err(|e| e.to_string())
         })
-        .await
-        .map_err(map_calculation_error)?
-        .map_err(map_calculation_error)?;
+        .await??;
 
     Ok(Json(res))
 }
@@ -1139,7 +1099,7 @@ pub async fn get_satellite_passes(
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let pass_res = engine
                 .run(
                     PASS_DAY_COST_MS * days as u64,
@@ -1168,10 +1128,9 @@ pub async fn get_satellite_passes(
                 )
                 .await?;
 
-            pass_res.map_err(|e| e.to_string())
+            pass_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1228,7 +1187,7 @@ pub async fn get_relative_motion(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let p_clone = primary.clone();
             let t_clone = target.clone();
             let motion_res = engine
@@ -1239,10 +1198,9 @@ pub async fn get_relative_motion(
                 })
                 .await?;
 
-            motion_res.map_err(|e| e.to_string())
+            motion_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1283,7 +1241,7 @@ pub async fn get_satellite_state(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let sat_clone = satellite.clone();
             let state_res = engine
                 .run(1, user_id, role, move |_cancel| {
@@ -1291,10 +1249,9 @@ pub async fn get_satellite_state(
                 })
                 .await?;
 
-            state_res.map_err(|e| e.to_string())
+            state_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1336,7 +1293,7 @@ pub async fn get_satellite_decay_risk(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let sat_clone = satellite.clone();
             let decay_res = engine
                 .run(1, user_id, role, move |_cancel| {
@@ -1344,10 +1301,9 @@ pub async fn get_satellite_decay_risk(
                 })
                 .await?;
 
-            decay_res.map_err(|e| e.to_string())
+            decay_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1393,10 +1349,10 @@ pub async fn get_decay_watch(
 
     let res = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let watch_res = engine
                 .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, String>(astrodynamics::scan_decay_watch(
+                    Ok::<_, AppError>(astrodynamics::scan_decay_watch(
                         &satellites,
                         max_perigee,
                         limit,
@@ -1406,8 +1362,7 @@ pub async fn get_decay_watch(
 
             watch_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     Ok(Json(res))
 }
@@ -1595,10 +1550,7 @@ pub async fn create_scene(
             }
             SceneLayer::Conjunction { .. } => {
                 let duration_days = (duration_hours / 24.0).max(1.0 / 24.0);
-                est_cost_ms += AstreaComputeEngine::estimate_complexity(2, duration_days, 60.0)
-                    .map_err(|(status, msg)| {
-                        AppError::BadRequest(format!("{}: {}", status, msg))
-                    })?;
+                est_cost_ms += AstreaComputeEngine::estimate_complexity(2, duration_days, 60.0)?;
             }
             SceneLayer::Illumination { .. } => {
                 let samples = (duration_hours * 3600.0 / step_seconds as f64).ceil();
@@ -1627,7 +1579,7 @@ pub async fn create_scene(
 
     let res: (Vec<serde_json::Value>, usize) = repo
         .cache
-        .get_or_insert_with(&cache_key, || async move {
+        .get_or_compute(&cache_key, || async move {
             let scene_res = engine
                 .run(est_cost_ms, user_id, role, move |cancel| {
                     czml::compose_scene(
@@ -1642,10 +1594,9 @@ pub async fn create_scene(
                 })
                 .await?;
 
-            scene_res.map_err(|e| e.to_string())
+            scene_res
         })
-        .await
-        .map_err(map_calculation_error)?;
+        .await?;
 
     if query.format.as_deref() == Some("czml") {
         let mut response = axum::Json(res.0).into_response();

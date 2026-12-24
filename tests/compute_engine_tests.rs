@@ -1,8 +1,9 @@
 use astrea_sda_api::{
     config::{RoleQuota, ServerConfig},
-    services::compute::AstreaComputeEngine,
+    error::AppError,
+    services::compute::{AstreaComputeEngine, EngineError},
 };
-use axum::http::StatusCode;
+use axum::{http::StatusCode, response::IntoResponse};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -26,9 +27,15 @@ fn test_complexity_gatekeeper_rejection_and_estimation() {
     // Massive query: 1000 satellites, 90 days, 1s step -> estimated_ms = (499,500 * 7,776,000 * 0.001) = 3,884,112,000ms > 300,000ms
     let err_res = AstreaComputeEngine::estimate_complexity(1000, 90.0, 1.0);
     assert!(err_res.is_err());
-    let (status, msg) = err_res.err().unwrap();
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(msg.contains("Compute complexity limit exceeded"));
+    let err = err_res.err().unwrap();
+    assert!(err
+        .to_string()
+        .contains("Compute complexity limit exceeded"));
+    assert!(err.to_string().contains("300,000ms"));
+    assert_eq!(
+        err.into_response().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 #[tokio::test]
@@ -118,7 +125,7 @@ async fn user_quota_rejects_instead_of_queueing_and_evicts_idle_users() {
     let over = engine
         .run(1, "u".into(), "viewer".into(), |_| Ok::<_, ()>(()))
         .await;
-    assert_eq!(over.err().as_deref(), Some("User quota exceeded"));
+    assert_eq!(over.err(), Some(EngineError::QuotaExceeded));
 
     // Another user is unaffected, and the same id as admin has its own, 10x larger quota.
     assert!(engine
@@ -176,7 +183,7 @@ async fn admin_quota_comes_from_its_own_role_entry() {
     let over = engine
         .run(1, "a".into(), "admin".into(), |_| Ok::<_, ()>(()))
         .await;
-    assert_eq!(over.err().as_deref(), Some("User quota exceeded"));
+    assert_eq!(over.err(), Some(EngineError::QuotaExceeded));
 
     for h in &held {
         h.abort();
@@ -201,7 +208,7 @@ async fn user_quota_follows_config() {
     let over = engine
         .run(1, "u".into(), "viewer".into(), |_| Ok::<_, ()>(()))
         .await;
-    assert_eq!(over.err().as_deref(), Some("User quota exceeded"));
+    assert_eq!(over.err(), Some(EngineError::QuotaExceeded));
     h.abort();
 }
 
@@ -259,11 +266,7 @@ async fn full_pool_turns_callers_away_after_the_queue_wait_instead_of_hanging() 
         .run(1, "b".into(), "viewer".into(), instant())
         .await
         .unwrap_err();
-    assert_eq!(err, "Compute capacity full");
-    assert_eq!(
-        astrea_sda_api::services::compute::error_status(&err),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert_eq!(err, EngineError::CapacityFull);
     assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     // The turned-away caller released its user slot.
     wait_for(|| engine.user_limits.len() == 1).await;
@@ -272,23 +275,164 @@ async fn full_pool_turns_callers_away_after_the_queue_wait_instead_of_hanging() 
 
 #[test]
 fn engine_failures_map_to_distinct_statuses() {
-    use astrea_sda_api::services::compute::error_status;
-    assert_eq!(
-        error_status("User quota exceeded"),
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        error_status("Compute capacity full"),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        error_status("Execution timed out"),
-        StatusCode::GATEWAY_TIMEOUT
-    );
-    assert_eq!(
-        error_status("Worker panicked"),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+    for (error, status) in [
+        (EngineError::QuotaExceeded, StatusCode::TOO_MANY_REQUESTS),
+        (EngineError::CapacityFull, StatusCode::SERVICE_UNAVAILABLE),
+        (EngineError::TimedOut, StatusCode::GATEWAY_TIMEOUT),
+        (
+            EngineError::WorkerPanicked,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            EngineError::TooCostly(300_001),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            AppError::from(error.clone()).into_response().status(),
+            status,
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn panicking_job_fails_only_its_own_request() {
+    let engine = AstreaComputeEngine::new(&ServerConfig::from_env());
+    for estimated_ms in [1, 10_000] {
+        let panicked = engine
+            .run(estimated_ms, "u".into(), "viewer".into(), |_| {
+                if true {
+                    panic!("boom");
+                }
+                Ok::<(), ()>(())
+            })
+            .await;
+        assert_eq!(panicked.err(), Some(EngineError::WorkerPanicked));
+
+        // The process, the pool and the user's slot all survived.
+        let next = engine
+            .run(estimated_ms, "u".into(), "viewer".into(), |_| {
+                Ok::<_, ()>(7)
+            })
+            .await;
+        assert_eq!(next, Ok(Ok(7)));
+    }
+    wait_for(|| engine.user_limits.is_empty()).await;
+}
+
+#[tokio::test]
+async fn slots_stay_taken_until_an_abandoned_job_really_stops() {
+    let engine = AstreaComputeEngine::new(&ServerConfig {
+        express_cores: 1,
+        ..ServerConfig::from_env()
+    });
+    let (started, finish) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (e, s, f) = (engine.clone(), started.clone(), finish.clone());
+    // Ignores its cancel token, as most propagation routines do.
+    let caller = tokio::spawn(async move {
+        e.run(1, "u".into(), "viewer".into(), move |_| {
+            s.fetch_add(1, Ordering::SeqCst);
+            while f.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok::<_, ()>(())
+        })
+        .await
+    });
+    wait_for(|| started.load(Ordering::SeqCst) == 1).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    assert_eq!(engine.express_limit.available_permits(), 0);
+    let over = engine.run(1, "u".into(), "viewer".into(), instant()).await;
+    assert_eq!(over.err(), Some(EngineError::QuotaExceeded));
+
+    finish.store(1, Ordering::SeqCst);
+    wait_for(|| engine.express_limit.available_permits() == 1).await;
+    wait_for(|| engine.user_limits.is_empty()).await;
+}
+
+#[tokio::test]
+async fn job_cancelled_while_queued_never_starts() {
+    let engine = AstreaComputeEngine::new(&ServerConfig {
+        express_cores: 1,
+        ..ServerConfig::from_env()
+    });
+    // Occupy the only thread directly, so the job is admitted but cannot start.
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    engine.express_pool.spawn(move || {
+        let _ = blocked.recv();
+    });
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (e, r) = (engine.clone(), ran.clone());
+    let caller = tokio::spawn(async move {
+        e.run(1, "u".into(), "viewer".into(), move |_| {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(())
+        })
+        .await
+    });
+    wait_for(|| engine.express_limit.available_permits() == 0).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    release.send(()).unwrap();
+    wait_for(|| engine.express_limit.available_permits() == 1).await;
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn one_user_cannot_hold_more_jobs_than_the_lane_has_slots() {
+    // Role quota 5, but only one heavy slot.
+    let engine = AstreaComputeEngine::new(&ServerConfig {
+        heavy_cores: 1,
+        compute_job_quota: RoleQuota::parse("default=5").unwrap(),
+        ..ServerConfig::from_env()
+    });
+    let (started, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (e, s, d) = (engine.clone(), started.clone(), stopped.clone());
+    let hog = tokio::spawn(async move {
+        e.run(
+            10_000,
+            "u".into(),
+            "viewer".into(),
+            block_until_cancelled(s, d),
+        )
+        .await
+    });
+    wait_for(|| started.load(Ordering::SeqCst) == 1).await;
+
+    let second_heavy = engine
+        .run(10_000, "u".into(), "viewer".into(), instant())
+        .await;
+    assert_eq!(second_heavy.err(), Some(EngineError::QuotaExceeded));
+    // The express lane is still open to the same user.
+    assert!(engine
+        .run(1, "u".into(), "viewer".into(), instant())
+        .await
+        .is_ok());
+    hog.abort();
+}
+
+#[tokio::test]
+async fn job_over_the_cost_limit_is_refused_before_it_runs() {
+    let engine = AstreaComputeEngine::new(&ServerConfig::from_env());
+    let refused = engine
+        .run(300_001, "u".into(), "viewer".into(), instant())
+        .await;
+    assert_eq!(refused.err(), Some(EngineError::TooCostly(300_001)));
+
+    for days in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(
+                AstreaComputeEngine::estimate_complexity(100, days, 60.0),
+                Err(AppError::BadRequest(_))
+            ),
+            "{days} days"
+        );
+    }
 }
 
 #[tokio::test]
@@ -318,7 +462,7 @@ async fn concurrent_hammering_never_exceeds_the_quota_and_leaves_no_residue() {
                 .await;
             match res {
                 Ok(_) => acc.fetch_add(1, Ordering::SeqCst),
-                Err(m) if m == "User quota exceeded" => rej.fetch_add(1, Ordering::SeqCst),
+                Err(EngineError::QuotaExceeded) => rej.fetch_add(1, Ordering::SeqCst),
                 Err(m) => panic!("unexpected engine error: {m}"),
             };
         }));
