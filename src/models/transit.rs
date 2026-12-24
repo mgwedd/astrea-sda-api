@@ -34,7 +34,7 @@ pub struct TransitPredictionResponse {
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransitQueryParams {
     /// Observer latitude in decimal degrees (-90.0 to 90.0)
     pub lat: f64,

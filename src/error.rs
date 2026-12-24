@@ -4,8 +4,12 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
-use utoipa::ToSchema;
+use utoipa::{
+    openapi::{self, RefOr},
+    IntoResponses, ToSchema,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -78,6 +82,54 @@ impl IntoResponse for AppError {
         });
 
         (status, body).into_response()
+    }
+}
+
+/// OpenAPI descriptions of the errors any viewer route can return besides 401 and 404.
+fn documented(errors: &[(&str, &str)]) -> BTreeMap<String, RefOr<openapi::Response>> {
+    errors
+        .iter()
+        .map(|(status, description)| {
+            let content = openapi::ContentBuilder::new()
+                .schema(openapi::Ref::from_schema_name("ErrorResponse"))
+                .build();
+            let response = openapi::ResponseBuilder::new()
+                .description(*description)
+                .content("application/json", content)
+                .build();
+            (status.to_string(), RefOr::T(response))
+        })
+        .collect()
+}
+
+const REQUEST_ERRORS: [(&str, &str); 2] = [
+    ("400", "Malformed, unknown or out-of-range parameter"),
+    ("403", "Forbidden - Insufficient role permissions"),
+];
+
+/// Errors of routes that only validate and authorise.
+pub struct RequestErrors;
+
+impl IntoResponses for RequestErrors {
+    fn responses() -> BTreeMap<String, RefOr<openapi::Response>> {
+        documented(&REQUEST_ERRORS)
+    }
+}
+
+/// Errors of routes that run a job on the compute engine.
+pub struct ComputeErrors;
+
+impl IntoResponses for ComputeErrors {
+    fn responses() -> BTreeMap<String, RefOr<openapi::Response>> {
+        let mut responses = documented(&REQUEST_ERRORS);
+        responses.append(&mut documented(&[
+            ("422", "Orbit cannot be propagated, or the request exceeds the compute cost limit"),
+            ("429", "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes"),
+            ("500", "Internal error; the message carries a correlation id"),
+            ("503", "No compute slot freed within the queue wait; retry shortly"),
+            ("504", "Computation exceeded the 30 s limit"),
+        ]));
+        responses
     }
 }
 

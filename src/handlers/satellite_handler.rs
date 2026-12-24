@@ -1,5 +1,9 @@
 use crate::auth::{Claims, UserRole};
-use crate::error::AppError;
+use crate::error::{AppError, ComputeErrors, RequestErrors};
+use crate::handlers::validation::{
+    catalogue_revision, elevation_threshold, format, in_range, label, positive, satellite_revision,
+    timestamp, Observer,
+};
 use crate::models::{
     AnomalyDetectionRequest, AnomalyDetectionResponse, CollisionProbabilityRequest,
     CollisionProbabilityResponse, ConjunctionSearchResponse, CreateSatelliteDto,
@@ -22,6 +26,10 @@ use crate::services::{astrodynamics, czml, maneuver};
 /// 1.2-3.0 ms/day of pass search (PASS_DAY_COST_MS = 3 ms covers multi-day Molniya/HEO pass refinements).
 const SAMPLE_COST_MS: f64 = 0.001;
 const PASS_DAY_COST_MS: u64 = 3;
+/// Widest catalogue-wide conjunction screen: every pair inside it is returned and cached.
+const MAX_SEARCH_DISTANCE_KM: f64 = 100.0;
+/// Widest miss distance for a scene's single-pair conjunction layer.
+const MAX_SCENE_DISTANCE_KM: f64 = 10_000.0;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -29,11 +37,13 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct OverheadQueryParams {
     /// Observer latitude in decimal degrees (-90.0 to 90.0)
     pub lat: f64,
@@ -46,6 +56,7 @@ pub struct OverheadQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct NextVisibleQueryParams {
     /// Observer latitude in decimal degrees (-90.0 to 90.0)
     pub lat: f64,
@@ -58,6 +69,7 @@ pub struct NextVisibleQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct PassScheduleQueryParams {
     /// Observer latitude in decimal degrees (-90.0 to 90.0)
     pub lat: f64,
@@ -78,6 +90,7 @@ pub struct PassScheduleQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct RelativeMotionQueryParams {
     /// Target / secondary satellite unique UUID identifier
     pub target_id: Uuid,
@@ -90,12 +103,14 @@ pub struct RelativeMotionQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct StateVectorQueryParams {
     /// UTC timestamp for calculation epoch (defaults to current time if omitted)
     pub epoch: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct DecayWatchQueryParams {
     /// Maximum perigee altitude threshold in km to flag re-entry hazard (default: 300.0 km)
     pub max_perigee_km: Option<f64>,
@@ -104,10 +119,11 @@ pub struct DecayWatchQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct GroundTrackQueryParams {
     /// Trajectory projection duration in minutes (default: 90 mins, max: 1440)
     pub duration_minutes: Option<usize>,
-    /// Step sampling interval in seconds (default: 30 secs, max: 300)
+    /// Step sampling interval in seconds (default: 30 secs, min: 1, max: 300)
     pub step_seconds: Option<usize>,
     /// Output format: 'geojson' (default), 'json', 'czml' or 'all' (geojson + czml)
     pub format: Option<String>,
@@ -116,6 +132,7 @@ pub struct GroundTrackQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct PipelineSyncQueryParams {
     /// CelesTrak satellite group name to synchronize. Options: 'curated' (default: stations, visual, last-30-days), 'all', 'stations', 'visual', 'starlink', 'weather', 'last-30-days', 'active', or a comma-separated list (e.g. 'stations,visual').
     pub group: Option<String>,
@@ -159,6 +176,76 @@ pub struct PipelineSyncResponse {
     pub force: Option<bool>,
 }
 
+/// The satellite closest to overhead; both fields are null when nothing is above the horizon.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OverheadResult {
+    pub satellite: Option<Satellite>,
+    /// Elevation above the observer's horizon in degrees
+    pub elevation: Option<f64>,
+}
+
+impl From<Option<OverheadResponse>> for OverheadResult {
+    fn from(found: Option<OverheadResponse>) -> Self {
+        let (satellite, elevation) = found.map(|o| (o.satellite, o.elevation)).unzip();
+        Self {
+            satellite,
+            elevation,
+        }
+    }
+}
+
+/// The next visible pass; the pass fields are null when there is none in the next 24 hours.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NextVisiblePassResult {
+    pub satellite_id: Uuid,
+    pub satellite_name: String,
+    pub pass_time: Option<DateTime<Utc>>,
+    pub elevation_deg: Option<f64>,
+    pub azimuth_deg: Option<f64>,
+    pub range_km: Option<f64>,
+}
+
+impl NextVisiblePassResult {
+    fn new(satellite: &Satellite, pass: Option<NextVisiblePassResponse>) -> Self {
+        Self {
+            satellite_id: satellite.id,
+            satellite_name: satellite.name.clone(),
+            pass_time: pass.as_ref().map(|p| p.pass_time),
+            elevation_deg: pass.as_ref().map(|p| p.elevation_deg),
+            azimuth_deg: pass.as_ref().map(|p| p.azimuth_deg),
+            range_km: pass.as_ref().map(|p| p.range_km),
+        }
+    }
+}
+
+/// Returns the cached result for `cache_key`, or runs `job` on the compute engine and caches it.
+async fn cached_compute<T, F>(
+    repo: &SatelliteRepository,
+    claims: &Claims,
+    cache_key: &str,
+    est_cost_ms: u64,
+    job: F,
+) -> Result<T, AppError>
+where
+    T: Serialize + DeserializeOwned + Send + 'static,
+    F: FnOnce(CancellationToken) -> Result<T, AppError> + Send + 'static,
+{
+    repo.cache
+        .get_or_compute(cache_key, || async {
+            repo.compute
+                .run(
+                    est_cost_ms,
+                    claims.sub.clone(),
+                    claims.canonical_role(),
+                    job,
+                )
+                .await?
+        })
+        .await
+}
+
 /// Create Satellite
 ///
 /// Creates a new satellite record from Two-Line Element (TLE) set data. Protected by JWT auth (requires 'editor' or 'admin' role).
@@ -197,7 +284,8 @@ pub async fn create_satellite(
     params(PaginationQuery),
     responses(
         (status = 200, description = "Paginated list of satellites", body = PaginatedResponseSatellite),
-        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse)
+        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
+        RequestErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -225,7 +313,8 @@ pub async fn list_satellites(
     responses(
         (status = 200, description = "Satellite found", body = Satellite),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        RequestErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -285,8 +374,8 @@ pub async fn update_satellite(
     responses(
         (status = 204, description = "Satellite deleted successfully"),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 403, description = "Forbidden - Admin role required", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        RequestErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -421,9 +510,9 @@ pub async fn trigger_pipeline_sync(
     operation_id = "getOverheadSatellite",
     params(OverheadQueryParams),
     responses(
-        (status = 200, description = "Overhead satellite computed successfully", body = OverheadResponse),
+        (status = 200, description = "Satellite closest to overhead; null fields when nothing is above the horizon", body = OverheadResult),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "No satellite overhead found", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -432,47 +521,31 @@ pub async fn get_overhead(
     claims: Claims,
     State(repo): State<SatelliteRepository>,
     Query(params): Query<OverheadQueryParams>,
-) -> Result<Json<OverheadResponse>, AppError> {
+) -> Result<Json<OverheadResult>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
+    let time = timestamp("time", params.time)?;
     let satellites = repo.list_satellites().await?;
-    if satellites.is_empty() {
-        return Err(AppError::NotFound);
-    }
 
-    let time = params.time.unwrap_or_else(Utc::now);
-    let alt = params.alt.unwrap_or(0.0);
     let cache_key = format!(
-        "overhead:{}:{}:{}:{}",
-        params.lat,
-        params.lon,
-        alt,
+        "overhead:{}:{}:{}",
+        catalogue_revision(&satellites),
+        observer.cache_key(),
         time.timestamp_millis()
     );
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let est_cost_ms = ((satellites.len() as f64 * SAMPLE_COST_MS).ceil() as u64).max(1);
 
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let overhead_res = engine
-                .run(est_cost_ms, user_id, role, move |_cancel| {
-                    astrodynamics::find_overhead_satellite(
-                        &satellites,
-                        params.lat,
-                        params.lon,
-                        alt,
-                        time,
-                    )
-                    .ok_or(AppError::NotFound)
-                })
-                .await?;
-
-            overhead_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
+        let overhead = astrodynamics::find_overhead_satellite(
+            &satellites,
+            observer.lat,
+            observer.lon,
+            observer.alt_m,
+            time,
+        );
+        Ok(OverheadResult::from(overhead))
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -488,9 +561,10 @@ pub async fn get_overhead(
         NextVisibleQueryParams
     ),
     responses(
-        (status = 200, description = "Next visible pass calculated successfully", body = NextVisiblePassResponse),
+        (status = 200, description = "Next visible pass; null pass fields when there is none in the next 24 hours", body = NextVisiblePassResult),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -500,38 +574,47 @@ pub async fn get_next_visible(
     State(repo): State<SatelliteRepository>,
     Path(id): Path<Uuid>,
     Query(params): Query<NextVisibleQueryParams>,
-) -> Result<Json<NextVisiblePassResponse>, AppError> {
+) -> Result<Json<NextVisiblePassResult>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
+    let threshold = elevation_threshold("threshold_deg", params.threshold_deg.unwrap_or(5.0))?;
     let satellite = repo.get_satellite_by_id(id).await?;
     let start_time = Utc::now();
-    let alt = params.alt.unwrap_or(0.0);
-    let threshold = params.threshold_deg.unwrap_or(5.0);
     let time_bucket = start_time.timestamp() / 60; // Round start time to 1-minute bucket for cache reuse
 
     let cache_key = format!(
-        "next_visible:{}:{}:{}:{}:{}:{}",
-        id, params.lat, params.lon, alt, threshold, time_bucket
+        "next_visible:{}:{:016x}:{}:{}:{}",
+        id,
+        satellite_revision(&satellite),
+        observer.cache_key(),
+        threshold,
+        time_bucket
     );
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let est_cost_ms = PASS_DAY_COST_MS;
-
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let pass_res = engine
-                .run(est_cost_ms, user_id, role, move |_cancel| {
-                    astrodynamics::find_next_visible_pass(
-                        &satellite, params.lat, params.lon, alt, start_time, threshold, 1440,
-                    )
-                })
-                .await?;
-
-            pass_res
-        })
-        .await?;
-
+    let res = cached_compute(
+        &repo,
+        &claims,
+        &cache_key,
+        PASS_DAY_COST_MS,
+        move |_cancel| {
+            let pass = match astrodynamics::find_next_visible_pass(
+                &satellite,
+                observer.lat,
+                observer.lon,
+                observer.alt_m,
+                start_time,
+                threshold,
+                1440,
+            ) {
+                Ok(pass) => Some(pass),
+                // The satellite is in hand, so this can only mean "no pass in the window".
+                Err(AppError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+            Ok(NextVisiblePassResult::new(&satellite, pass))
+        },
+    )
+    .await?;
     Ok(Json(res))
 }
 
@@ -550,10 +633,7 @@ pub async fn get_next_visible(
         (status = 200, description = "3D Ground Track and GeoJSON trajectory", body = GroundTrackResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 404, description = "Satellite not found", body = ErrorResponse),
-        (status = 429, description = "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes", body = ErrorResponse),
-        (status = 503, description = "No compute slot freed within the queue wait; retry shortly", body = ErrorResponse),
-        (status = 504, description = "Computation exceeded the 30 s limit", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -565,66 +645,53 @@ pub async fn get_ground_track(
     State(repo): State<SatelliteRepository>,
 ) -> Result<Json<GroundTrackResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
-    let satellite = repo.get_satellite_by_id(id).await?;
-    let start_time = params.start_time.unwrap_or_else(Utc::now);
-    let duration_minutes = params.duration_minutes.unwrap_or(90);
-    let step_seconds = params.step_seconds.unwrap_or(30);
-    let (include_geojson, include_czml) = match params.format.as_deref() {
-        Some(f) if f.eq_ignore_ascii_case("czml") => (false, true),
-        Some(f) if f.eq_ignore_ascii_case("json") => (false, false),
-        Some(f) if f.eq_ignore_ascii_case("all") => (true, true),
-        _ => (true, false),
-    };
-
-    // Reject before the engine: errors raised inside it surface as 500s.
+    let start_time = timestamp("start_time", params.start_time)?;
+    let duration_minutes = in_range(
+        "duration_minutes",
+        params.duration_minutes.unwrap_or(90),
+        1..=1440,
+    )?;
+    let step_seconds = in_range("step_seconds", params.step_seconds.unwrap_or(30), 1..=300)?;
+    let format = format(
+        params.format.as_deref(),
+        &["geojson", "json", "czml", "all"],
+    )?;
+    let include_geojson = matches!(format, "geojson" | "all");
+    let include_czml = matches!(format, "czml" | "all");
     let samples = Ephemeris::check_range(duration_minutes * 60, step_seconds)?;
     if include_czml {
         czml::check_step(step_seconds)?;
     }
+    let satellite = repo.get_satellite_by_id(id).await?;
 
     let cache_key = format!(
-        "groundtrack:{}:{}:{}:{}:{}:{}:{}",
+        "groundtrack:{}:{:016x}:{}:{}:{}:{}",
         id,
+        satellite_revision(&satellite),
         duration_minutes,
         step_seconds,
-        include_geojson,
-        include_czml,
-        start_time.timestamp_millis(),
-        satellite.last_modified_date.timestamp()
+        format,
+        start_time.timestamp_millis()
     );
+    let est_cost_ms = ((samples as f64 * SAMPLE_COST_MS).ceil() as u64).max(1);
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let track_res = engine
-                .run(
-                    ((samples as f64 * SAMPLE_COST_MS).ceil() as u64).max(1),
-                    user_id,
-                    role,
-                    move |cancel| {
-                        astrodynamics::generate_ground_track(
-                            &satellite,
-                            start_time,
-                            duration_minutes,
-                            step_seconds,
-                            include_geojson,
-                            include_czml,
-                            &cancel,
-                        )
-                    },
-                )
-                .await?;
-
-            track_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |cancel| {
+        astrodynamics::generate_ground_track(
+            &satellite,
+            start_time,
+            duration_minutes,
+            step_seconds,
+            include_geojson,
+            include_czml,
+            &cancel,
+        )
+    })
+    .await?;
     Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct IlluminationQueryParams {
     /// Observer latitude in decimal degrees (-90.0 to 90.0)
     pub lat: f64,
@@ -650,7 +717,8 @@ pub struct IlluminationQueryParams {
     responses(
         (status = 200, description = "Satellite illumination status computed successfully", body = IlluminationResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -662,46 +730,37 @@ pub async fn get_satellite_illumination(
     Query(params): Query<IlluminationQueryParams>,
 ) -> Result<Json<IlluminationResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
+    let time = timestamp("time", params.time)?;
     let satellite = repo.get_satellite_by_id(id).await?;
-    let time = params.time.unwrap_or_else(Utc::now);
-    let alt = params.alt.unwrap_or(0.0);
 
     let cache_key = format!(
-        "illumination:{}:{}:{}:{}:{}",
+        "illumination:{}:{:016x}:{}:{}",
         id,
-        params.lat,
-        params.lon,
-        alt,
+        satellite_revision(&satellite),
+        observer.cache_key(),
         time.timestamp_millis()
     );
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let sat_clone = satellite.clone();
-            let illum_res = engine
-                .run(1, user_id, role, move |_cancel| {
-                    astrodynamics::calculate_illumination(
-                        &sat_clone, params.lat, params.lon, alt, time,
-                    )
-                })
-                .await?;
-
-            illum_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, 1, move |_cancel| {
+        astrodynamics::calculate_illumination(
+            &satellite,
+            observer.lat,
+            observer.lon,
+            observer.alt_m,
+            time,
+        )
+    })
+    .await?;
     Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct ConjunctionSearchQueryParams {
-    /// Maximum threshold distance in km between satellites to trigger a conjunction match (default: 10.0 km)
+    /// Maximum threshold distance in km between satellites to trigger a conjunction match (default: 10.0 km, max: 100)
     pub max_distance_km: Option<f64>,
-    /// Forecast window forward in hours (default: 24 hrs, max: 72)
+    /// Forecast window forward in hours (default: 24 hrs, min: 1, max: 72)
     pub duration_hours: Option<i64>,
 }
 
@@ -716,7 +775,7 @@ pub struct ConjunctionSearchQueryParams {
     responses(
         (status = 200, description = "Conjunction radar search completed successfully", body = ConjunctionSearchResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -727,22 +786,28 @@ pub async fn search_conjunctions(
     Query(params): Query<ConjunctionSearchQueryParams>,
 ) -> Result<Json<ConjunctionSearchResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let max_distance_km = positive("max_distance_km", params.max_distance_km.unwrap_or(10.0))?;
+    in_range(
+        "max_distance_km",
+        max_distance_km,
+        0.0..=MAX_SEARCH_DISTANCE_KM,
+    )?;
+    let duration_hours = in_range(
+        "duration_hours",
+        params.duration_hours.unwrap_or(24),
+        1..=72,
+    )?;
     let satellites = repo.list_satellites().await?;
     let start_time = Utc::now();
-    let max_distance_km = params.max_distance_km.unwrap_or(10.0);
-    let duration_hours = params.duration_hours.unwrap_or(24);
 
     let time_bucket = start_time.timestamp() / 60;
     let cache_key = format!(
         "conjunctions:{}:{}:{}:{}",
-        satellites.len(),
+        catalogue_revision(&satellites),
         max_distance_km,
         duration_hours,
         time_bucket
     );
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let est_cost_ms = AstreaComputeEngine::estimate_complexity(
         satellites.len(),
         duration_hours as f64 / 24.0,
@@ -750,28 +815,20 @@ pub async fn search_conjunctions(
     )?
     .max(1);
 
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let conjunction_res = engine
-                .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, AppError>(astrodynamics::find_conjunctions(
-                        &satellites,
-                        start_time,
-                        max_distance_km,
-                        duration_hours,
-                    ))
-                })
-                .await?;
-
-            conjunction_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
+        Ok(astrodynamics::find_conjunctions(
+            &satellites,
+            start_time,
+            max_distance_km,
+            duration_hours,
+        ))
+    })
+    .await?;
     Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct DopplerQueryParams {
     /// Nominal satellite transmitter frequency in Hertz (e.g. 437500000 for 437.5 MHz UHF)
     pub center_freq_hz: f64,
@@ -801,7 +858,8 @@ pub struct DopplerQueryParams {
     responses(
         (status = 200, description = "Doppler shift computed successfully", body = DopplerResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -813,49 +871,39 @@ pub async fn get_satellite_doppler(
     Query(params): Query<DopplerQueryParams>,
 ) -> Result<Json<DopplerResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
-    let satellite = repo.get_satellite_by_id(id).await?;
-    let time = params.time.unwrap_or_else(Utc::now);
-    let alt_km = params.alt_km.unwrap_or(0.0);
-
+    let observer = Observer::new(
+        params.lat,
+        params.lon,
+        params.alt_km.map(|alt_km| alt_km * 1000.0),
+    )?;
+    let center_freq_hz = positive("center_freq_hz", params.center_freq_hz)?;
+    let time = timestamp("time", params.time)?;
     let relativistic = params.relativistic.unwrap_or(false);
+    let satellite = repo.get_satellite_by_id(id).await?;
 
     // Exact inputs: Doppler varies by tens of Hz per second, so no rounding or time bucketing
     let cache_key = format!(
-        "doppler:{}:{}:{}:{}:{}:{}:{}",
+        "doppler:{}:{:016x}:{}:{}:{}:{}",
         id,
-        params.center_freq_hz,
-        params.lat,
-        params.lon,
-        alt_km,
+        satellite_revision(&satellite),
+        center_freq_hz,
+        observer.cache_key(),
         time.timestamp_millis(),
         relativistic
     );
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let sat_clone = satellite.clone();
-            let doppler_res = engine
-                .run(1, user_id, role, move |_cancel| {
-                    astrodynamics::calculate_doppler_shift(
-                        &sat_clone,
-                        params.center_freq_hz,
-                        params.lat,
-                        params.lon,
-                        alt_km,
-                        time,
-                        relativistic,
-                    )
-                })
-                .await?;
-
-            doppler_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, 1, move |_cancel| {
+        astrodynamics::calculate_doppler_shift(
+            &satellite,
+            center_freq_hz,
+            observer.lat,
+            observer.lon,
+            observer.alt_km(),
+            time,
+            relativistic,
+        )
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -942,6 +990,48 @@ pub async fn detect_satellite_anomalies(
     Ok(Json(res))
 }
 
+/// Shared body of the solar and lunar transit routes.
+async fn predict_transits(
+    target: TransitTarget,
+    claims: Claims,
+    repo: SatelliteRepository,
+    params: TransitQueryParams,
+) -> Result<Json<TransitPredictionResponse>, AppError> {
+    claims.require_role(UserRole::Viewer)?;
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
+    let days = in_range("durationDays", params.duration_days.unwrap_or(7), 1..=30)?;
+    let max_sep = in_range(
+        "maxAngularSeparationDeg",
+        params.max_angular_separation_deg.unwrap_or(0.5),
+        0.0..=180.0,
+    )?;
+    let satellites = repo.list_satellites().await?;
+    let start_time = Utc::now();
+    let est_cost_ms = (satellites.len() as u64 * days as u64 * 2).max(1);
+
+    let res = repo
+        .compute
+        .run(
+            est_cost_ms,
+            claims.sub.clone(),
+            claims.canonical_role(),
+            move |_cancel| {
+                astrodynamics::find_transits(
+                    target,
+                    &satellites,
+                    observer.lat,
+                    observer.lon,
+                    observer.alt_km(),
+                    start_time,
+                    days,
+                    max_sep,
+                )
+            },
+        )
+        .await??;
+    Ok(Json(res))
+}
+
 /// Predict Solar Satellite Transits
 ///
 /// Predicts satellite silhouettes crossing in front of the Solar disk for a ground station observer. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
@@ -953,7 +1043,7 @@ pub async fn detect_satellite_anomalies(
     responses(
         (status = 200, description = "Solar transit predictions generated successfully", body = TransitPredictionResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -963,33 +1053,7 @@ pub async fn get_solar_transits(
     State(repo): State<SatelliteRepository>,
     Query(params): Query<TransitQueryParams>,
 ) -> Result<Json<TransitPredictionResponse>, AppError> {
-    claims.require_role(UserRole::Viewer)?;
-    let satellites = repo.list_satellites().await?;
-    let start_time = Utc::now();
-    let alt_km = params.alt.unwrap_or(0.0) / 1000.0;
-    let days = params.duration_days.unwrap_or(7).min(30);
-    let max_sep = params.max_angular_separation_deg.unwrap_or(0.5);
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let est_cost_ms = (satellites.len() as u64 * days as u64 * 2).max(1);
-
-    let res = engine
-        .run(est_cost_ms, user_id, role, move |_cancel| {
-            astrodynamics::find_transits(
-                TransitTarget::Sun,
-                &satellites,
-                params.lat,
-                params.lon,
-                alt_km,
-                start_time,
-                days,
-                max_sep,
-            )
-        })
-        .await??;
-
-    Ok(Json(res))
+    predict_transits(TransitTarget::Sun, claims, repo, params).await
 }
 
 /// Predict Lunar Satellite Transits
@@ -1003,7 +1067,7 @@ pub async fn get_solar_transits(
     responses(
         (status = 200, description = "Lunar transit predictions generated successfully", body = TransitPredictionResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -1013,33 +1077,7 @@ pub async fn get_lunar_transits(
     State(repo): State<SatelliteRepository>,
     Query(params): Query<TransitQueryParams>,
 ) -> Result<Json<TransitPredictionResponse>, AppError> {
-    claims.require_role(UserRole::Viewer)?;
-    let satellites = repo.list_satellites().await?;
-    let start_time = Utc::now();
-    let alt_km = params.alt.unwrap_or(0.0) / 1000.0;
-    let days = params.duration_days.unwrap_or(7).min(30);
-    let max_sep = params.max_angular_separation_deg.unwrap_or(0.5);
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let est_cost_ms = (satellites.len() as u64 * days as u64 * 2).max(1);
-
-    let res = engine
-        .run(est_cost_ms, user_id, role, move |_cancel| {
-            astrodynamics::find_transits(
-                TransitTarget::Moon,
-                &satellites,
-                params.lat,
-                params.lon,
-                alt_km,
-                start_time,
-                days,
-                max_sep,
-            )
-        })
-        .await??;
-
-    Ok(Json(res))
+    predict_transits(TransitTarget::Moon, claims, repo, params).await
 }
 
 /// Schedule Ground Station Satellite Passes
@@ -1057,9 +1095,7 @@ pub async fn get_lunar_transits(
         (status = 200, description = "Satellite pass schedule computed successfully", body = PassScheduleResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 404, description = "Satellite not found", body = ErrorResponse),
-        (status = 429, description = "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes", body = ErrorResponse),
-        (status = 503, description = "No compute slot freed within the queue wait; retry shortly", body = ErrorResponse),
-        (status = 504, description = "Computation exceeded the 30 s limit", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1071,67 +1107,47 @@ pub async fn get_satellite_passes(
     Query(params): Query<PassScheduleQueryParams>,
 ) -> Result<Json<PassScheduleResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
-    let satellite = repo.get_satellite_by_id(id).await?;
-    let start_time = params.start_time.unwrap_or_else(Utc::now);
-    let alt = params.alt.unwrap_or(0.0);
-    let threshold = params.threshold_deg.unwrap_or(5.0);
-    let days = params.duration_days.unwrap_or(3).clamp(1, 14);
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
+    let start_time = timestamp("start_time", params.start_time)?;
+    let threshold = elevation_threshold("threshold_deg", params.threshold_deg.unwrap_or(5.0))?;
+    let days = in_range("duration_days", params.duration_days.unwrap_or(3), 1..=14)?;
     let visible_only = params.visible_only.unwrap_or(false);
-    let include_czml = params
-        .format
-        .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case("czml"));
+    let include_czml = format(params.format.as_deref(), &["json", "czml"])? == "czml";
+    let satellite = repo.get_satellite_by_id(id).await?;
 
     let cache_key = format!(
-        "passes:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "passes:{}:{:016x}:{}:{}:{}:{}:{}:{}",
         id,
-        params.lat,
-        params.lon,
-        alt,
+        satellite_revision(&satellite),
+        observer.cache_key(),
         threshold,
         days,
         visible_only,
         include_czml,
         start_time.timestamp_millis()
     );
+    let est_cost_ms = PASS_DAY_COST_MS * days as u64;
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let pass_res = engine
-                .run(
-                    PASS_DAY_COST_MS * days as u64,
-                    user_id,
-                    role,
-                    move |cancel| {
-                        let mut res = astrodynamics::find_pass_schedule(
-                            &satellite,
-                            params.lat,
-                            params.lon,
-                            alt,
-                            start_time,
-                            threshold,
-                            days,
-                            visible_only,
-                            &cancel,
-                        )?;
-                        if include_czml {
-                            let (doc, dropped) =
-                                czml::passes_document(&satellite, &res.passes, &cancel)?;
-                            res.czml = Some(doc);
-                            res.czml_dropped_samples = Some(dropped);
-                        }
-                        Ok::<_, AppError>(res)
-                    },
-                )
-                .await?;
-
-            pass_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |cancel| {
+        let mut res = astrodynamics::find_pass_schedule(
+            &satellite,
+            observer.lat,
+            observer.lon,
+            observer.alt_m,
+            start_time,
+            threshold,
+            days,
+            visible_only,
+            &cancel,
+        )?;
+        if include_czml {
+            let (doc, dropped) = czml::passes_document(&satellite, &res.passes, &cancel)?;
+            res.czml = Some(doc);
+            res.czml_dropped_samples = Some(dropped);
+        }
+        Ok(res)
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -1149,7 +1165,8 @@ pub async fn get_satellite_passes(
     responses(
         (status = 200, description = "Relative motion and RPO computed successfully", body = RelativeMotionResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1161,47 +1178,33 @@ pub async fn get_relative_motion(
     Query(params): Query<RelativeMotionQueryParams>,
 ) -> Result<Json<RelativeMotionResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let epoch = timestamp("time", params.time)?;
+    let dur_mins = in_range(
+        "duration_minutes",
+        params.duration_minutes.unwrap_or(0),
+        0..=1440,
+    )?;
+    let step_secs = in_range("step_seconds", params.step_seconds.unwrap_or(60), 5..=300)?;
     let primary = repo.get_satellite_by_id(id).await?;
     let target = repo.get_satellite_by_id(params.target_id).await?;
-    let epoch = params.time.unwrap_or_else(Utc::now);
-    let dur_mins = params.duration_minutes.unwrap_or(0);
-    let step_secs = params.step_seconds.unwrap_or(60);
 
     let cache_key = format!(
-        "relmotion:{}:{}:{}:{}:{}",
+        "relmotion:{}:{:016x}:{}:{:016x}:{}:{}:{}",
         id,
+        satellite_revision(&primary),
         params.target_id,
+        satellite_revision(&target),
         dur_mins,
         step_secs,
         epoch.timestamp_millis()
     );
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-    let samples = if dur_mins > 0 && step_secs > 0 {
-        (dur_mins * 60) / step_secs
-    } else {
-        1
-    };
+    let samples = dur_mins * 60 / step_secs + 1;
     let est_cost_ms = ((samples as f64 * SAMPLE_COST_MS * 2.0).ceil() as u64).max(1);
 
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let p_clone = primary.clone();
-            let t_clone = target.clone();
-            let motion_res = engine
-                .run(est_cost_ms, user_id, role, move |_cancel| {
-                    astrodynamics::calculate_relative_motion(
-                        &p_clone, &t_clone, epoch, dur_mins, step_secs,
-                    )
-                })
-                .await?;
-
-            motion_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
+        astrodynamics::calculate_relative_motion(&primary, &target, epoch, dur_mins, step_secs)
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -1219,7 +1222,8 @@ pub async fn get_relative_motion(
     responses(
         (status = 200, description = "Satellite state vector computed successfully", body = SatelliteStateResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1231,28 +1235,20 @@ pub async fn get_satellite_state(
     Query(params): Query<StateVectorQueryParams>,
 ) -> Result<Json<SatelliteStateResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let epoch = timestamp("epoch", params.epoch)?;
     let satellite = repo.get_satellite_by_id(id).await?;
-    let epoch = params.epoch.unwrap_or_else(Utc::now);
 
-    let cache_key = format!("state:{}:{}", id, epoch.timestamp_millis());
+    let cache_key = format!(
+        "state:{}:{:016x}:{}",
+        id,
+        satellite_revision(&satellite),
+        epoch.timestamp_millis()
+    );
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let sat_clone = satellite.clone();
-            let state_res = engine
-                .run(1, user_id, role, move |_cancel| {
-                    astrodynamics::calculate_satellite_state(&sat_clone, epoch)
-                })
-                .await?;
-
-            state_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, 1, move |_cancel| {
+        astrodynamics::calculate_satellite_state(&satellite, epoch)
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -1269,7 +1265,8 @@ pub async fn get_satellite_state(
     responses(
         (status = 200, description = "Satellite orbital decay risk assessed successfully", body = SatelliteDecayRiskResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1282,29 +1279,12 @@ pub async fn get_satellite_decay_risk(
     claims.require_role(UserRole::Viewer)?;
     let satellite = repo.get_satellite_by_id(id).await?;
 
-    let cache_key = format!(
-        "decay_risk:{}:{}",
-        id,
-        satellite.last_modified_date.timestamp()
-    );
+    let cache_key = format!("decay_risk:{}:{:016x}", id, satellite_revision(&satellite));
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
-
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let sat_clone = satellite.clone();
-            let decay_res = engine
-                .run(1, user_id, role, move |_cancel| {
-                    astrodynamics::calculate_decay_risk(&sat_clone)
-                })
-                .await?;
-
-            decay_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, 1, move |_cancel| {
+        astrodynamics::calculate_decay_risk(&satellite)
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -1319,7 +1299,7 @@ pub async fn get_satellite_decay_risk(
     responses(
         (status = 200, description = "Decay watch scan completed successfully", body = DecayWatchResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -1330,40 +1310,32 @@ pub async fn get_decay_watch(
     Query(params): Query<DecayWatchQueryParams>,
 ) -> Result<Json<DecayWatchResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    let max_perigee = in_range(
+        "max_perigee_km",
+        params.max_perigee_km.unwrap_or(300.0),
+        0.0..=100_000.0,
+    )?;
+    let limit = in_range("limit", params.limit.unwrap_or(50), 1..=500)?;
     let satellites = repo.list_satellites().await?;
-    let max_perigee = params.max_perigee_km.unwrap_or(300.0);
-    let limit = params.limit.unwrap_or(50).clamp(1, 500);
 
     let time_bucket = Utc::now().timestamp() / 60;
     let cache_key = format!(
         "decay_watch:{}:{}:{}:{}",
-        satellites.len(),
+        catalogue_revision(&satellites),
         max_perigee,
         limit,
         time_bucket
     );
-
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let est_cost_ms = (satellites.len() as u64).max(1);
 
-    let res = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let watch_res = engine
-                .run(est_cost_ms, user_id, role, move |_cancel| {
-                    Ok::<_, AppError>(astrodynamics::scan_decay_watch(
-                        &satellites,
-                        max_perigee,
-                        limit,
-                    ))
-                })
-                .await?;
-
-            watch_res
-        })
-        .await?;
-
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
+        Ok(astrodynamics::scan_decay_watch(
+            &satellites,
+            max_perigee,
+            limit,
+        ))
+    })
+    .await?;
     Ok(Json(res))
 }
 
@@ -1377,41 +1349,52 @@ pub async fn get_decay_watch(
     request_body = CollisionProbabilityRequest,
     responses(
         (status = 200, description = "Collision probability computed successfully", body = CollisionProbabilityResponse),
-        (status = 400, description = "Invalid request payload", body = ErrorResponse),
-        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse)
+        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
 )]
 pub async fn calculate_collision_probability(
     claims: Claims,
+    State(repo): State<SatelliteRepository>,
     Json(req): Json<CollisionProbabilityRequest>,
 ) -> Result<Json<CollisionProbabilityResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
-    let hbr = req.hard_body_radius_m.unwrap_or(10.0);
-    if !hbr.is_finite() || hbr <= 0.0 {
-        return Err(AppError::BadRequest(
-            "hardBodyRadiusM must be a positive finite number".to_string(),
-        ));
-    }
-    if !(req.sigma_1_m.is_finite() && req.sigma_2_m.is_finite())
-        || req.sigma_1_m <= 0.0
-        || req.sigma_2_m <= 0.0
-    {
-        return Err(AppError::BadRequest(
-            "sigma1M and sigma2M must be positive finite numbers".to_string(),
-        ));
-    }
-
-    let res = astrodynamics::calculate_foster_collision_probability(
-        req.miss_distance_km,
-        req.relative_velocity_kms,
-        hbr,
-        req.sigma_1_m,
-        req.sigma_2_m,
+    // Bounds are far beyond any real encounter; they keep the integrand finite.
+    let miss_km = in_range("missDistanceKm", req.miss_distance_km, 0.0..=1e6)?;
+    let velocity_kms = in_range("relativeVelocityKms", req.relative_velocity_kms, 0.0..=1e3)?;
+    let hbr_m = in_range(
+        "hardBodyRadiusM",
+        req.hard_body_radius_m.unwrap_or(10.0),
+        1e-3..=1e6,
+    )?;
+    let sigma_1_m = in_range("sigma1M", req.sigma_1_m, 1e-3..=1e9)?;
+    let sigma_2_m = in_range("sigma2M", req.sigma_2_m, 1e-3..=1e9)?;
+    let miss_angle_deg = in_range(
+        "missAngleDeg",
         req.miss_angle_deg.unwrap_or(0.0),
-    );
+        -360.0..=360.0,
+    )?;
 
+    let res = repo
+        .compute
+        .run(
+            1,
+            claims.sub.clone(),
+            claims.canonical_role(),
+            move |_cancel| {
+                Ok::<_, AppError>(astrodynamics::calculate_foster_collision_probability(
+                    miss_km,
+                    velocity_kms,
+                    hbr_m,
+                    sigma_1_m,
+                    sigma_2_m,
+                    miss_angle_deg,
+                ))
+            },
+        )
+        .await??;
     Ok(Json(res))
 }
 
@@ -1425,8 +1408,8 @@ pub async fn calculate_collision_probability(
     request_body = ElementTransformRequest,
     responses(
         (status = 200, description = "Orbital elements transformed successfully across all representations", body = ElementTransformResponse),
-        (status = 400, description = "Invalid request payload or singular/hyperbolic orbit", body = ErrorResponse),
-        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse)
+        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
+        RequestErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -1450,8 +1433,8 @@ pub async fn transform_elements(
     request_body = FrameTransformRequest,
     responses(
         (status = 200, description = "State vectors transformed successfully across coordinate frames", body = FrameTransformResponse),
-        (status = 400, description = "Invalid request payload or missing topocentric observer coordinates", body = ErrorResponse),
-        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse)
+        (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
+        RequestErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -1461,8 +1444,53 @@ pub async fn transform_frames(
     Json(req): Json<FrameTransformRequest>,
 ) -> Result<Json<FrameTransformResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
+    timestamp("epoch", Some(req.epoch))?;
+    // The service decides whether an observer is needed; whatever is given must be valid.
+    Observer::new(
+        req.observer_lat_deg.unwrap_or(0.0),
+        req.observer_lon_deg.unwrap_or(0.0),
+        req.observer_alt_m,
+    )?;
     let res = astrodynamics::transform_coordinate_frame(&req)?;
     Ok(Json(res))
+}
+
+fn check_scene_layer(layer: &SceneLayer) -> Result<(), AppError> {
+    let layer_label = match layer {
+        SceneLayer::Groundtrack { label, .. }
+        | SceneLayer::Illumination { label, .. }
+        | SceneLayer::RelativeMotion { label, .. } => label,
+        SceneLayer::Passes {
+            observer,
+            min_elevation,
+            label,
+            ..
+        } => {
+            Observer::new(observer.lat, observer.lon, observer.alt_m)?;
+            if let Some(min_elevation) = min_elevation {
+                elevation_threshold("minElevation", *min_elevation)?;
+            }
+            label
+        }
+        SceneLayer::Conjunction {
+            max_distance_km,
+            label,
+            ..
+        } => {
+            if let Some(max_distance_km) = max_distance_km {
+                positive("maxDistanceKm", *max_distance_km)?;
+                in_range(
+                    "maxDistanceKm",
+                    *max_distance_km,
+                    0.0..=MAX_SCENE_DISTANCE_KM,
+                )?;
+            }
+            label
+        }
+    };
+    layer_label
+        .as_deref()
+        .map_or(Ok(()), |l| label("scene layer label", l))
 }
 
 /// Create Composed 3D/4D Scene
@@ -1478,13 +1506,9 @@ pub async fn transform_frames(
     ),
     responses(
         (status = 200, description = "Composed 3D/4D CZML scene generated successfully", body = SceneResponse),
-        (status = 400, description = "Invalid request payload or scene caps exceeded", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 404, description = "One or more satellites in the scene layers not found", body = ErrorResponse),
-        (status = 429, description = "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes", body = ErrorResponse),
-        (status = 503, description = "No compute slot freed within the queue wait; retry shortly", body = ErrorResponse),
-        (status = 504, description = "Computation exceeded the 30 s limit", body = ErrorResponse),
-        (status = 500, description = "Internal calculation error", body = ErrorResponse)
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Astrodynamics"
@@ -1495,13 +1519,21 @@ pub async fn create_scene(
     Query(query): Query<SceneQueryParams>,
     Json(body): Json<SceneRequest>,
 ) -> Result<axum::response::Response, AppError> {
+    claims.require_role(UserRole::Viewer)?;
+    let format = format(query.format.as_deref(), &["json", "czml"])?;
     czml::check_scene_request(&body)?;
+    for layer in &body.layers {
+        check_scene_layer(layer)?;
+    }
 
-    let start = body.start.unwrap_or_else(Utc::now);
+    let start = timestamp("start", body.start)?;
     let duration_hours = body.duration_hours.unwrap_or(6.0);
     let step_seconds = body.step_seconds.unwrap_or(30);
     let duration_ms = (duration_hours * 3600.0 * 1000.0) as i64;
     let end = start + chrono::Duration::milliseconds(duration_ms);
+    // The engine's own check, which also counts the sample at the end of the range.
+    let span_secs = (end - start).num_seconds().max(1) as usize;
+    Ephemeris::check_range(span_secs, step_seconds)?;
 
     // Fetch all unique satellites needed by the layers
     let mut sat_ids: Vec<Uuid> = body
@@ -1530,7 +1562,7 @@ pub async fn create_scene(
     let mut sat_cache_keys = Vec::new();
     for id in sat_ids {
         let sat = repo.get_satellite_by_id(id).await?;
-        sat_cache_keys.push(format!("{}:{}", sat.id, sat.last_modified_date.timestamp()));
+        sat_cache_keys.push(format!("{}:{:016x}", id, satellite_revision(&sat)));
         sats_map.insert(id, sat);
     }
 
@@ -1573,32 +1605,23 @@ pub async fn create_scene(
         serde_json::to_string(&body.layers).unwrap_or_default()
     );
 
-    let engine = repo.compute.clone();
-    let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
     let layers = body.layers.clone();
 
-    let res: (Vec<serde_json::Value>, usize) = repo
-        .cache
-        .get_or_compute(&cache_key, || async move {
-            let scene_res = engine
-                .run(est_cost_ms, user_id, role, move |cancel| {
-                    czml::compose_scene(
-                        "Astrea Composed Scene",
-                        start,
-                        end,
-                        step_seconds,
-                        &layers,
-                        &sats_map,
-                        &cancel,
-                    )
-                })
-                .await?;
-
-            scene_res
+    let res: (Vec<serde_json::Value>, usize) =
+        cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |cancel| {
+            czml::compose_scene(
+                "Astrea Composed Scene",
+                start,
+                end,
+                step_seconds,
+                &layers,
+                &sats_map,
+                &cancel,
+            )
         })
         .await?;
 
-    if query.format.as_deref() == Some("czml") {
+    if format == "czml" {
         let mut response = axum::Json(res.0).into_response();
         response.headers_mut().insert(
             axum::http::header::CONTENT_TYPE,

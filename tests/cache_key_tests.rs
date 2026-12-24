@@ -83,7 +83,7 @@ async fn assert_distinct(app: &Router, token: &str, a: &str, b: &str) {
     assert_ne!(ra, rb, "cache collapsed distinct requests:\n{a}\n{b}");
 }
 
-/// Sub-satellite point of the ISS at T1, so /overhead finds a satellite (it 404s otherwise).
+/// Sub-satellite point of the ISS at T1, so /overhead finds a satellite (its result is null otherwise).
 async fn ground_point(app: &Router, tok: &str, iss: &str) -> (f64, f64) {
     let st = call(
         app,
