@@ -76,6 +76,22 @@ async fn setup() -> (Router, String, String, String) {
     (app, token, ids.remove(0), ids.remove(0))
 }
 
+/// `line_one` with its epoch moved to now (checksum recomputed), for endpoints that take no time
+/// parameter: propagating the 2024 fixture to today is refused as too far from its epoch.
+fn at_current_epoch(line_one: &str) -> String {
+    let body = format!(
+        "{}{}{}",
+        &line_one[..18],
+        chrono::Utc::now().format("%y%j.00000000"),
+        &line_one[32..68]
+    );
+    let sum: u32 = body
+        .chars()
+        .map(|c| c.to_digit(10).unwrap_or(u32::from(c == '-')))
+        .sum();
+    format!("{body}{}", sum % 10)
+}
+
 /// Same endpoint, two URIs that old bucketing/rounding mapped to one key: results must differ.
 async fn assert_distinct(app: &Router, token: &str, a: &str, b: &str) {
     let ra = call(app, "GET", a, Some(token), None).await;
@@ -153,6 +169,17 @@ async fn coordinates_are_not_rounded_in_keys() {
     let (app, tok, iss, _) = setup().await;
     // 0.001 deg is the same key under the old {:.2} rounding
     let (la, lo) = ground_point(&app, &tok, &iss).await;
+    let fresh = call(
+        &app,
+        "POST",
+        "/v1/satellites",
+        Some(&tok),
+        Some(
+            json!({"name": "ISS now", "tleLineOne": at_current_epoch(ISS.0), "tleLineTwo": ISS.1}),
+        ),
+    )
+    .await;
+    let fresh_id = fresh["id"].as_str().unwrap();
     for (path, q) in [
         (
             "/v1/satellites/overhead".to_string(),
@@ -171,7 +198,7 @@ async fn coordinates_are_not_rounded_in_keys() {
             format!("lon={lo}&start_time={T1}&lat="),
         ),
         (
-            format!("/v1/satellites/{iss}/next-visible"),
+            format!("/v1/satellites/{fresh_id}/next-visible"),
             format!("lon={lo}&lat="),
         ),
     ] {

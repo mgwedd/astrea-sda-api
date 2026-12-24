@@ -1761,6 +1761,8 @@ pub fn calculate_satellite_state(
         satellite_id: satellite.id,
         satellite_name: satellite.name.clone(),
         epoch,
+        tle_epoch: ephem.epoch(),
+        tle_age_days: ephem.age_days(epoch),
         position_eci_km: pos_eci,
         velocity_eci_kms: vel_eci,
         position_ecef_km: pos_ecef,

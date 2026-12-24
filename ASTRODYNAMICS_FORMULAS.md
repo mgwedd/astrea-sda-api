@@ -79,13 +79,22 @@ Astrea SDA operations standardize on the **WGS-84** ellipsoidal reference model 
 | Second Eccentricity Squared | $e'^2 = \frac{a^2-b^2}{b^2}$ | $6.73949674228 \times 10^{-3}$ | dimensionless | Derived |
 | Earth Angular Rotation Rate | $\omega_{\oplus}$ | $7.2921151467 \times 10^{-5}$ | $\text{rad} / \text{s}$ | IERS Conventions |
 | Speed of Light in Vacuum | $c$ | $299792.458$ | $\text{km} / \text{s}$ | CODATA |
-| Mean Solar Radius | $R_{\odot}$ | $696340.0$ | $\text{km}$ | IAU |
+| Mean Solar Radius | $R_{\odot}$ | $696340.0$ | $\text{km}$ | Measured photospheric value; the IAU 2015 nominal radius is $695700$ km |
 | Astronomical Unit | $\text{AU}$ | $149597870.7$ | $\text{km}$ | IAU 2012 |
 | TT − TAI | — | $32.184$ | $\text{s}$ | IAU (exact) |
-| TAI − UTC (since 2017-01-01) | $\Delta AT$ | $37$ | $\text{s}$ | IERS Bulletin C (table lookup; changes at each leap second) |
+| TAI − UTC (since 2017-01-01) | $\Delta AT$ | $37$ | $\text{s}$ | IERS Bulletin C (fixed constant in code, §2.1) |
 
 > [!NOTE]
 > **SGP4 constants**: TLE mean elements and the SGP4 propagator are defined with **WGS-72** constants ($\mu = 398600.8\ \text{km}^3/\text{s}^2$, $R_E = 6378.135\ \text{km}$, $J_2 = 1.082616 \times 10^{-3}$, $k_e = 0.0743669161\ \text{ER}^{3/2}/\text{min}$). The WGS-84 values above apply to geodesy and to all post-propagation geometry. The WGS-72 values must be used when recovering the mean semi-major axis from a TLE (§11.2).
+
+### 1.1 SGP4 Propagation Contract
+Every state in this API comes from `Ephemeris::propagate`, which runs SGP4/SDP4 in the `sgp4` crate's AFSPC compatibility mode (WGS-72 constants and the AFSPC epoch sidereal time) and returns position (km) and velocity (km/s) in TEME.
+
+- **Verification:** the TEME example of Vallado et al., *Revisiting Spacetrack Report #3* (AIAA 2006-6753), is reproduced to $10^{-5}$ km and $10^{-8}$ km/s. Against Skyfield at a low-Earth fixture, latitude agrees to $5 \times 10^{-6\,\circ}$ and altitude to $0.5$ m; WGS-84 constants miss by $6 \times 10^{-5\,\circ}$ and $3$ m.
+- **Invalid states are errors.** SGP4 reports neither a non-finite state nor an orbit that has entered the Earth. Both are rejected: with $R_\phi$ the local geocentric radius of §3.1, a state with $\|\vec r\| < R_\phi$ is a propagation error.
+- **TLE age.** $\text{age} = (t - t_{\text{epoch}}) / 86400$ s, signed. Propagation with $|\text{age}| > 365$ days (`MAX_TLE_AGE_DAYS`) is an error. This is an outer sanity bound, not an accuracy statement: SGP4 error is of order a kilometre at epoch and grows without a bound that a TLE can supply. `GET /state` returns `tleEpoch` and `tleAgeDays`.
+- **Time resolution** is one microsecond ($\approx 8$ mm of along-track motion in LEO). Times outside the representable calendar are errors.
+- **Sampled tracks** count failed instants in `droppedSamples`; when every instant fails, the first failure is returned as the error.
 
 ---
 
@@ -102,7 +111,7 @@ $$
 JD_{\text{TT}} = JD_{\text{UTC}} + \frac{\Delta AT + 32.184\,\text{s}}{86\,400}, \qquad JD_{\text{UT1}} = JD_{\text{UTC}} + \frac{DUT1}{86\,400}
 $$
 
-- $\Delta AT = \text{TAI} - \text{UTC}$ (currently $37\text{ s}$, so $TT - UTC = 69.184\text{ s}$) comes from the IERS leap-second table, selected by epoch.
+- $\Delta AT = \text{TAI} - \text{UTC}$ (currently $37\text{ s}$, so $TT - UTC = 69.184\text{ s}$) is published in the IERS leap-second table.
 - $DUT1 = \text{UT1} - \text{UTC}$ (seconds, $|DUT1| < 0.9\text{ s}$) comes from IERS Bulletin A/B. If no EOP data is available, $DUT1 = 0$ and the resulting error bound below applies.
 - *Implementation:* `DELTA_AT_S = 37` is applied for all epochs (exact since 2017-01-01; for earlier epochs $TT-UTC$ is off by up to a few seconds, i.e. $\lesssim 10^{-3\,\circ}$ Sun error) and `DUT1_S = 0` (no EOP feed).
 

@@ -289,6 +289,11 @@ pub struct SatelliteStateResponse {
     pub satellite_id: Uuid,
     pub satellite_name: String,
     pub epoch: DateTime<Utc>,
+    /// Epoch of the TLE the state was propagated from
+    pub tle_epoch: DateTime<Utc>,
+    /// Days from the TLE epoch to `epoch` (negative before it). SGP4 error grows quickly with
+    /// this age; propagation beyond 365 days is refused.
+    pub tle_age_days: f64,
     pub position_eci_km: [f64; 3],
     pub velocity_eci_kms: [f64; 3],
     pub position_ecef_km: [f64; 3],

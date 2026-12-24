@@ -105,6 +105,10 @@ fn a04_ground_track_subpoint_matches_skyfield() {
         p.lon
     );
     assert!((p.alt_km - 467.2497).abs() < 1.0, "alt {}", p.alt_km);
+    // Latitude and altitude do not depend on Earth rotation, so they isolate the SGP4 constants:
+    // WGS-84 in place of WGS-72 misses by 6e-5 deg and 3 m here.
+    assert!((p.lat - SUB_LAT).abs() < 5e-6, "lat {} vs {SUB_LAT}", p.lat);
+    assert!((p.alt_km - 467.2497).abs() < 5e-4, "alt {}", p.alt_km);
 }
 
 #[test]

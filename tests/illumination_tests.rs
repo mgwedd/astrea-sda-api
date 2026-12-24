@@ -42,7 +42,7 @@ fn test_satellite_illumination_calculation() {
     let lat = 34.0522;
     let lon = -118.2437;
     let alt = 0.0;
-    let time = Utc.with_ymd_and_hms(2026, 6, 21, 4, 0, 0).unwrap(); // Night in LA
+    let time = Utc.with_ymd_and_hms(2021, 8, 28, 5, 0, 0).unwrap(); // Night in LA
 
     let res: IlluminationResponse =
         calculate_illumination(&sat, lat, lon, alt, time).expect("Illumination calculation failed");

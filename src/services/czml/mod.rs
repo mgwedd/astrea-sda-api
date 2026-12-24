@@ -51,7 +51,7 @@ pub fn check_scene_request(req: &SceneRequest) -> Result<(), AppError> {
         )));
     }
     let duration_hours = req.duration_hours.unwrap_or(6.0);
-    if duration_hours <= 0.0 || duration_hours > MAX_SCENE_DURATION_HOURS {
+    if !(duration_hours > 0.0 && duration_hours <= MAX_SCENE_DURATION_HOURS) {
         return Err(AppError::BadRequest(format!(
             "duration_hours must be between 0.0 and {MAX_SCENE_DURATION_HOURS}"
         )));
@@ -62,7 +62,8 @@ pub fn check_scene_request(req: &SceneRequest) -> Result<(), AppError> {
             "step_seconds must be between 1 and {MAX_STEP_SECS} for CZML output"
         )));
     }
-    let samples = (duration_hours * 3600.0 / step_seconds as f64).ceil() as usize;
+    // Both endpoints are sampled, as in `Ephemeris::check_range`.
+    let samples = (duration_hours * 3600.0 / step_seconds as f64).floor() as usize + 1;
     if samples > MAX_SAMPLES_PER_TRACK {
         return Err(AppError::BadRequest(format!(
             "Samples per track ({samples}) exceeds maximum of {MAX_SAMPLES_PER_TRACK} (increase step_seconds or reduce duration)"
@@ -121,9 +122,38 @@ pub fn trajectory_document(id: Uuid, name: &str, points: &[GroundTrackPoint]) ->
 /// Sample spacing inside a pass; well under `MAX_STEP_SECS`.
 const PASS_STEP_SECS: usize = 30;
 
+/// Spacing for a pass of `span_secs`: 30 s, widened so that a multi-day pass (GEO, HEO) stays
+/// inside `MAX_SAMPLES_PER_TRACK`. Only slow, distant objects stay up long enough to need it.
+fn pass_step_secs(span_secs: i64) -> usize {
+    // Two samples of headroom: the inclusive start and the exact end point.
+    (span_secs.max(0) as usize)
+        .div_ceil(MAX_SAMPLES_PER_TRACK - 2)
+        .max(PASS_STEP_SECS)
+}
+
+/// Samples `[start, end]` every `step_secs`, always finishing exactly at `end`.
+fn sample_through(
+    eph: &Ephemeris,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    step_secs: usize,
+    cancel: &CancellationToken,
+) -> Result<Samples, AppError> {
+    let span = (end - start).num_seconds().max(1) as usize;
+    let mut s = eph.sample(start, span, step_secs, cancel)?;
+    // sample() floors span/step, so the last grid point can fall short of `end`.
+    if s.points.last().is_some_and(|l| l.timestamp < end) {
+        match eph.at(end) {
+            Ok(last) => s.points.push(last),
+            Err(_) => s.dropped += 1,
+        }
+    }
+    Ok(s)
+}
+
 /// One entity per pass, sampled over [AOS, LOS] (re-propagated; passes carry
-/// events only). Also returns how many sample instants SGP4 could not produce. Pass count and window follow the passes endpoint, not the
-/// scene caps.
+/// events only). Also returns how many sample instants SGP4 could not produce.
+/// Pass count and window follow the passes endpoint, not the scene caps.
 pub fn passes_document(
     satellite: &Satellite,
     passes: &[SatellitePass],
@@ -134,19 +164,10 @@ pub fn passes_document(
     let tracks = passes
         .iter()
         .map(|p| {
-            let span = (p.los_time - p.aos_time).num_seconds().max(1) as usize;
-            let Samples {
-                mut points,
-                dropped,
-            } = eph.range(p.aos_time, span, PASS_STEP_SECS, cancel)?;
+            let step = pass_step_secs((p.los_time - p.aos_time).num_seconds());
+            let Samples { points, dropped } =
+                sample_through(&eph, p.aos_time, p.los_time, step, cancel)?;
             dropped_total += dropped;
-            // range() floors span/step; make sure the track ends exactly at LOS.
-            if points.last().is_some_and(|l| l.timestamp < p.los_time) {
-                match eph.at(p.los_time) {
-                    Some(last) => points.push(last),
-                    None => dropped_total += 1,
-                }
-            }
             Ok(Track {
                 id: format!("{}-pass-{}", satellite.id, p.pass_id),
                 name: &satellite.name,
@@ -168,6 +189,7 @@ pub fn compose_scene(
     satellites: &HashMap<Uuid, Satellite>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Value>, usize), AppError> {
+    Ephemeris::check_range((end - start).num_seconds().max(0) as usize, step_seconds)?;
     let mut doc = vec![packet::document(name, start, end)];
     let mut dropped_total = 0;
 
@@ -186,18 +208,9 @@ pub fn compose_scene(
             } => {
                 let satellite = satellites.get(satellite_id).ok_or(AppError::NotFound)?;
                 let eph = Ephemeris::from_satellite(satellite)?;
-                let span = (end - start).num_seconds().max(1) as usize;
-                let Samples {
-                    mut points,
-                    dropped,
-                } = eph.range(start, span, step_seconds, cancel)?;
+                let Samples { points, dropped } =
+                    sample_through(&eph, start, end, step_seconds, cancel)?;
                 dropped_total += dropped;
-                if points.last().is_some_and(|l| l.timestamp < end) {
-                    match eph.at(end) {
-                        Some(last) => points.push(last),
-                        None => dropped_total += 1,
-                    }
-                }
                 if !points.is_empty() {
                     let (first, last) = (points[0].timestamp, points[points.len() - 1].timestamp);
                     let display_name = label.as_deref().unwrap_or(&satellite.name);
@@ -245,18 +258,10 @@ pub fn compose_scene(
                     }
                     let pass_start = p.aos_time.max(start);
                     let pass_end = p.los_time.min(end);
-                    let span = (pass_end - pass_start).num_seconds().max(1) as usize;
-                    let Samples {
-                        mut points,
-                        dropped,
-                    } = eph.range(pass_start, span, PASS_STEP_SECS, cancel)?;
+                    let step = pass_step_secs((pass_end - pass_start).num_seconds());
+                    let Samples { points, dropped } =
+                        sample_through(&eph, pass_start, pass_end, step, cancel)?;
                     dropped_total += dropped;
-                    if points.last().is_some_and(|l| l.timestamp < pass_end) {
-                        match eph.at(pass_end) {
-                            Some(last) => points.push(last),
-                            None => dropped_total += 1,
-                        }
-                    }
                     if !points.is_empty() {
                         let display_name = format!(
                             "{} - Pass {}",
@@ -301,7 +306,7 @@ pub fn compose_scene(
                 for (idx, m) in c_res.results.iter().enumerate() {
                     let pt_p = eph_p.at(m.closest_approach_time);
                     let pt_s = eph_s.at(m.closest_approach_time);
-                    if let (Some(p_p), Some(p_s)) = (pt_p, pt_s) {
+                    if let (Ok(p_p), Ok(p_s)) = (pt_p, pt_s) {
                         let base_label = label.as_deref().unwrap_or("Conjunction");
                         // Marker (point + label) at TCA
                         doc.push(json!({
@@ -356,18 +361,9 @@ pub fn compose_scene(
             } => {
                 let satellite = satellites.get(satellite_id).ok_or(AppError::NotFound)?;
                 let eph = Ephemeris::from_satellite(satellite)?;
-                let span = (end - start).num_seconds().max(1) as usize;
-                let Samples {
-                    mut points,
-                    dropped,
-                } = eph.range(start, span, step_seconds, cancel)?;
+                let Samples { points, dropped } =
+                    sample_through(&eph, start, end, step_seconds, cancel)?;
                 dropped_total += dropped;
-                if points.last().is_some_and(|l| l.timestamp < end) {
-                    match eph.at(end) {
-                        Some(last) => points.push(last),
-                        None => dropped_total += 1,
-                    }
-                }
 
                 if !points.is_empty() {
                     // Group continuous points by lighting state
@@ -444,18 +440,11 @@ pub fn compose_scene(
                 let eph_p = Ephemeris::from_satellite(primary)?;
                 let eph_t = Ephemeris::from_satellite(target)?;
 
-                let span = (end - start).num_seconds().max(1) as usize;
                 let Samples {
-                    points: mut target_points,
+                    points: target_points,
                     dropped,
-                } = eph_t.range(start, span, step_seconds, cancel)?;
+                } = sample_through(&eph_t, start, end, step_seconds, cancel)?;
                 dropped_total += dropped;
-                if target_points.last().is_some_and(|l| l.timestamp < end) {
-                    match eph_t.at(end) {
-                        Some(last) => target_points.push(last),
-                        None => dropped_total += 1,
-                    }
-                }
 
                 let display_name = label.as_deref().unwrap_or(&target.name);
                 if !target_points.is_empty() {
@@ -475,7 +464,7 @@ pub fn compose_scene(
                     }));
                 }
 
-                if let (Some(pt_p), Some(pt_t)) = (eph_p.at(start), eph_t.at(start)) {
+                if let (Ok(pt_p), Ok(pt_t)) = (eph_p.at(start), eph_t.at(start)) {
                     doc.push(json!({
                         "id": format!("{primary_id}-{target_id}-layer-{layer_idx}-rel-link"),
                         "name": format!("Relative Range Vector ({:.2} km)", rel_res.relative_distance_km),

@@ -414,6 +414,7 @@ async fn test_api_sensor_endpoints_integration() {
                     }
                 ],
                 "satelliteIds": [sat_id],
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),
@@ -441,6 +442,7 @@ async fn test_api_sensor_endpoints_integration() {
                     "minElevationDeg": 15.0
                 },
                 "satelliteId": sat_id,
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),
