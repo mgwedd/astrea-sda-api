@@ -1,17 +1,15 @@
-# ==============================================================================
-# ASTREA SDA API - Containerized Development Dockerfile (Hot-Reloading)
-# ==============================================================================
-FROM rust:1-alpine
+# Development container: rebuilds and restarts the server when the mounted source changes.
+# Used by docker-compose.dev.yml. Never deploy this image.
+FROM rust:1.98.1-alpine3.24@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f
 
 WORKDIR /app
 
-# Install compilation tools, OpenSSL, and cargo-watch for hot-reloading
 RUN apk add --no-cache build-base musl-dev pkgconfig openssl-dev openssl-libs-static curl git && \
-    cargo install cargo-watch
+    cargo install cargo-watch --version 8.5.3 --locked
 
-ENV HOST=0.0.0.0
-ENV PORT=8080
+ENV ASTREA_ENV=development \
+    HOST=0.0.0.0 \
+    PORT=8080
 EXPOSE 8080
 
-# Run server with live hot-reloading on source file changes
-CMD ["cargo", "watch", "-x", "run"]
+CMD ["cargo", "watch", "-x", "run --locked"]
