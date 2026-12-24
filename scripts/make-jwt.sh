@@ -1,82 +1,49 @@
 #!/usr/bin/env bash
-set -e
+# Signs an access token for a development server with the local private key.
+# Only the token goes to stdout, so TOKEN=$(./scripts/make-jwt.sh) works. Everything else is stderr.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# Ensure local RSA keypair exists in .keys/
-"$DIR/scripts/setup-keys.sh" > /dev/null 2>&1
-
-RAW=0
-ARGS=()
-for arg in "$@"; do
-    if [ "$arg" = "--raw" ] || [ "$arg" = "-q" ]; then
-        RAW=1
-    else
-        ARGS+=("$arg")
-    fi
-done
-
-USERNAME="${ARGS[0]:-admin_user}"
-ROLE="${ARGS[1]:-admin}"
-TTL_SECONDS="${ARGS[2]:-86400}"
-
-KEYS_DIR="$DIR/.keys"
-PRIV_KEY="${LOCAL_DEV_RSA_PRIVATE_KEY_FILE:-${RSA_PRIVATE_KEY_FILE:-$KEYS_DIR/rsa_private.pem}}"
-
-if [ "$RAW" -eq 0 ]; then
-    echo "==========================================================" >&2
-    echo "🔑 Astrea SDA API - Local RS256 JWT Token Generator" >&2
-    echo "==========================================================" >&2
-    echo "  Subject   : $USERNAME" >&2
-    echo "  Role      : $ROLE" >&2
-    echo "  Algorithm : RS256 (RSA 2048-bit Asymmetric)" >&2
-    echo "  Key File  : $PRIV_KEY" >&2
-    echo "  Lifetime  : ${TTL_SECONDS}s" >&2
-    echo "==========================================================" >&2
-fi
-
-TOKEN=$(python3 -c "
-import json, base64, time, sys
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
-
-key_path = '$PRIV_KEY'
-with open(key_path, 'rb') as f:
-    priv_key = serialization.load_pem_private_key(f.read(), password=None)
-
-header = {'alg': 'RS256', 'typ': 'JWT'}
-now = int(time.time())
-claims = {
-    'sub': '$USERNAME',
-    'exp': now + $TTL_SECONDS,
-    'iat': now,
-    'role': '$ROLE'
+usage() {
+  echo "usage: $0 [-q] [subject] [viewer|editor|admin] [lifetime in seconds]" >&2
+  echo "defaults: admin_user admin 3600; key: \$RSA_PRIVATE_KEY_FILE or .keys/rsa_private.pem" >&2
+  exit 2
 }
 
-def b64url(data_bytes):
-    return base64.urlsafe_b64encode(data_bytes).decode('ascii').rstrip('=')
+quiet=0
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    -q | --raw) quiet=1 ;;
+    -*) usage ;;
+    *) args+=("$arg") ;;
+  esac
+done
 
-h_b64 = b64url(json.dumps(header, separators=(',', ':')).encode('utf-8'))
-c_b64 = b64url(json.dumps(claims, separators=(',', ':')).encode('utf-8'))
-msg = f'{h_b64}.{c_b64}'.encode('ascii')
+subject="${args[0]:-admin_user}"
+role="${args[1]:-admin}"
+ttl="${args[2]:-3600}"
 
-sig = priv_key.sign(msg, padding.PKCS1v15(), hashes.SHA256())
-sig_b64 = b64url(sig)
+# These go into JSON verbatim, so anything that would need escaping is refused.
+[[ "$subject" =~ ^[A-Za-z0-9@._:+-]+$ ]] || { echo "invalid subject: $subject" >&2; usage; }
+[[ "$role" =~ ^(viewer|editor|admin)$ ]] || { echo "invalid role: $role" >&2; usage; }
+[[ "$ttl" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid lifetime: $ttl" >&2; usage; }
 
-print(f'{h_b64}.{c_b64}.{sig_b64}')
-")
-
-if [ "$RAW" -eq 0 ]; then
-    echo "" >&2
-    echo "Generated RS256 Bearer Token:" >&2
+if [ -n "${RSA_PRIVATE_KEY_FILE:-}" ]; then
+  key="$RSA_PRIVATE_KEY_FILE"
+else
+  ./scripts/setup-keys.sh
+  key=.keys/rsa_private.pem
 fi
 
-echo "$TOKEN"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-if [ "$RAW" -eq 0 ]; then
-    echo "" >&2
-    echo "cURL Usage Example:" >&2
-    echo "  curl -H \"Authorization: Bearer $TOKEN\" http://localhost:8080/v1/satellites" >&2
-    echo "==========================================================" >&2
-fi
+now="$(date +%s)"
+header='{"alg":"RS256","typ":"JWT"}'
+claims="{\"iss\":\"astrea-sda-api\",\"aud\":\"astrea-sda-api\",\"sub\":\"$subject\",\"role\":\"$role\",\"iat\":$now,\"exp\":$((now + ttl))}"
+input="$(printf '%s' "$header" | b64url).$(printf '%s' "$claims" | b64url)"
+signature="$(printf '%s' "$input" | openssl dgst -sha256 -sign "$key" -binary | b64url)"
+
+[ "$quiet" -eq 1 ] || echo "RS256 token: subject=$subject role=$role lifetime=${ttl}s key=$key" >&2
+printf '%s.%s\n' "$input" "$signature"

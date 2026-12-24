@@ -1,65 +1,72 @@
 #!/usr/bin/env bash
-set -e
+# Creates what the workstation stacks need and nothing else:
+#   .keys/rsa_private.pem, .keys/rsa_public.pem   JWT signing key pair
+#   .env                                          random passwords for docker-compose*.yml
+# Existing values are kept. --force replaces the key pair, which invalidates every issued token.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+umask 077
 
-KEYS_DIR="$DIR/.keys"
-PRIV_KEY="$KEYS_DIR/rsa_private.pem"
-PUB_KEY="$KEYS_DIR/rsa_public.pem"
+log() { echo "$*" >&2; }
 
-mkdir -p "$KEYS_DIR"
+force=0
+case "${1:-}" in
+  "") ;;
+  --force) force=1 ;;
+  *) log "usage: $0 [--force]"; exit 2 ;;
+esac
 
-# Clean up legacy Nginx self-signed certificate files if present
-rm -f "$KEYS_DIR/dev-tls.crt" "$KEYS_DIR/dev-tls.key"
+command -v openssl > /dev/null || { log "openssl is required"; exit 1; }
 
-# Initialize .env from template if missing
-if [ ! -f "$DIR/.env" ] && [ -f "$DIR/.env.example" ]; then
-  cp "$DIR/.env.example" "$DIR/.env"
-  echo "📄 Initialized .env configuration file from .env.example"
+# --- .env ---------------------------------------------------------------------
+if [ ! -f .env ]; then
+  cp .env.example .env
+  log "Created .env from .env.example"
 fi
+chmod 600 .env
 
-if [[ -f "$PRIV_KEY" && -f "$PUB_KEY" && "$1" != "--force" ]]; then
-  echo "🔑 Local RSA 2048 keypair already exists in .keys/"
-  exit 0
+# Sets $1 to $2 unless .env already gives it a value.
+ensure_env() {
+  local name="$1" value="$2" tmp
+  if grep -Eq "^${name}=.+" .env; then return; fi
+  tmp="$(mktemp .env.XXXXXX)"
+  awk -v name="$name" -v value="$value" '
+    index($0, name "=") == 1 { if (!done) print name "=" value; done = 1; next }
+    { print }
+    END { if (!done) print name "=" value }
+  ' .env > "$tmp"
+  mv "$tmp" .env
+  log "Set ${name} in .env"
+}
+
+ensure_env ASTREA_DB_PASSWORD "$(openssl rand -hex 24)"
+ensure_env ASTREA_REDIS_PASSWORD "$(openssl rand -hex 24)"
+ensure_env BOOTSTRAP_ADMIN_EMAIL admin@sda.localtest.me
+ensure_env BOOTSTRAP_ADMIN_PASSWORD "$(openssl rand -hex 16)"
+ensure_env ASTREA_UID "$(id -u)"
+ensure_env ASTREA_GID "$(id -g)"
+
+# --- RSA key pair -------------------------------------------------------------
+private=.keys/rsa_private.pem
+public=.keys/rsa_public.pem
+mkdir -p .keys
+chmod 700 .keys
+
+if [ "$force" -eq 1 ] || [ ! -s "$private" ]; then
+  tmp="$(mktemp .keys/new.XXXXXX)"
+  trap 'rm -f "$tmp"' EXIT
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmp" 2> /dev/null ||
+    { log "openssl could not generate an RSA key"; exit 1; }
+  mv "$tmp" "$private"
+  rm -f "$public"
+  log "Created $private"
 fi
+chmod 600 "$private"
 
-echo "=========================================================="
-echo "🔑 Generating custom local 2048-bit RSA keypair for JWT auth..."
-echo "=========================================================="
-
-if command -v openssl &> /dev/null; then
-  openssl genrsa 2048 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -out "$PRIV_KEY" 2>/dev/null
-  openssl rsa -in "$PRIV_KEY" -pubout -out "$PUB_KEY" 2>/dev/null
-else
-  python3 -c "
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives import serialization
-
-private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-priv_pem = private_key.private_bytes(
-    encoding=serialization.Encoding.PEM,
-    format=serialization.PrivateFormat.PKCS8,
-    encryption_algorithm=serialization.NoEncryption()
-)
-pub_pem = private_key.public_key().public_bytes(
-    encoding=serialization.Encoding.PEM,
-    format=serialization.PublicFormat.SubjectPublicKeyInfo
-)
-
-with open('$PRIV_KEY', 'wb') as f:
-    f.write(priv_pem)
-
-with open('$PUB_KEY', 'wb') as f:
-    f.write(pub_pem)
-"
+# Always derived from the private key, so the two cannot disagree.
+if [ ! -s "$public" ]; then
+  openssl pkey -in "$private" -pubout -out "$public"
+  chmod 644 "$public"
+  log "Created $public"
 fi
-
-chmod 600 "$PRIV_KEY"
-chmod 644 "$PUB_KEY"
-
-echo "✅ Created local RSA keypair successfully:"
-echo "   RSA Private Key : $PRIV_KEY"
-echo "   RSA Public Key  : $PUB_KEY"
-echo "   (TLS certificates are automatically managed by Caddy)"
-echo "=========================================================="
