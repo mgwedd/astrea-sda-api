@@ -1282,7 +1282,7 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
 ### 13.6 Viewer Distribution, Compare Mode & Deep Links (Phase 5 of #65)
 - **Compare Mode Architecture**:
   - Visual overlay of two independent orbital scenarios or satellite trajectories (e.g., comparing two satellites, or before/after TLE updates).
-  - Multi-data-source Cesium integration with packet ID namespacing (`compare_*`) to prevent entity collision when rendering multiple orbits of identical catalogue IDs.
+  - One `POST /v1/scenes` request carries the layers of both satellites; the server's per-layer packet IDs keep entities distinct.
   - Visual differentiation scheme:
     - Primary Scene (Scene A): High-visibility Cyan (`[0, 229, 255, 255]` / `#00e5ff`) with `[A]` entity badging.
     - Comparison Scene (Scene B): High-contrast Neon Amber / Orange (`[255, 145, 0, 255]` / `#ff9100`) with `[B]` entity badging.

@@ -208,3 +208,12 @@ Format: `YYYY-MM-DD — item — what was run — result — status change`.
   - **Rate Limiting Security (R12/Q10)**: `extract_client_key` refactored to require explicit configuration (`trust_forwarded_for: bool`) before trusting client-supplied `X-Forwarded-For` or `X-Real-IP`. Direct connection / peer IP extraction safely falls back to `ConnectInfo<SocketAddr>` or `SocketAddr` request extensions to prevent header spoofing.
   - **Pass Search Error Masking**: Removed `unwrap_or(f64::NEG_INFINITY)` in `find_next_visible_pass` and `find_pass_schedule`. Propagation errors and invalid TLEs now explicitly propagate as `AppError::Sgp4Error` instead of being masked as `NotFound` or empty pass lists.
   - **TLE Parsing Consolidation**: Consolidated repetitive `Elements::from_tle` and `Constants::from_elements` calls across `astrodynamics.rs` by routing through `Ephemeris::from_satellite` and shared `parse_satellite_elements` / `parse_tle_elements_raw` helpers.
+
+## Viewer hardening (2026-12-24)
+
+- R23 closed: `unsafe-eval` and `blob:` scripts/workers removed from the CSP. MEASURED in headless Chromium (swiftshader), Cesium 1.146.0: globe, imagery and all five layers render with no CSP violation. With `worker-src 'self'` alone, blob workers were blocked and the globe stayed blank; deleting `CESIUM_WORKERS` makes Cesium load its module workers from `/viewer/cesium/Workers`.
+- Supersedes the Phase 5 notes: `transformCompareCzml`, `compare_*` IDs, the separate "Ground track" button and the fixed Colorado observer are gone. Compare is one `POST /v1/scenes` request with A and B layers; entities resolve to satellites through the server's IDs.
+- Links pin the scene start. Earlier links (no start, numeric minutes) still open if their fields validate.
+- MEASURED in the same browser runs: a satellite named with an `<img onerror>` payload is shown as text and does not execute; 401, 403, 422, 429, 500, 503, 504, a network failure, no WebGL and missing Cesium each show a message; browser storage and cookies stay empty.
+- OPEN (server): `find_conjunctions` keeps one encounter per pair and searches whole hours from the start, so a `/v1/scenes` conjunction layer with a fractional duration can report an encounter after the scene ends and hide an earlier one. The viewer only sends whole hours; other clients are exposed.
+- OPEN (server): the relative-motion layer draws a static range line and RTN marker for the start epoch.

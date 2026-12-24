@@ -9,66 +9,86 @@
 <link rel="stylesheet" href="/viewer/app.css">
 </head>
 <body>
-<form id="login" hidden>
+<noscript><p class="notice">The viewer needs JavaScript.</p></noscript>
+<main id="login" hidden>
   <h1>Astrea SDA Viewer</h1>
-  <label>Email <input name="email" type="email" autocomplete="username"></label>
-  <label>Password <input name="password" type="password" autocomplete="current-password"></label>
-  <button type="submit">Sign in</button>
+  <p id="login-hint" hidden>Sign in to open the shared scene.</p>
+  <form id="login-form">
+    <label>Email <input name="email" inputmode="email" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Sign in</button>
+  </form>
   <details><summary>Use an existing token</summary>
-    <label>Bearer token <input name="token" type="password" autocomplete="off"></label>
-    <button type="button" id="use-token">Use token</button>
+    <form id="token-form">
+      <label>Bearer token <input name="token" type="password" autocomplete="off" required></label>
+      <button type="submit">Use token</button>
+    </form>
   </details>
   <p id="login-error" role="alert"></p>
-</form>
+</main>
 <div id="app" hidden>
   <header>
-    <div class="controls-row">
-      <div class="field-group">
-        <span class="scene-badge badge-a" title="Primary Scene (A)">A</span>
-        <select id="sat" aria-label="Primary Satellite"></select>
-      </div>
-
-      <label class="toggle-label" title="Enable Compare Mode to overlay and visually contrast two scenes">
-        <input id="compare-mode" type="checkbox"> Compare Mode
-      </label>
-
-      <div id="compare-sat-group" class="field-group" hidden>
-        <span class="scene-badge badge-b" title="Comparison Scene (B)">B</span>
-        <select id="sat-b" aria-label="Comparison Satellite"></select>
-      </div>
-
-      <div class="field-group">
-        <label for="layer-type">Layer</label>
-        <select id="layer-type" aria-label="Layer type">
-          <option value="groundtrack">Ground track</option>
+    <form id="scene-form" class="controls-row" novalidate>
+      <label>Filter <input id="filter" type="search" placeholder="name or NORAD ID" autocomplete="off"></label>
+      <label><span class="badge badge-a">A</span> <select id="sat" aria-label="Satellite A"></select></label>
+      <label class="toggle"><input id="compare" type="checkbox"> Compare</label>
+      <label id="sat-b-field" hidden><span class="badge badge-b">B</span> <select id="sat-b" aria-label="Satellite B"></select></label>
+      <button id="load-all" type="button" hidden></button>
+      <label>Layer
+        <select id="layer">
+          <option value="groundtrack">Orbit track</option>
           <option value="illumination">Illumination</option>
           <option value="passes">Passes</option>
-          <option value="conjunction">Conjunction (A vs B)</option>
-          <option value="relativeMotion">Relative Motion (B rel A)</option>
+          <option value="conjunction">Conjunction (A and B)</option>
+          <option value="relativeMotion">Relative motion (B from A)</option>
         </select>
-      </div>
-
-      <label>Minutes <input id="minutes" type="number" min="1" max="1440" value="90"></label>
-      <button id="load">Ground track</button>
-      <button id="load-scene">Compose scene</button>
-      <button id="share-link" type="button" title="Copy shareable deep link to this scene">Share link</button>
-      <span id="status" role="status"></span>
-      <button id="logout">Sign out</button>
-    </div>
-    <div id="compare-legend" class="legend-bar" hidden>
-      <span class="legend-item"><span class="swatch swatch-a"></span> Scene A (Primary)</span>
-      <span class="legend-item"><span class="swatch swatch-b"></span> Scene B (Comparison)</span>
-      <span class="legend-hint">Synchronized 4D orbital overlay</span>
-    </div>
+      </label>
+      <label id="max-km-field" hidden>Within km <input id="max-km" type="number" min="0.1" max="1000" step="any" value="10"></label>
+      <span id="observer-fields" hidden>
+        <label>Lat ° <input id="obs-lat" type="number" min="-90" max="90" step="any" autocomplete="off"></label>
+        <label>Lon ° <input id="obs-lon" type="number" min="-180" max="180" step="any" autocomplete="off"></label>
+        <label>Alt m <input id="obs-alt" type="number" min="-500" max="9000" step="any" value="0" autocomplete="off"></label>
+        <label>Min elev ° <input id="obs-el" type="number" min="0" max="90" step="any" value="10" autocomplete="off"></label>
+      </span>
+      <label>Start (UTC) <input id="start" type="datetime-local" step="1" title="Leave empty to start now"></label>
+      <label>Minutes <input id="minutes" type="number" min="1" max="1440" step="1" value="90"></label>
+      <button id="compose" type="submit" class="primary">Compose scene</button>
+      <button id="share" type="button" disabled title="Copy a link to the scene on the globe">Copy link</button>
+      <button id="logout" type="button">Sign out</button>
+    </form>
+    <p id="status" role="status"></p>
   </header>
-  <div id="globe"></div>
-  <aside id="inspector" hidden>
-    <h3><span id="inspector-title">Inspector</span> <button type="button" class="close" id="inspector-close" aria-label="Close">&times;</button></h3>
-    <div id="inspector-body"></div>
-  </aside>
+  <div id="stage">
+    <div id="globe"></div>
+    <aside id="contents" aria-label="Scene contents" hidden>
+      <h2>Scene</h2>
+      <div id="summary"></div>
+      <ul id="legend"></ul>
+      <ul id="entities"></ul>
+    </aside>
+    <aside id="inspector" aria-label="Inspector" hidden>
+      <h2><span id="inspector-title"></span> <button type="button" id="inspector-close" aria-label="Close inspector">&times;</button></h2>
+      <div id="inspector-body" aria-live="polite"></div>
+    </aside>
+  </div>
+  <footer id="clock" hidden>
+    <button type="button" id="play">Play</button>
+    <label>Speed
+      <select id="speed">
+        <option value="1">1×</option>
+        <option value="10">10×</option>
+        <option value="60">60×</option>
+        <option value="300">300×</option>
+      </select>
+    </label>
+    <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Scene time">
+    <output id="time"></output>
+    <button type="button" id="reset-view">Reset view</button>
+  </footer>
 </div>
-<p id="no-cesium" hidden>Cesium assets not found. Set <code>VIEWER_ASSETS_DIR</code> (see docs/VIEWER.md).</p>
+<p id="no-cesium" class="notice" hidden>The globe could not load: Cesium assets are missing or damaged. Run <code>scripts/fetch-cesium.sh</code> and set <code>VIEWER_ASSETS_DIR</code> (see docs/VIEWER.md).</p>
+<script src="/viewer/cesium-shim.js"></script>
 <script src="/viewer/cesium/Cesium.js"></script>
-<script src="/viewer/app.js"></script>
+<script type="module" src="/viewer/app.js"></script>
 </body>
 </html>
