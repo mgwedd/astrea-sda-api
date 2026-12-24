@@ -5,16 +5,47 @@
 //! - **Generic L2 Driver**: `redis-rs` protocol client for Redis
 //! - **Cloud L2 Provider**: Upstash TLS (`rediss://`) Redis connection
 
+use crate::error::AppError;
 use moka::future::Cache as MokaCache;
+use moka::Expiry;
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use serde::{de::DeserializeOwned, Serialize};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
+
+/// Upper bound on the L1 cache, counting key and value bytes.
+const L1_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone)]
+struct L1Entry {
+    json: String,
+    ttl: Duration,
+}
+
+/// Expires each L1 entry after its own TTL, counted from its last write.
+struct EntryTtl;
+
+impl Expiry<String, L1Entry> for EntryTtl {
+    fn expire_after_create(&self, _: &String, entry: &L1Entry, _: Instant) -> Option<Duration> {
+        Some(entry.ttl)
+    }
+
+    fn expire_after_update(
+        &self,
+        _: &String,
+        entry: &L1Entry,
+        _: Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(entry.ttl)
+    }
+}
 
 #[derive(Clone)]
 pub struct TieredCache {
-    l1_cache: MokaCache<String, String>,
+    l1_cache: MokaCache<String, L1Entry>,
     l2_redis: Option<ConnectionManager>,
     default_ttl: Duration,
 }
@@ -22,8 +53,11 @@ pub struct TieredCache {
 impl TieredCache {
     pub async fn new(redis_url: Option<&str>, default_ttl: Duration) -> Self {
         let l1_cache = MokaCache::builder()
-            .max_capacity(10_000)
-            .time_to_live(default_ttl)
+            .max_capacity(L1_MAX_BYTES)
+            .weigher(|key: &String, entry: &L1Entry| {
+                u32::try_from(key.len() + entry.json.len()).unwrap_or(u32::MAX)
+            })
+            .expire_after(EntryTtl)
             .build();
 
         let effective_redis_url = redis_url
@@ -62,31 +96,79 @@ impl TieredCache {
         }
     }
 
-    /// Fetches a value from L1 (Memory) or L2 (Redis).
-    ///
-    /// Implements the **L1/L2 Coalescing Funnel**:
-    /// Concurrent requests for the same key are coalesced in memory by Moka (`try_get_with`).
-    /// Exactly one request checks L2 Redis; if Redis misses, only that single request executes the fallback function.
+    /// [`Self::get_or_compute`] for callers whose errors are plain strings.
     pub async fn get_or_insert_with<T, F, Fut>(&self, key: &str, fetch_fn: F) -> Result<T, String>
     where
         T: Serialize + DeserializeOwned + Clone,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
+        self.coalesce(key, fetch_fn, |e| e).await
+    }
+
+    /// Fetches a value from L1 (Memory) or L2 (Redis), computing it on a miss.
+    /// The computation's error reaches the caller with its type intact.
+    ///
+    /// Implements the **L1/L2 Coalescing Funnel**:
+    /// Concurrent requests for the same key are coalesced in memory by Moka (`try_get_with`).
+    /// Exactly one request checks L2 Redis; if Redis misses, only that single request executes the fallback function.
+    /// A cached value that no longer decodes as `T` counts as a miss and is overwritten.
+    pub async fn get_or_compute<T, F, Fut>(&self, key: &str, compute: F) -> Result<T, AppError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, AppError>>,
+    {
+        self.coalesce(key, compute, AppError::InternalServerError)
+            .await
+    }
+
+    async fn coalesce<T, E, F, Fut>(
+        &self,
+        key: &str,
+        fetch_fn: F,
+        codec_error: fn(String) -> E,
+    ) -> Result<T, E>
+    where
+        T: Serialize + DeserializeOwned,
+        E: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        if let Some(entry) = self.l1_cache.get(key).await {
+            match serde_json::from_str::<T>(&entry.json) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    warn!("Discarding undecodable L1 value for key {}: {}", key, err);
+                    self.l1_cache.invalidate(key).await;
+                }
+            }
+        }
+
         let l2_redis = self.l2_redis.clone();
         let default_ttl = self.default_ttl;
         let key_str = key.to_string();
 
-        let json_result = self
+        let entry = self
             .l1_cache
             .try_get_with(key_str.clone(), async move {
                 // 1. Check L2 Redis Cache (Single coalesced request executes network IO to Redis)
                 if let Some(mut redis_conn) = l2_redis.clone() {
                     let redis_res: Result<Option<String>, redis::RedisError> =
                         redis_conn.get(&key_str).await;
-                    if let Ok(Some(cached_json)) = redis_res {
-                        debug!("L2 Redis Cache HIT (coalesced) for key: {}", key_str);
-                        return Ok(cached_json);
+                    if let Ok(Some(json)) = redis_res {
+                        match serde_json::from_str::<T>(&json) {
+                            Ok(_) => {
+                                debug!("L2 Redis Cache HIT (coalesced) for key: {}", key_str);
+                                return Ok(L1Entry {
+                                    json,
+                                    ttl: default_ttl,
+                                });
+                            }
+                            Err(err) => {
+                                warn!("Ignoring undecodable L2 value for key {}: {}", key_str, err)
+                            }
+                        }
                     }
                 }
 
@@ -96,12 +178,12 @@ impl TieredCache {
                     key_str
                 );
                 let val = fetch_fn().await?;
-                let json_str = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+                let json = serde_json::to_string(&val).map_err(|e| codec_error(e.to_string()))?;
 
                 // 3. Populate L2 Redis Cache asynchronously (fire-and-forget)
                 if let Some(mut redis_conn) = l2_redis {
                     let k = key_str.clone();
-                    let payload = json_str.clone();
+                    let payload = json.clone();
                     let ttl_secs = default_ttl.as_secs();
                     tokio::spawn(async move {
                         let _: Result<(), redis::RedisError> =
@@ -109,12 +191,21 @@ impl TieredCache {
                     });
                 }
 
-                Ok(json_str)
+                Ok(L1Entry {
+                    json,
+                    ttl: default_ttl,
+                })
             })
             .await
-            .map_err(|e: std::sync::Arc<String>| e.as_ref().clone())?;
+            .map_err(|e: Arc<E>| e.as_ref().clone())?;
 
-        serde_json::from_str::<T>(&json_result).map_err(|e| e.to_string())
+        serde_json::from_str::<T>(&entry.json).map_err(|e| codec_error(e.to_string()))
+    }
+
+    async fn insert_l1(&self, key: &str, json: String, ttl: Duration) {
+        self.l1_cache
+            .insert(key.to_string(), L1Entry { json, ttl })
+            .await;
     }
 
     /// Invalidates a key across both L1 and L2 caches
@@ -131,13 +222,13 @@ impl TieredCache {
 
     /// Fetches a raw String directly from L1 (Memory) or L2 (Redis) without serialization
     pub async fn get_raw(&self, key: &str) -> Option<String> {
-        if let Some(val) = self.l1_cache.get(key).await {
-            return Some(val);
+        if let Some(entry) = self.l1_cache.get(key).await {
+            return Some(entry.json);
         }
         if let Some(mut redis_conn) = self.l2_redis.clone() {
             let redis_res: Result<Option<String>, redis::RedisError> = redis_conn.get(key).await;
             if let Ok(Some(val)) = redis_res {
-                self.l1_cache.insert(key.to_string(), val.clone()).await;
+                self.insert_l1(key, val.clone(), self.default_ttl).await;
                 return Some(val);
             }
         }
@@ -146,7 +237,7 @@ impl TieredCache {
 
     /// Sets a raw String in L1 (Memory) and L2 (Redis) with custom TTL
     pub async fn set_raw(&self, key: &str, value: String, ttl: Duration) {
-        self.l1_cache.insert(key.to_string(), value.clone()).await;
+        self.insert_l1(key, value.clone(), ttl).await;
         if let Some(mut redis_conn) = self.l2_redis.clone() {
             let key_str = key.to_string();
             let ttl_secs = ttl.as_secs();
@@ -155,5 +246,25 @@ impl TieredCache {
                     redis_conn.set_ex(key_str, value, ttl_secs).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn l1_is_bounded_by_bytes_not_entries() {
+        let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+        let mib = "x".repeat(1024 * 1024);
+        for i in 0..200 {
+            cache
+                .set_raw(&format!("k{i}"), mib.clone(), Duration::from_secs(60))
+                .await;
+        }
+        cache.l1_cache.run_pending_tasks().await;
+        assert!(cache.l1_cache.entry_count() > 0);
+        let held = cache.l1_cache.weighted_size();
+        assert!(held <= L1_MAX_BYTES, "{held} bytes held");
     }
 }
