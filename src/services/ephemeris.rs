@@ -149,6 +149,7 @@ mod tests {
             },
             created_date: Utc::now(),
             last_modified_date: Utc::now(),
+            ..Default::default()
         };
         Ephemeris::from_satellite(&sat).unwrap_or_else(|_| panic!("fixture TLE"))
     }

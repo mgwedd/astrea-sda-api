@@ -151,6 +151,7 @@ mod tests {
             },
             created_date: DateTime::UNIX_EPOCH,
             last_modified_date: DateTime::UNIX_EPOCH,
+            ..Default::default()
         }
     }
 

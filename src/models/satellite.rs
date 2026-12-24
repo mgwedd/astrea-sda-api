@@ -4,19 +4,27 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Tle {
     pub line_one: String,
     pub line_two: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Satellite {
     pub id: Uuid,
+    /// NORAD catalogue number: the identity of the tracked object, unique in the catalogue
+    pub norad_cat_id: u32,
     pub name: String,
     pub tle: Tle,
+    /// Epoch of the element set in `tle`
+    pub tle_epoch: DateTime<Utc>,
+    /// Where the element set came from: 'api' or the feed it was ingested from
+    pub tle_source: String,
+    /// When the element set was obtained from its source
+    pub tle_fetched_at: DateTime<Utc>,
     pub created_date: DateTime<Utc>,
     pub last_modified_date: DateTime<Utc>,
 }
@@ -41,6 +49,7 @@ pub struct CreateSatelliteDto {
     pub line_two: String,
 }
 
+/// The TLE lines are one element set: supply both or neither.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSatelliteDto {

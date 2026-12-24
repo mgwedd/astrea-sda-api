@@ -26,6 +26,7 @@ fn test_generate_ground_track_direct() {
         },
         created_date: chrono::Utc::now(),
         last_modified_date: chrono::Utc::now(),
+        ..Default::default()
     };
 
     let start_time = chrono::DateTime::parse_from_rfc3339("2021-08-27T12:00:00Z")

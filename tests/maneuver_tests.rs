@@ -14,6 +14,7 @@ fn sat(name: &str, line1: &str, line2: &str) -> Satellite {
         },
         created_date: chrono::Utc::now(),
         last_modified_date: chrono::Utc::now(),
+        ..Default::default()
     }
 }
 

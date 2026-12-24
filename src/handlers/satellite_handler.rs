@@ -11,7 +11,7 @@ use crate::models::{
     FrameTransformRequest, FrameTransformResponse, GroundTrackResponse, IlluminationResponse,
     ManeuverQueryParams, ManeuversResponse, NextVisiblePassResponse, OverheadResponse,
     PassScheduleResponse, RelativeMotionResponse, Satellite, SatelliteDecayRiskResponse,
-    SatelliteStateResponse, SceneLayer, SceneQueryParams, SceneRequest, SceneResponse,
+    SatelliteStateResponse, SceneLayer, SceneQueryParams, SceneRequest, SceneResponse, Tle,
     TransitPredictionResponse, TransitQueryParams, TransitTarget, UpdateSatelliteDto,
 };
 use crate::pagination::{PaginatedResponse, PaginationQuery};
@@ -342,6 +342,7 @@ pub async fn get_satellite(
     request_body = UpdateSatelliteDto,
     responses(
         (status = 200, description = "Satellite updated successfully", body = Satellite),
+        (status = 400, description = "Invalid element set, or one that does not belong to this satellite", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 403, description = "Forbidden - Insufficient role permissions", body = ErrorResponse),
         (status = 404, description = "Satellite not found", body = ErrorResponse)
@@ -907,6 +908,19 @@ pub async fn get_satellite_doppler(
     Ok(Json(res))
 }
 
+/// Stored element sets of a satellite. One epoch says nothing about maneuvers, so fewer than two
+/// is an error rather than a report of none.
+async fn maneuver_history(repo: &SatelliteRepository, id: Uuid) -> Result<Vec<Tle>, AppError> {
+    let history = repo.list_tle_history(id).await?;
+    if history.len() < 2 {
+        return Err(AppError::Sgp4Error(format!(
+            "Maneuver analysis needs element sets from at least two epochs; {} stored for this satellite",
+            history.len()
+        )));
+    }
+    Ok(history)
+}
+
 /// Reconstruct Satellite Orbital Maneuvers
 ///
 /// Detects trajectory step discontinuities and calculates delta-V vector components, fuel consumption, and maneuver classification. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
@@ -921,7 +935,8 @@ pub async fn get_satellite_doppler(
     responses(
         (status = 200, description = "Orbital maneuvers reconstructed successfully", body = ManeuversResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse)
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -936,7 +951,7 @@ pub async fn get_satellite_maneuvers(
     let satellite = repo.get_satellite_by_id(id).await?;
     let min_sma = params.min_sma_change_km.unwrap_or(0.1);
     let min_inc = params.min_inclination_change_deg.unwrap_or(0.005);
-    let history = [satellite.tle.clone()];
+    let history = maneuver_history(&repo, id).await?;
 
     let res = maneuver::reconstruct_maneuvers(
         &satellite,
@@ -963,7 +978,8 @@ pub async fn get_satellite_maneuvers(
     responses(
         (status = 200, description = "Anomaly detection report generated successfully", body = AnomalyDetectionResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
-        (status = 404, description = "Satellite not found", body = ErrorResponse)
+        (status = 404, description = "Satellite not found", body = ErrorResponse),
+        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse)
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -984,7 +1000,7 @@ pub async fn detect_satellite_anomalies(
         ),
         None => (3.0, 0.1, 0.005),
     };
-    let history = [satellite.tle.clone()];
+    let history = maneuver_history(&repo, id).await?;
 
     let res = maneuver::detect_anomalies(&satellite, &history, sigma, sma, inc)?;
     Ok(Json(res))

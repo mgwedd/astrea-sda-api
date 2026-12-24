@@ -278,6 +278,7 @@ fn transit_times_are_refined_from_the_geometry() {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     };
     let start = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
     let res = find_transits(TransitTarget::Sun, &[sat], 30.0, -97.0, 0.1, start, 7, 60.0).unwrap();

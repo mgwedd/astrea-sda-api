@@ -18,6 +18,7 @@ fn sat(name: &str, l1: &str, l2: &str) -> Satellite {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     }
 }
 

@@ -15,7 +15,9 @@ use tower::ServiceExt;
 
 const LINE_1: &str = "1 25544U 98067A   24083.89679124  .00014815  00000+0  26815-3 0  9996";
 const LINE_2: &str = "2 25544  51.6416 195.9189 0004543  98.7845 261.3938 15.49814442445012";
-/// Same satellite and epoch, half a revolution further along its orbit.
+/// A newer element set of the same satellite: one revolution (1 / 15.49814442 day) later and,
+/// with `LINE_2_MOVED`, half a revolution further along, so every result at `EPOCH` changes.
+const LINE_1_LATER: &str = "1 25544U 98067A   24083.96131509  .00014815  00000+0  26815-3 0  9996";
 const LINE_2_MOVED: &str = "2 25544  51.6416 195.9189 0004543  98.7845  81.3938 15.49814442445012";
 const EPOCH: &str = "2024-03-24T12:00:00Z";
 /// Overflows chrono if anything is added to it.
@@ -226,8 +228,16 @@ async fn out_of_range_and_unknown_parameters_are_400_not_clamped_or_ignored() {
 #[tokio::test]
 async fn conjunction_search_over_the_cost_limit_is_422_naming_the_limit() {
     let api = Api::new("viewer").await;
+    // One catalogue entry per object, so every satellite needs its own number.
     for i in 0..700 {
-        api.add(&format!("S{i}"), LINE_1).await;
+        let number =
+            |line: &str| with_checksum(&format!("{}{:05}{}", &line[..2], 40_000 + i, &line[7..]));
+        let dto = CreateSatelliteDto {
+            name: format!("S{i}"),
+            line_one: number(LINE_1),
+            line_two: number(LINE_2),
+        };
+        api.repo.create_satellite(dto).await.unwrap();
     }
     let (status, body) = api.get("/v1/conjunctions/search").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -411,7 +421,7 @@ async fn updating_a_tle_never_serves_results_cached_for_the_old_one() {
         .call(
             "PATCH",
             &sat,
-            Some(json!({"tleLineOne": LINE_1, "tleLineTwo": with_checksum(LINE_2_MOVED)})),
+            Some(json!({"tleLineOne": with_checksum(LINE_1_LATER), "tleLineTwo": with_checksum(LINE_2_MOVED)})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
