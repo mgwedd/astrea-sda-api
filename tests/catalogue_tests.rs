@@ -405,6 +405,31 @@ async fn call(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+/// Element sets whose mean motion steps from 15.6 to 15.5 rev/day, an 18 km raise.
+#[tokio::test]
+async fn maneuver_endpoints_use_the_stored_history() {
+    let repo = memory().await;
+    upsert(&repo, vec![record(Some("SAT"), 100, DAY_1, 15.6)]).await;
+    let id = find(&repo, 100).await.id;
+    let maneuvers = format!("/v1/satellites/{id}/maneuvers");
+    let anomalies = format!("/v1/satellites/{id}/detect-anomalies");
+
+    for (method, uri) in [("GET", &maneuvers), ("POST", &anomalies)] {
+        let (status, body) = call(&repo, method, uri.clone(), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
+        assert!(body.to_string().contains("two epochs"), "{body}");
+    }
+
+    upsert(&repo, vec![record(Some("SAT"), 100, DAY_2, 15.5)]).await;
+    let (status, body) = call(&repo, "GET", maneuvers, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tleEpochsAnalyzed"], 2);
+    assert_eq!(body["totalManeuversDetected"], 1);
+    let (status, body) = call(&repo, "POST", anomalies, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["residualHistory"].as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn satellite_responses_expose_identity_and_provenance() {
     let repo = memory().await;
