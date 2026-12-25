@@ -1,0 +1,8 @@
+# Over values-airgap.yaml: where RKE2 differs from k3s.
+postgres:
+  bundled:
+    storage: {className: astrea-local}
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: rke2-traefik}}

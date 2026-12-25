@@ -1,0 +1,9 @@
+# CIS profile: restricted pod security, network policies for the system namespaces, etcd under its own
+# user, audit log. Canal is the network plugin RKE2 builds for FIPS. Secrets are encrypted by default.
+profile: cis
+cni: canal
+ingress-controller: traefik
+write-kubeconfig-mode: "0600"
+audit-policy-file: /etc/rancher/rke2/audit-policy.yaml
+kube-apiserver-arg:
+  - tls-min-version=VersionTLS12

@@ -60,7 +60,7 @@ spec:
             - {name: POSTGRES_USER, value: astrea}
             - {name: POSTGRES_DB, value: astrea_sda}
             - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
-            - {name: POSTGRES_INITDB_ARGS, value: "--auth-host=scram-sha-256 --auth-local=peer --data-checksums"}
+            - {name: POSTGRES_INITDB_ARGS, value: "--auth-host=scram-sha-256 --auth-local=scram-sha-256 --data-checksums"}
             # Read only when the volume is first initialised. README.md covers changing it later.
             - name: POSTGRES_PASSWORD
               valueFrom:

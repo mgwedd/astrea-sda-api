@@ -1,0 +1,22 @@
+# A directory on one node for the bundled PostgreSQL. The pod always runs on that node.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: astrea-local}
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: astrea-postgres}
+spec:
+  capacity: {storage: 20Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: astrea-local
+  local: {path: /var/lib/astrea/postgres}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [NODE_NAME]}
