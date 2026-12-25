@@ -10,12 +10,14 @@ use thiserror::Error;
 use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// Longest a job waits for a free express/heavy slot before being turned away.
-const QUEUE_WAIT: Duration = Duration::from_secs(5);
 /// Longest a caller waits for its job's result.
-const JOB_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest estimated cost accepted for one job.
-const MAX_COST_MS: u64 = 300_000;
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest a job waits for a free express/heavy slot before being turned away. It outlasts one
+/// job, so the first waiter of a lane always gets its turn. Together with `JOB_TIMEOUT` it stays
+/// below the default HTTP request timeout of 60 s.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(30);
+/// Largest estimated cost accepted for one job: what `JOB_TIMEOUT` can finish, with a margin.
+pub const MAX_COST_MS: u64 = 20_000;
 /// Jobs estimated at or below this run in the express lane.
 const EXPRESS_MAX_MS: u64 = 500;
 
@@ -30,7 +32,7 @@ pub enum EngineError {
     TimedOut,
     #[error("Worker panicked")]
     WorkerPanicked,
-    #[error("Compute complexity limit exceeded. Estimated {0}ms exceeds maximum allowed limit of 300,000ms; narrow the request")]
+    #[error("Compute complexity limit exceeded. Estimated {0}ms exceeds maximum allowed limit of {MAX_COST_MS}ms; narrow the request")]
     TooCostly(u64),
 }
 
@@ -123,7 +125,10 @@ impl AstreaComputeEngine {
         }
     }
 
-    /// O(1) Complexity Gatekeeper
+    /// Estimated cost of an all-pairs conjunction search, or an error if it is over the limit.
+    ///
+    /// Every satellite is propagated at every step, and every pair is compared at every step.
+    /// Both constants were measured on one core (release build, 600-5000 satellites, 1-72 h).
     pub fn estimate_complexity(
         num_satellites: usize,
         duration_days: f64,
@@ -139,11 +144,13 @@ impl AstreaComputeEngine {
                 )));
             }
         }
-        let num_pairs = (num_satellites * (num_satellites.saturating_sub(1))) / 2;
-        let total_steps = (duration_days * 86400.0) / step_seconds;
-        const COST_PER_STEP_CONSTANT: f64 = 0.001;
+        const PROPAGATION_MS: f64 = 0.002;
+        const PAIR_STEP_MS: f64 = 0.000_012;
+        let satellites = num_satellites as f64;
+        let pairs = satellites * (satellites - 1.0).max(0.0) / 2.0;
+        let steps = duration_days * 86400.0 / step_seconds;
 
-        let estimated_ms = (num_pairs as f64 * total_steps * COST_PER_STEP_CONSTANT) as u64;
+        let estimated_ms = (steps * (satellites * PROPAGATION_MS + pairs * PAIR_STEP_MS)) as u64;
         Ok(Self::check_cost(estimated_ms)?)
     }
 
@@ -154,8 +161,9 @@ impl AstreaComputeEngine {
         Ok(estimated_ms)
     }
 
-    /// Admits a job if the user is below both their role quota (all lanes together) and the
-    /// size of the lane it targets: slots beyond the lane size could only queue.
+    /// Admits a job if the user is below both their role quota (all lanes together) and their
+    /// share of the lane: all slots but one, so that no user can fill a lane alone. A lane with a
+    /// single slot is shared by turns, because each user has one place in its first-come queue.
     fn acquire_user(
         &self,
         user_id: String,
@@ -164,11 +172,12 @@ impl AstreaComputeEngine {
         lane_size: usize,
     ) -> Result<UserPermit, EngineError> {
         let quota = self.job_quota.for_role(user_role);
+        let lane_share = lane_size.saturating_sub(1).max(1);
         // The entry guard holds the shard lock, so check and increment are atomic.
         match self.user_limits.entry(user_id.clone()) {
             Entry::Occupied(mut user) => {
                 let counts = user.get_mut();
-                if counts.iter().sum::<usize>() >= quota || counts[lane as usize] >= lane_size {
+                if counts.iter().sum::<usize>() >= quota || counts[lane as usize] >= lane_share {
                     return Err(EngineError::QuotaExceeded);
                 }
                 counts[lane as usize] += 1;
