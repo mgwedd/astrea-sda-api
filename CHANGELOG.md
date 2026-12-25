@@ -39,6 +39,7 @@ Security hardening. [DOCKER.md](DOCKER.md#upgrading-to-the-hardened-version) lis
 - `make qa-all` runs the end-to-end checks against PostgreSQL and Redis.
 - `SUPABASE_SERVICE_ROLE_KEY` for data writes, and `LOG_FORMAT=json`.
 - `rejectedCount` in pipeline sync results: element sets that failed validation.
+- Catalogue numbers from 100000 to 339999, in Alpha-5 form (`A0057` is 100057). Feed records above 99999 used to be dropped.
 
 ### Changed
 - Container base images, GitHub Actions and downloaded tools are pinned. Containers run read-only, without capabilities, and publish

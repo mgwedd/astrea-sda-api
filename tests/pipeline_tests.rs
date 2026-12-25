@@ -1,6 +1,7 @@
 mod common;
 
 use astrea_sda_api::repository::{ElementSet, NamedElementSet, Provenance, SatelliteRepository};
+use astrea_sda_api::services::astrodynamics::parse_tle_elements_raw;
 use astrea_sda_api::services::pipeline::{
     omm_record_to_tle_lines, CelesTrakGroup, DiscoveryPipeline, FeedSource, OmmRecord,
 };
@@ -65,9 +66,11 @@ fn test_parse_omm_json_response_with_6_digit_catalog_number() {
     ]"#;
 
     // 100831 used to be stored truncated, as object 00831.
-    let err = DiscoveryPipeline::parse_discovery_response(json_data).unwrap_err();
-    assert!(err.contains("100831"), "{err}");
-    assert!(err.contains("does not fit a TLE"), "{err}");
+    let feed = DiscoveryPipeline::parse_discovery_response(json_data).unwrap();
+    assert_eq!(feed.rejected, []);
+    let elements = &feed.accepted[0].elements;
+    assert_eq!(elements.norad_cat_id, 100_831);
+    assert_eq!(&elements.tle.line_one[..8], "1 A0831U");
 }
 
 fn named(name: &str, norad: u32, epoch: &str) -> NamedElementSet {
@@ -160,6 +163,68 @@ fn omm_record_matches_the_published_tle() {
     );
 }
 
+/// The first six are the examples in Space-Track's Alpha-5 documentation. I and O are not used.
+const ALPHA5_PAIRS: [(u64, &str); 9] = [
+    (100_000, "A0000"),
+    (148_493, "E8493"),
+    (182_931, "J2931"),
+    (234_018, "P4018"),
+    (301_928, "W1928"),
+    (339_999, "Z9999"),
+    // Either side of the two skipped letters.
+    (179_999, "H9999"),
+    (229_999, "N9999"),
+    (99_999, "99999"),
+];
+
+#[test]
+fn catalogue_numbers_above_99999_are_stored_in_alpha5() {
+    for (number, field) in ALPHA5_PAIRS {
+        let record: OmmRecord =
+            serde_json::from_value(omm_with("NORAD_CAT_ID", json!(number))).unwrap();
+        let (one, two) = omm_record_to_tle_lines(&record).unwrap();
+        assert_eq!((&one[2..7], &two[2..7]), (field, field));
+        let set = ElementSet::parse(&one, &two).unwrap();
+        assert_eq!(u64::from(set.norad_cat_id), number);
+    }
+}
+
+#[test]
+fn alpha5_changes_the_number_and_nothing_else() {
+    let elements = |number: u64| {
+        let record: OmmRecord =
+            serde_json::from_value(omm_with("NORAD_CAT_ID", json!(number))).unwrap();
+        let (one, two) = omm_record_to_tle_lines(&record).unwrap();
+        (parse_tle_elements_raw("", &one, &two).unwrap(), one, two)
+    };
+    let (alpha, one, two) = elements(100_057);
+    let (numeric, _, _) = elements(57);
+    assert_eq!((alpha.norad_id, numeric.norad_id), (100_057, 57));
+    let state = |e: &sgp4::Elements| {
+        let constants = sgp4::Constants::from_elements(e).unwrap();
+        constants.propagate(90.0).unwrap().position
+    };
+    assert_eq!(state(&alpha), state(&numeric));
+
+    // The checks the parser makes on numeric lines still hold.
+    let other = two.replacen("A0057", "B0057", 1);
+    assert!(ElementSet::parse(&one, &other).is_err(), "lines disagree");
+    let unmarked = two.replacen("A0057", "00057", 1);
+    assert!(
+        ElementSet::parse(&one, &unmarked).is_err(),
+        "one is numeric"
+    );
+    let corrupt = one.replacen("A0057", "A0058", 1);
+    assert!(ElementSet::parse(&corrupt, &two).is_err(), "checksum");
+    for unused in ["I0057", "O0057", "a0057"] {
+        let (one, two) = (
+            one.replacen("A0057", unused, 1),
+            two.replacen("A0057", unused, 1),
+        );
+        assert!(ElementSet::parse(&one, &two).is_err(), "{unused}");
+    }
+}
+
 #[test]
 fn small_terms_round_trip_through_the_sgp4_parser() {
     for value in [
@@ -223,7 +288,7 @@ fn bad_records_are_skipped_and_counted_without_losing_the_batch() {
         (no_id, "NORAD_CAT_ID"),
         (no_bstar, "BSTAR"),
         (omm_with("NORAD_CAT_ID", json!(0)), "is 0"),
-        (omm_with("NORAD_CAT_ID", json!(100_000)), "does not fit"),
+        (omm_with("NORAD_CAT_ID", json!(340_000)), "does not fit"),
         (omm_with("EPOCH", json!("yesterday")), "unreadable epoch"),
         (omm_with("EPOCH", json!("2055-01-01T00:00:00")), "future"),
         (omm_with("ECCENTRICITY", json!(1.0)), "eccentricity"),
@@ -360,7 +425,7 @@ async fn a_feed_without_valid_records_is_not_recorded_as_a_sync() {
 async fn directory_sync_records_provenance_and_refreshes_cached_satellites() {
     let repo = SatelliteRepository::new(None).await;
     let dir = FeedDir::new();
-    let too_big = omm_with("NORAD_CAT_ID", json!(270_000));
+    let too_big = omm_with("NORAD_CAT_ID", json!(340_000));
     dir.write("stations.json", &json!([omm(), too_big]).to_string());
 
     let result = dir.sync(&repo).await.unwrap();

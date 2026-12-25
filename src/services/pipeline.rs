@@ -1,7 +1,8 @@
 use crate::repository::{
     validate_name, ElementSet, NamedElementSet, Provenance, SatelliteRepository,
-    EPOCH_RESOLUTION_US, MAX_TLE_CATALOG_NUMBER,
+    EPOCH_RESOLUTION_US,
 };
+use crate::services::astrodynamics::{format_catalog_number, MAX_TLE_CATALOG_NUMBER};
 use chrono::{DateTime, Datelike, NaiveDateTime, Timelike, Utc};
 use reqwest::Url;
 use serde::Deserialize;
@@ -164,13 +165,14 @@ pub struct OmmRecord {
 }
 
 fn format_cat_id(norad_cat_id: u64) -> Result<String, String> {
-    match norad_cat_id {
-        0 => Err("catalogue number is 0".to_string()),
-        n if n > MAX_TLE_CATALOG_NUMBER => Err(format!(
-            "catalogue number {n} does not fit a TLE (maximum {MAX_TLE_CATALOG_NUMBER})"
-        )),
-        n => Ok(format!("{n:05}")),
+    if norad_cat_id == 0 {
+        return Err("catalogue number is 0".to_string());
     }
+    format_catalog_number(norad_cat_id).ok_or_else(|| {
+        format!(
+            "catalogue number {norad_cat_id} does not fit a TLE (maximum {MAX_TLE_CATALOG_NUMBER})"
+        )
+    })
 }
 
 /// `1998-067A` becomes `98067A  `. Objects without a designator get a blank field.

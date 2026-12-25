@@ -37,6 +37,34 @@ pub fn normalize_tle_line(line: &str, expected_line_num: char) -> String {
     }
 }
 
+/// Leading characters of an Alpha-5 catalogue number: A stands for 10, Z for 33; I and O are unused.
+const ALPHA5: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// Highest catalogue number the five TLE columns can hold, in Alpha-5 form.
+pub const MAX_TLE_CATALOG_NUMBER: u64 = 339_999;
+
+/// The five TLE columns for a catalogue number: digits up to 99999, then Alpha-5 (100057 is
+/// `A0057`). `None` when the number does not fit.
+pub fn format_catalog_number(number: u64) -> Option<String> {
+    if number <= 99_999 {
+        return Some(format!("{number:05}"));
+    }
+    let lead = usize::try_from(number / 10_000 - 10).ok()?;
+    let letter = char::from(*ALPHA5.get(lead)?);
+    Some(format!("{letter}{:04}", number % 10_000))
+}
+
+/// Replaces the letter of an Alpha-5 catalogue number with 0 and returns the value it stood for.
+/// Letters count as 0 in the checksum, so the line's checksum still holds.
+fn take_alpha5(line: &mut String) -> u64 {
+    let letter = line.as_bytes().get(2).copied();
+    let Some(lead) = ALPHA5.iter().position(|&l| Some(l) == letter) else {
+        return 0;
+    };
+    line.replace_range(2..3, "0");
+    (lead as u64 + 10) * 10_000
+}
+
 /// Parses satellite TLE into SGP4 `Elements`.
 pub fn parse_satellite_elements(satellite: &Satellite) -> Result<Elements, AppError> {
     parse_tle_elements_raw(
@@ -46,16 +74,26 @@ pub fn parse_satellite_elements(satellite: &Satellite) -> Result<Elements, AppEr
     )
 }
 
-/// Parses raw TLE lines with normalization into SGP4 `Elements`.
+/// Parses raw TLE lines with normalization into SGP4 `Elements`. The `sgp4` crate reads only
+/// numeric catalogue numbers, so Alpha-5 is resolved here.
 pub fn parse_tle_elements_raw(
     name: &str,
     line_one: &str,
     line_two: &str,
 ) -> Result<Elements, AppError> {
-    let line1 = normalize_tle_line(line_one, '1');
-    let line2 = normalize_tle_line(line_two, '2');
-    Elements::from_tle(Some(name.to_string()), line1.as_bytes(), line2.as_bytes())
-        .map_err(|e| AppError::Sgp4Error(format!("Failed to parse TLE: {:?}", e)))
+    let mut line1 = normalize_tle_line(line_one, '1');
+    let mut line2 = normalize_tle_line(line_two, '2');
+    let alpha5 = take_alpha5(&mut line1);
+    if take_alpha5(&mut line2) != alpha5 {
+        return Err(AppError::Sgp4Error(
+            "Failed to parse TLE: the lines have different catalogue numbers".to_string(),
+        ));
+    }
+    let mut elements =
+        Elements::from_tle(Some(name.to_string()), line1.as_bytes(), line2.as_bytes())
+            .map_err(|e| AppError::Sgp4Error(format!("Failed to parse TLE: {:?}", e)))?;
+    elements.norad_id += alpha5;
+    Ok(elements)
 }
 
 /// Julian Date (UTC) from the Unix epoch, including sub-second precision

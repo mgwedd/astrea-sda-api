@@ -10,10 +10,6 @@ use chrono::{DateTime, Duration, Utc};
 use std::ops::RangeInclusive;
 use uuid::Uuid;
 
-/// Highest catalogue number the five TLE columns can hold. The locked `sgp4` crate parses them as
-/// a plain integer (no Alpha-5), so larger numbers are rejected rather than stored truncated.
-pub const MAX_TLE_CATALOG_NUMBER: u64 = 99_999;
-
 /// The TLE epoch field resolves 1e-8 day, which is exactly 864 microseconds.
 pub const EPOCH_RESOLUTION_US: i64 = 864;
 
