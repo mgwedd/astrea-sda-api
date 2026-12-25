@@ -153,7 +153,7 @@ discovery:
   mode: disabled
   # Feed settings. Default source: CelesTrak over HTTPS, which also needs networkPolicy.feed.enabled.
   config: {}
-    # DISCOVERY_SYNC_GROUPS: curated
+    # DISCOVERY_SYNC_GROUPS: stations,visual,last-30-days   # the default
     # DISCOVERY_FEED_URL: https://mirror.example.internal/gp.php
   # Offline feed: a Kubernetes volume source holding <group>.json|.tle|.txt, mounted read-only at
   # /feeds in every pod (the admin-triggered sync runs in the API pods). Sets DISCOVERY_FEED_DIR.

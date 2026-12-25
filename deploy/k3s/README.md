@@ -29,8 +29,8 @@ the install scripts. Downloads are compared with the SHA-256 values in [versions
 Scan the images and the directory as your site requires, and carry the printed checksum of
 `SHA256SUMS` on a separate path.
 
-`--feeds` takes the offline catalogue: one `<group>.json`, `.tle` or `.txt` file per group, such as
-`curated.json`.
+`--feeds` takes the offline catalogue: one CelesTrak file per group, named `<group>.json`, `.tle` or `.txt`.
+The default groups are `stations`, `visual` and `last-30-days`; a missing file is an error in the log, not a stop.
 
 ## 2. Nodes
 
