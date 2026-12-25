@@ -83,7 +83,7 @@ secretEnv:
 # Same, but the pod also starts when the key is missing.
 optionalSecretEnv:
   # First admin account; set both or neither. While set, the service resets this account's password
-  # and role on every start, so delete both keys once named administrators exist.
+  # and role on every start, so delete both keys after the first start. The account stays.
   BOOTSTRAP_ADMIN_EMAIL: bootstrap-admin-email
   BOOTSTRAP_ADMIN_PASSWORD: bootstrap-admin-password
 

@@ -160,5 +160,5 @@ variable "secrets_revision" {
 variable "bootstrap_admin_email" {
   type        = string
   default     = null
-  description = "First admin account. Set to null once named administrators exist: while set, its password is reset on every start."
+  description = "First admin account. While set, its password is reset on every start, so set it to null after the first one. The account stays."
 }

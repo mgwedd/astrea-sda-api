@@ -57,8 +57,8 @@ ephemeral values, writes them to the cloud's secret store and copies them into t
 They are in neither plan nor state. Exceptions: the Redis password on Google Cloud and the Redis access
 key on Azure are read by the provider and **are in the state**. Treat the state as a secret.
 
-- First admin: read the password from the secret in `credentials_secret_*`, sign in, create named
-  administrators, then set `bootstrap_admin_email = null`. While it is set, every start resets that account.
+- First admin: read the password from the secret in `credentials_secret_*` and sign in. Then set
+  `bootstrap_admin_email = null`, or every start resets that account. The account itself stays.
 - Rotate: raise `secrets_revision` by one and apply. All credentials change together, and every token
   issued so far stops working.
 

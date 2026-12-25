@@ -24,8 +24,8 @@ docker compose up -d --build --wait
 The first build compiles the service and runs its tests. To use a finished image, set `ASTREA_IMAGE` in
 `.env` and leave out `--build`; on a machine without internet access, `docker load` all four images first.
 
-Open `https://localhost/health`. Then sign in with the password from `secrets/admin_password`, create
-named administrators, empty `BOOTSTRAP_ADMIN_EMAIL` in `.env`, and run `docker compose up -d`.
+Open `https://localhost/health`. The administrator's password is in `secrets/admin_password`. Once
+signing in works, empty `BOOTSTRAP_ADMIN_EMAIL` in `.env` and run `docker compose up -d`; the account stays.
 
 ## Certificate
 
@@ -46,6 +46,8 @@ certificate, add `--force-recreate`.
 
 - **Offline catalogue:** put `stations.json`, `visual.json` and `last-30-days.json` (or `.tle`, `.txt`) into
   `feeds/` and set `DISCOVERY_FEED_DIR=/feeds`.
+- **Machine clients:** put `m2m-clients.json` into `secrets/`, and in a `compose.override.yaml` mount it into `api`
+  and set `M2M_CLIENTS_FILE` to the mounted path.
 - **Database password:** PostgreSQL reads it only when its volume is created. To change it later, run
   `docker compose exec postgres psql -U astrea -d astrea_sda -c '\password'`, then edit the file.
 

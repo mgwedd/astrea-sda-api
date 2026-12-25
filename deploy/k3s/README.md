@@ -66,8 +66,8 @@ On the first node, with a certificate from your own CA:
 
 This creates the namespace, generates all credentials in the cluster, and installs the chart with
 [values-airgap.yaml](../helm/astrea-sda-api/values-airgap.yaml): one replica, PostgreSQL and Redis in the
-cluster, catalogue from `/var/lib/astrea/feeds`. Copy the Secret to your vault, sign in, create named
-administrators, then remove the bootstrap account's entries:
+cluster, catalogue from `/var/lib/astrea/feeds`. Copy the Secret to your vault and sign in. Then
+remove the first administrator's entries, or every start resets that account. The account itself stays:
 
 ```sh
 kubectl -n astrea patch secret astrea-sda-api --type=json -p \
