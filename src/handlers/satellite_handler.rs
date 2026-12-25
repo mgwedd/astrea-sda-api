@@ -49,7 +49,7 @@ pub struct OverheadQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in meters
+    /// Observer height above the WGS-84 ellipsoid in meters
     pub alt: Option<f64>,
     /// UTC timestamp for calculation epoch (defaults to current time if omitted)
     pub time: Option<DateTime<Utc>>,
@@ -62,7 +62,7 @@ pub struct NextVisibleQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in meters
+    /// Observer height above the WGS-84 ellipsoid in meters
     pub alt: Option<f64>,
     /// Minimum elevation angle threshold in degrees (default: 5.0 deg)
     pub threshold_deg: Option<f64>,
@@ -75,7 +75,7 @@ pub struct PassScheduleQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in meters (default: 0.0 m)
+    /// Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)
     pub alt: Option<f64>,
     /// Minimum elevation angle threshold in degrees (default: 5.0 deg)
     pub threshold_deg: Option<f64>,
@@ -204,6 +204,9 @@ impl NextVisiblePassResult {
 }
 
 /// Returns the cached result for `cache_key`, or runs `job` on the compute engine and caches it.
+///
+/// Callers with the same key share one computation, which counts against the quota of the first.
+/// When that quota is exhausted, only the first caller is refused; the others try again.
 async fn cached_compute<T, F>(
     repo: &SatelliteRepository,
     claims: &Claims,
@@ -215,18 +218,30 @@ where
     T: Serialize + DeserializeOwned + Send + 'static,
     F: FnOnce(CancellationToken) -> Result<T, AppError> + Send + 'static,
 {
-    repo.cache
-        .get_or_compute(cache_key, || async {
-            repo.compute
-                .run(
-                    est_cost_ms,
-                    claims.sub.clone(),
-                    claims.canonical_role(),
-                    job,
-                )
-                .await?
-        })
-        .await
+    let mut job = Some(job);
+    loop {
+        let result = repo
+            .cache
+            .get_or_compute(cache_key, || async {
+                // Taken at most once: a round that gets here is the last.
+                let job = job
+                    .take()
+                    .ok_or_else(|| AppError::InternalServerError("job already ran".into()))?;
+                repo.compute
+                    .run(
+                        est_cost_ms,
+                        claims.sub.clone(),
+                        claims.canonical_role(),
+                        job,
+                    )
+                    .await?
+            })
+            .await;
+        match result {
+            Err(AppError::TooManyRequests(_)) if job.is_some() => continue,
+            result => return result,
+        }
+    }
 }
 
 /// Create Satellite
@@ -683,7 +698,7 @@ pub struct IlluminationQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in meters (default: 0.0 m)
+    /// Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)
     pub alt: Option<f64>,
     /// UTC timestamp for calculation epoch (defaults to current time if omitted)
     pub time: Option<DateTime<Utc>>,
@@ -817,7 +832,7 @@ pub struct DopplerQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in km (default: 0.0)
+    /// Observer height above the WGS-84 ellipsoid in km (default: 0.0)
     pub alt_km: Option<f64>,
     /// UTC timestamp for calculation epoch (defaults to current time if omitted)
     pub time: Option<DateTime<Utc>>,
@@ -1629,5 +1644,44 @@ pub async fn create_scene(
             end,
         })
         .into_response())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    fn viewer(sub: &str) -> Claims {
+        serde_json::from_value(serde_json::json!({
+            "sub": sub, "exp": 0, "iat": 0, "role": "viewer"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn another_callers_exhausted_quota_does_not_refuse_this_one() {
+        let repo = SatelliteRepository::new(None).await;
+        let (started, release) = (Notify::new(), Notify::new());
+        let claims = viewer("second");
+
+        let first = repo.cache.get_or_compute::<u32, _, _>("k", || async {
+            started.notify_one();
+            release.notified().await;
+            Err(AppError::TooManyRequests("User quota exceeded".into()))
+        });
+        let second = async {
+            started.notified().await;
+            cached_compute(&repo, &claims, "k", 1, |_| Ok(7_u32)).await
+        };
+        let releaser = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release.notify_one();
+        };
+        let (first, second, ()) = tokio::join!(first, second, releaser);
+
+        assert!(matches!(first, Err(AppError::TooManyRequests(_))));
+        assert_eq!(second.unwrap(), 7);
     }
 }

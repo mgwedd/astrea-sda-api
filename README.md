@@ -238,6 +238,7 @@ opposites.
 | :--- | :--- |
 | `make fmt`, `make lint`, `make test` | Format; Clippy with warnings as errors; offline test suite |
 | `make openapi` | Check that `api-docs/openapi.json` matches the code |
+| `make openapi-update` | Rewrite `api-docs/openapi.json` from the code |
 | `make deny` | Check dependencies for advisories, licences and sources |
 | `make smoke` | Read-only check of a running API (`API_URL`, `TOKEN`) |
 | `make qa`, `make qa-all` | End-to-end checks, see [docs/QA_TESTING_PLAN.md](docs/QA_TESTING_PLAN.md) |

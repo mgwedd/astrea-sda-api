@@ -14,7 +14,7 @@ CARGO_DENY_VERSION := 0.22.3
 .DEFAULT_GOAL := help
 
 .PHONY: help build prod prod-run dev dev-hot install install-dev keys hooks check fmt lint test \
-	test-watch bench-views deny jwt qa qa-all smoke ui openapi sdk sdk-ts sdk-python sdk-go sdk-java \
+	test-watch bench-views deny jwt qa qa-all smoke ui openapi openapi-update sdk sdk-ts sdk-python sdk-go sdk-java \
 	sdk-rust logs urls stop clean
 
 help: ## List the targets
@@ -94,6 +94,9 @@ test-watch: ## Run the test suite on every change
 
 openapi: ## Check that api-docs/openapi.json matches the code
 	cargo test --offline --test openapi_contract_tests
+
+openapi-update: ## Rewrite api-docs/openapi.json from the code
+	UPDATE_OPENAPI=1 cargo test --offline --test openapi_contract_tests
 
 deny: ## Check dependencies for advisories, licences and sources (deny.toml)
 	@command -v cargo-deny > /dev/null || { \

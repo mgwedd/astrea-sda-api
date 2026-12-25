@@ -75,7 +75,7 @@ When submitting a Pull Request:
 1. **Use the PR Template**: Fill out the sections in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
 2. **Attach Proof of Execution**: Include relevant test output, manual verification details, screenshots, or CLI traces showing your changes in action.
 3. **Check Quality Requirements**: Ensure formatting (`make fmt`), linting (`make lint`), and tests (`make test`) pass cleanly.
-4. **Preserve API Contracts**: If changing request or response schemas, update `api-docs/openapi.json`, check it with `make openapi`, and rebuild the affected client SDKs (`make sdk`).
+4. **Preserve API Contracts**: If changing request or response schemas, run `make openapi-update` and commit `api-docs/openapi.json` (`make openapi` checks it), and rebuild the affected client SDKs (`make sdk`).
 5. **New Dependencies**: Run `make deny`. An advisory may be ignored in `deny.toml` only with the reason why it does not apply.
 
 ---

@@ -53,6 +53,8 @@ Security hardening. [DOCKER.md](DOCKER.md#upgrading-to-the-hardened-version) lis
 - Conjunction screening, passes, transits and look angles return errors where they used to substitute defaults.
   [ASTRODYNAMICS_FORMULAS.md](ASTRODYNAMICS_FORMULAS.md) describes the corrected calculations.
 - The viewer no longer renders satellite names as HTML (stored cross-site scripting).
+- Callers who share a cached computation are no longer refused because another user's quota is exhausted.
+- `make openapi` fails when `api-docs/openapi.json` is out of date; it used to rewrite the file and pass. `make openapi-update` rewrites it.
 - The Caddy gateway no longer passes on client-certificate headers sent by the caller.
 - README, DOCKER, SECURITY and the QA plan described features and defaults the API did not have.
 

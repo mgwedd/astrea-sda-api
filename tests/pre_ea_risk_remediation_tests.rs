@@ -19,7 +19,16 @@ static INIT_KEYS: std::sync::Once = std::sync::Once::new();
 
 fn ensure_keys_exist() {
     INIT_KEYS.call_once(|| {
-        let _ = Command::new("./scripts/setup-keys.sh").output();
+        // The image build has no scripts; there the server generates a temporary pair.
+        if !std::path::Path::new("./scripts/setup-keys.sh").exists() {
+            return;
+        }
+        let out = Command::new("./scripts/setup-keys.sh").output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     });
 }
 
@@ -368,24 +377,28 @@ async fn test_ea_risk_m2m_assertion_signed_with_the_server_key_is_rejected() {
 fn test_ea_risk_make_jwt_stdout_sanitation_clean_token_capture() {
     ensure_keys_exist();
     // Verifies that scripts/make-jwt.sh can be invoked via $(./scripts/make-jwt.sh -q) without banner leakage
-    let output = Command::new("./scripts/make-jwt.sh")
-        .args(["-q", "sanitized_user", "editor", "3600"])
-        .output();
-
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let parts: Vec<&str> = stdout_str.split('.').collect();
-            assert_eq!(
-                parts.len(), 3,
-                "scripts/make-jwt.sh -q must output exactly a 3-part RS256 JWT on stdout without banner logs. Got: '{}'",
-                stdout_str
-            );
-            // Verify there are no newlines or banner characters in token
-            assert!(!stdout_str.contains('\n'));
-            assert!(!stdout_str.contains("Astrea"));
-        }
+    if !std::path::Path::new("./scripts/make-jwt.sh").exists() {
+        eprintln!("skipped: the image build has no scripts");
+        return;
     }
+    let out = Command::new("./scripts/make-jwt.sh")
+        .args(["-q", "sanitized_user", "editor", "3600"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let token = String::from_utf8(out.stdout).unwrap();
+    let token = token.trim();
+    assert_eq!(token.split('.').count(), 3, "not a bare JWT: {token:?}");
+    assert!(
+        token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+        "not a bare JWT: {token:?}"
+    );
 }
 
 #[test]

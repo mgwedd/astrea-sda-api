@@ -941,7 +941,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters",
+            "description": "Observer height above the WGS-84 ellipsoid in meters",
             "required": false,
             "schema": {
               "type": "number",
@@ -1695,7 +1695,7 @@
           {
             "name": "alt_km",
             "in": "query",
-            "description": "Observer altitude above sea level in km (default: 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in km (default: 0.0)",
             "required": false,
             "schema": {
               "type": "number",
@@ -2048,7 +2048,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0 m)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)",
             "required": false,
             "schema": {
               "type": "number",
@@ -2332,7 +2332,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters",
+            "description": "Observer height above the WGS-84 ellipsoid in meters",
             "required": false,
             "schema": {
               "type": "number",
@@ -2503,7 +2503,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0 m)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)",
             "required": false,
             "schema": {
               "type": "number",
