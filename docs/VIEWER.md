@@ -25,7 +25,7 @@ The Docker image bundles Cesium and sets `VIEWER_ASSETS_DIR=/app/viewer/cesium`.
 | Orbit track | A, optionally B | 3D track in the Earth-fixed frame |
 | Illumination | A, optionally B | Track coloured by sunlight, penumbra, umbra |
 | Passes | A, optionally B | Track, with passes over the observer drawn thicker |
-| Conjunction | A and B | Both tracks, and the closest approach if it is within the given distance. Whole hours only, because the API screens in whole hours |
+| Conjunction | A and B | Both tracks, and the closest approach if it is within the given distance. The scene opens at that moment; select "TCA" in the list to zoom in to scale. Whole hours only, because the API screens in whole hours |
 | Relative motion | A and B | Both tracks, and range and RTN values at the scene start (they do not follow the clock) |
 
 A is cyan and B is orange. The Scene panel lists the time window, each TLE's epoch and its distance from the scene start, dropped samples, and every entity. Selecting an entity in the list or on the globe opens the inspector, which reads `/v1/satellites/{id}/state` at the current scene time. The bar at the bottom plays, scrubs and resets the view.

@@ -6,7 +6,7 @@ import { test } from "node:test";
 // Loaded through a data: URL because the repository has no package type for .js modules.
 const source = readFileSync(new URL("../scene.js", import.meta.url));
 const {
-  COLOR_A, COLOR_B, LAYERS, buildSceneRequest, decodeSceneHash, describeHttpError, encodeSceneHash,
+  COLOR_A, COLOR_B, LAYERS, buildSceneRequest, closestApproach, decodeSceneHash, describeHttpError, encodeSceneHash,
   parseEntityId, sceneRadius, tleEpoch, validateObserver, validateScene,
 } = await import(`data:text/javascript;base64,${source.toString("base64")}`);
 
@@ -45,6 +45,18 @@ test("damaged and hostile links are refused", () => {
     hash({ ...base, start: "yesterday" }), hash({ ...base, start: "2024-13-40T00:00:00Z" }),
     hash({ ...base, start: "1900-01-01T00:00:00Z" }), hash({ ...base, start: 5 }),
   ]) assert.throws(() => decodeSceneHash(bad), Error, bad);
+});
+
+test("the nearest of several approaches is found, and none is not an error", () => {
+  const approach = (missDistanceKm, closestApproachTime, x) => ({
+    position: { cartesian: [x, 0, 0] }, properties: { closestApproachTime, missDistanceKm },
+  });
+  const track = { position: { cartesian: [0, 1, 2, 3, 60, 4, 5, 6] } };
+  assert.equal(closestApproach([{ id: "document" }, track]), null);
+  assert.deepEqual(
+    closestApproach([track, approach(5, "2026-01-01T00:00:00Z", 1), approach(0, "2026-01-01T01:00:00Z", 2)]),
+    { position: [2, 0, 0], time: "2026-01-01T01:00:00Z", missKm: 0 },
+  );
 });
 
 test("observer limits", () => {

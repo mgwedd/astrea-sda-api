@@ -451,7 +451,22 @@ async fn test_scene_conjunction_layer() {
                     .is_some_and(|id| id.contains("-volume-") && p.get("ellipsoid").is_some())
             })
             .expect("TCA ellipsoid volume packet must exist");
-        assert!(volume_pkt["ellipsoid"]["radii"]["cartesian"].is_array());
+        let tca_pkt = czml
+            .iter()
+            .find(|p| p["id"].as_str().is_some_and(|id| id.contains("-tca-")))
+            .unwrap();
+        let miss_km = tca_pkt["properties"]["missDistanceKm"].as_f64().unwrap();
+        let radius_m = volume_pkt["ellipsoid"]["radii"]["cartesian"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (radius_m - miss_km * 1000.0).abs() < 1e-3,
+            "{radius_m} m for a {miss_km} km miss"
+        );
+        let tca = tca_pkt["properties"]["closestApproachTime"]
+            .as_str()
+            .unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(tca).is_ok(), "{tca}");
         assert_eq!(volume_pkt["position"]["referenceFrame"], "FIXED");
     }
 }

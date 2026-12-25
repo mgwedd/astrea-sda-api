@@ -119,7 +119,7 @@ pub fn polyline(positions_km: &[[f64; 3]], rgba: [u8; 4], width: f64) -> Value {
     })
 }
 
-/// `ellipsoid` 3D volume graphic (e.g. for covariance / collision keep-out zones).
+/// `ellipsoid` 3D volume graphic (e.g. the miss distance sphere at closest approach).
 pub fn ellipsoid(radii_km: [f64; 3], rgba: [u8; 4], fill: bool, outline: bool) -> Value {
     json!({
         "radii": {

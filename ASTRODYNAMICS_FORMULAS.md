@@ -1322,7 +1322,7 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
   - At Time of Closest Approach (TCA):
     - Marker (`point` + `label`) at primary satellite position $\vec{r}_p(t_{TCA})$.
     - Miss distance link (`polyline`) directly connecting $\vec{r}_p(t_{TCA})$ and $\vec{r}_s(t_{TCA})$.
-    - Keep-out volume (`ellipsoid`) centered at $\vec{r}_p(t_{TCA})$ with semi-axes $R = \max(d_{min}, 1.0)\text{ km}$.
+    - Miss distance sphere (`ellipsoid`) centered at $\vec{r}_p(t_{TCA})$ with radius $R = \max(d_{min}, 0.001)\text{ km}$. It shows scale only: it is not a keep-out zone or an uncertainty volume.
 - **Illumination Layer (`illumination`)**:
   - Sampled trajectory points classified into solar lighting regimes (Section 4):
     - Full Sunlight $\to$ Gold/Yellow `[255, 230, 0, 255]`

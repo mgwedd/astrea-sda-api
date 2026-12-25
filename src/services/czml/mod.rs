@@ -338,6 +338,10 @@ pub fn compose_scene(
                         "name": format!("{base_label} - TCA ({:.2} km)", m.min_distance_km),
                         "availability": packet::availability(start, end),
                         "position": packet::fixed_position(p_p.position_ecf_km),
+                        "properties": {
+                            "closestApproachTime": m.closest_approach_time,
+                            "missDistanceKm": m.min_distance_km,
+                        },
                         "point": packet::point(8.0, [255, 50, 50, 255]),
                         "label": packet::label(
                             &format!("TCA: {:.2} km @ {}", m.min_distance_km, m.closest_approach_time.format("%H:%M:%S")),
@@ -354,11 +358,12 @@ pub fn compose_scene(
                         "polyline": packet::polyline(&[p_p.position_ecf_km, p_s.position_ecf_km], [255, 255, 0, 255], 2.0),
                     }));
 
-                    // Ellipsoid collision keep-out volume at TCA
-                    let radius_km = m.min_distance_km.max(1.0);
+                    // Sphere through the secondary at TCA: a scale reference, not a keep-out zone.
+                    // The floor only keeps the drawn radius above zero for docked objects.
+                    let radius_km = m.min_distance_km.max(0.001);
                     doc.push(json!({
                         "id": format!("{primary_id}-{secondary_id}-layer-{layer_idx}-volume-{idx}"),
-                        "name": format!("{base_label} - Keep-Out Volume ({:.2} km)", radius_km),
+                        "name": format!("{base_label} - Miss Distance Sphere ({:.2} km)", m.min_distance_km),
                         "availability": packet::availability(start, end),
                         "position": packet::fixed_position(p_p.position_ecf_km),
                         "ellipsoid": packet::ellipsoid([radius_km, radius_km, radius_km], [255, 0, 0, 80], true, true),

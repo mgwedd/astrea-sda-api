@@ -134,6 +134,17 @@ export function parseEntityId(id) {
   return { satellites: targetOnly ? [second] : [first, second], kind };
 }
 
+/** The nearest approach in a scene: { position: [x, y, z] in metres, time: ISO string, missKm }, or null. */
+export function closestApproach(czml) {
+  let nearest = null;
+  for (const { position, properties } of czml) {
+    if (!properties?.closestApproachTime || position?.cartesian?.length !== 3) continue;
+    const { closestApproachTime: time, missDistanceKm: missKm } = properties;
+    if (!nearest || missKm < nearest.missKm) nearest = { position: position.cartesian, time, missKm };
+  }
+  return nearest;
+}
+
 /** Largest distance from the Earth's centre, in metres, over every position in the document. */
 export function sceneRadius(czml) {
   let max = 0;

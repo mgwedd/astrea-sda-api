@@ -1,7 +1,7 @@
 // The JWT lives only in the in-memory session object: never written to browser storage, cookies, or the URL.
 // Everything from the API or a link reaches the page as text nodes, never as markup.
 import {
-  COLOR_A, COLOR_B, buildSceneRequest, decodeSceneHash, describeHttpError, encodeSceneHash,
+  COLOR_A, COLOR_B, buildSceneRequest, closestApproach, decodeSceneHash, describeHttpError, encodeSceneHash,
   needsPair, parseEntityId, sceneRadius, tleEpoch, validateObserver, validateScene,
 } from "./scene.js";
 
@@ -310,6 +310,8 @@ async function compose(linked) {
     session.shown = { scene: { ...scene, start: new Date(result.start).toISOString() }, source, czml: result.czml };
     history.replaceState(null, "", encodeSceneHash(session.shown.scene));
     renderContents(result, scene, observer);
+    const approach = closestApproach(result.czml);
+    if (approach) session.globe.clock.currentTime = Cesium.JulianDate.fromIso8601(approach.time);
     resetView();
     $("share").disabled = false;
     $("contents").hidden = false;
@@ -348,7 +350,11 @@ function createGlobe() {
   imagery.errorEvent.addEventListener(() => setStatus("The base map could not be loaded.", true));
   let globe;
   try {
-    globe = new Cesium.CesiumWidget("globe", { baseLayer: imagery, showRenderLoopErrors: false });
+    globe = new Cesium.CesiumWidget("globe", {
+      baseLayer: imagery,
+      showRenderLoopErrors: false,
+      useBrowserRecommendedResolution: false, // draw at the display's real resolution
+    });
   } catch {
     throw new Error("The globe could not start. This browser or device may not support WebGL 2.");
   }
@@ -362,12 +368,26 @@ function createGlobe() {
   return globe;
 }
 
+/** Text on a dark plate, readable over both land and space. */
+function label(text, fillColor, offsetY) {
+  return new Cesium.LabelGraphics({
+    text,
+    fillColor,
+    font: "13px sans-serif",
+    showBackground: true,
+    backgroundColor: Cesium.Color.BLACK.withAlpha(0.65),
+    backgroundPadding: new Cesium.Cartesian2(6, 4),
+    pixelOffset: new Cesium.Cartesian2(0, offsetY),
+  });
+}
+
 /** Colours tracks by satellite and marks current positions. Every position comes from the API. */
 function style(source, scene, observer) {
   const wholeScene = new Cesium.TimeIntervalCollection([
     new Cesium.TimeInterval({ start: source.clock.startTime, stop: source.clock.stopTime }),
   ]);
   for (const entity of source.entities.values) {
+    if (entity.label) entity.label = label(entity.label.text, entity.label.fillColor, -22); // clear of satellite names
     if (!entity.path) continue;
     const { satellites: [id], kind } = parseEntityId(entity.id);
     if (!id) continue;
@@ -380,15 +400,7 @@ function style(source, scene, observer) {
     if (isPass) entity.path.width = 6;
     entity.point = new Cesium.PointGraphics({ pixelSize: isPass ? 12 : 9, color, outlineColor: Cesium.Color.BLACK, outlineWidth: 1 });
     if (isPass || kind === "rel-track") continue; // already labelled by another entity at the same place
-    entity.label = new Cesium.LabelGraphics({
-      text: session.satellites.get(id)?.name ?? id,
-      font: "12px sans-serif",
-      fillColor: color,
-      outlineColor: Cesium.Color.BLACK,
-      outlineWidth: 3,
-      style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-      pixelOffset: new Cesium.Cartesian2(0, 18),
-    });
+    entity.label = label(session.satellites.get(id)?.name ?? id, color, 22);
   }
   if (observer) {
     source.entities.add({
@@ -396,20 +408,21 @@ function style(source, scene, observer) {
       name: "Observer",
       position: Cesium.Cartesian3.fromDegrees(observer.lon, observer.lat, observer.altM),
       point: { pixelSize: 9, color: Cesium.Color.WHITE, outlineColor: Cesium.Color.BLACK, outlineWidth: 2 },
-      label: { text: "Observer", font: "12px sans-serif", pixelOffset: new Cesium.Cartesian2(0, 18) },
+      label: label("Observer", Cesium.Color.WHITE, 22),
     });
   }
 }
 
-/** Frames the whole Earth and every orbit in the scene, facing satellite A's first position. */
+/** Frames the whole Earth and every orbit in the scene, facing the closest approach or satellite A's first position. */
 function resetView() {
   const { globe, shown } = session;
   if (!shown) return;
   const radius = Math.max(sceneRadius(shown.czml), 6_800_000);
-  const first = shown.czml.find((p) => p.position?.cartesian?.length > 3)?.position.cartesian;
+  const first = closestApproach(shown.czml)?.position
+    ?? shown.czml.find((p) => p.position?.cartesian?.length > 3)?.position.cartesian.slice(1, 4);
   const { clientWidth: w, clientHeight: h } = globe.canvas;
   const distance = radius * 2.3 * Math.max(w / h, h / w);
-  const direction = first ? new Cesium.Cartesian3(first[1], first[2], first[3]) : new Cesium.Cartesian3(1, 0, 0);
+  const direction = first ? new Cesium.Cartesian3(...first) : new Cesium.Cartesian3(1, 0, 0);
   Cesium.Cartesian3.normalize(direction, direction);
   globe.camera.setView({ destination: Cesium.Cartesian3.multiplyByScalar(direction, distance, direction) });
 }
@@ -509,6 +522,16 @@ function closeInspector() {
   for (const b of $("entities").querySelectorAll("[aria-current]")) b.removeAttribute("aria-current");
 }
 
+/** Flies to an approach at a range that shows the miss distance to scale, with the clock at that moment. */
+function showApproach({ position, time, missKm }) {
+  session.globe.clock.currentTime = Cesium.JulianDate.fromIso8601(time);
+  const radius = Math.max(missKm, 0.05) * 1000;
+  session.globe.camera.flyToBoundingSphere(new Cesium.BoundingSphere(new Cesium.Cartesian3(...position), radius), {
+    duration: 1.5,
+    offset: new Cesium.HeadingPitchRange(0, -Math.PI / 4, radius * 6),
+  });
+}
+
 /** Shows an entity, moving the clock to it if it does not exist at the current scene time. */
 async function select(entity) {
   closeInspector();
@@ -519,6 +542,11 @@ async function select(entity) {
     const { start, stop } = Cesium.TimeInterval.fromIso8601({ iso8601: interval });
     const now = clock.currentTime;
     if (Cesium.JulianDate.lessThan(now, start) || Cesium.JulianDate.greaterThan(now, stop)) clock.currentTime = start;
+  }
+  const approach = closestApproach(session.shown.czml.filter((packet) => packet.id === entity.id));
+  if (approach) {
+    setPlaying(false);
+    showApproach(approach);
   }
   const epoch = Cesium.JulianDate.toDate(clock.currentTime).toISOString();
   const { satellites } = parseEntityId(entity.id);
