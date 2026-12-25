@@ -13,9 +13,13 @@ use crate::repository::element_set::{
 use axum::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+/// Proof of holding a feed group's lock.
+pub type GroupLock = Box<dyn std::any::Any + Send>;
 
 #[async_trait]
 pub trait DataProvider: Send + Sync {
@@ -62,6 +66,11 @@ pub trait DataProvider: Send + Sync {
         _synced_count: usize,
     ) -> Result<(), AppError> {
         Ok(())
+    }
+    /// Takes the right to synchronise a feed group, held until the guard is dropped, or `None`
+    /// while another process holds it. Storage without a shared lock always grants it.
+    async fn lock_group(&self, _group: &str) -> Result<Option<GroupLock>, AppError> {
+        Ok(Some(Box::new(())))
     }
     /// Cheapest round trip that proves the backing store answers; drives `GET /ready`.
     /// The default suits storage that lives in this process.
@@ -113,6 +122,55 @@ impl Default for MemoryDataProvider {
 
 fn internal(e: impl std::fmt::Display) -> AppError {
     AppError::InternalServerError(e.to_string())
+}
+
+/// Longest wait for a database connection. An outage is reported after this, not after a minute.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+/// The database cancels any statement of the service that runs longer.
+const STATEMENT_TIMEOUT: &str = "SET statement_timeout = '15s'";
+
+/// A connection pool with the limits every use of the database shares.
+pub(crate) async fn connect_pool(
+    url: &str,
+    max_connections: u32,
+) -> Result<sqlx::PgPool, sqlx::Error> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::Executor::execute(conn, STATEMENT_TIMEOUT).await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+}
+
+/// A database that cannot be reached or is overloaded is a 503: the same request can succeed
+/// later. Everything else is a fault of this service.
+fn database(e: sqlx::Error) -> AppError {
+    let unavailable = match &e {
+        sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_) => true,
+        // 08 connection, 53 resources, 57 operator intervention (shutdown, statement timeout),
+        // 40 serialisation failure or deadlock.
+        sqlx::Error::Database(db) => db.code().is_some_and(|c| {
+            ["08", "40", "53", "57"]
+                .iter()
+                .any(|class| c.starts_with(class))
+        }),
+        _ => false,
+    };
+    if unavailable {
+        tracing::error!("PostgreSQL is unavailable: {e}");
+        AppError::ServiceUnavailable("Storage is temporarily unavailable".into())
+    } else {
+        internal(e)
+    }
 }
 
 #[async_trait]
@@ -273,21 +331,28 @@ pub type SupabasePostgresDataProvider = PostgresDataProvider;
 
 impl PostgresDataProvider {
     pub async fn connect(db_url: &str) -> Result<Self, AppError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(10)
-            .connect(db_url)
+        let failed = |what: &str, e: &dyn std::fmt::Display| {
+            AppError::InternalServerError(format!("Database {what} failed: {e}"))
+        };
+        let pool = connect_pool(db_url, 10)
             .await
-            .map_err(|e| {
-                AppError::InternalServerError(format!("Database connection failed: {}", e))
-            })?;
+            .map_err(|e| failed("connection", &e))?;
 
         // `migrations/` is the only definition of the schema; without it the service cannot run.
-        sqlx::migrate!("./migrations")
-            .run(&pool)
+        // A migration may take longer than any statement of the service, so it gets a connection
+        // of its own without the time limit.
+        let mut conn = pool
+            .acquire()
             .await
-            .map_err(|e| {
-                AppError::InternalServerError(format!("Database migration failed: {}", e))
-            })?;
+            .map_err(|e| failed("connection", &e))?
+            .detach();
+        sqlx::Executor::execute(&mut conn, "SET statement_timeout = 0")
+            .await
+            .map_err(|e| failed("connection", &e))?;
+        sqlx::migrate!("./migrations")
+            .run(&mut conn)
+            .await
+            .map_err(|e| failed("migration", &e))?;
 
         Ok(Self { pool })
     }
@@ -300,25 +365,34 @@ impl PostgresDataProvider {
 const SATELLITE_COLUMNS: &str = "id, norad_cat_id, name, line_one, line_two, tle_epoch, \
      tle_source, tle_fetched_at, created_date, last_modified_date";
 
-/// The database orders element sets itself, so concurrent writers cannot interleave: a row is
-/// returned only if the statement inserted or changed one.
+/// Upserts one row per array element. The database orders element sets itself, so concurrent
+/// writers cannot interleave: a row is returned only if the statement inserted or changed it.
+/// `$10` lists the objects whose feed gave no name; those keep the stored one.
 const UPSERT_SQL: &str = "INSERT INTO satellites AS s \
      (id, norad_cat_id, name, line_one, line_two, tle_epoch, tle_source, tle_fetched_at, \
       created_date, last_modified_date) \
-     VALUES ($1, $2, COALESCE($3, $4), $5, $6, $7, $8, $9, $10, $10) \
+     SELECT i.id, i.norad, i.name, i.line_one, i.line_two, i.epoch, $7, $8, $9, $9 \
+     FROM unnest($1::uuid[], $2::int[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]) \
+      AS i(id, norad, name, line_one, line_two, epoch) \
+     ORDER BY i.norad \
      ON CONFLICT (norad_cat_id) DO UPDATE SET \
-      name = COALESCE($3, s.name), line_one = EXCLUDED.line_one, line_two = EXCLUDED.line_two, \
+      name = CASE WHEN s.norad_cat_id = ANY($10) THEN s.name ELSE EXCLUDED.name END, \
+      line_one = EXCLUDED.line_one, line_two = EXCLUDED.line_two, \
       tle_epoch = EXCLUDED.tle_epoch, tle_source = EXCLUDED.tle_source, \
       tle_fetched_at = EXCLUDED.tle_fetched_at, last_modified_date = EXCLUDED.last_modified_date \
      WHERE EXCLUDED.tle_epoch > s.tle_epoch \
       OR (EXCLUDED.tle_epoch = s.tle_epoch \
-          AND (EXCLUDED.line_one, EXCLUDED.line_two, COALESCE($3, s.name)) \
-              IS DISTINCT FROM (s.line_one, s.line_two, s.name)) \
-     RETURNING s.id, (xmax = 0) AS inserted";
+          AND ((EXCLUDED.line_one, EXCLUDED.line_two) \
+                IS DISTINCT FROM (s.line_one, s.line_two) \
+               OR (EXCLUDED.name <> s.name AND s.norad_cat_id <> ALL($10)))) \
+     RETURNING s.id, s.norad_cat_id, (xmax = 0) AS inserted";
 
+/// One history row per array element.
 const HISTORY_SQL: &str = "INSERT INTO tle_history \
      (satellite_id, line_one, line_two, epoch, source, fetched_at) \
-     VALUES ($1, $2, $3, $4, $5, $6) \
+     SELECT i.id, i.line_one, i.line_two, i.epoch, $5, $6 \
+     FROM unnest($1::uuid[], $2::text[], $3::text[], $4::timestamptz[]) \
+      AS i(id, line_one, line_two, epoch) \
      ON CONFLICT (satellite_id, epoch) DO UPDATE SET \
       line_one = EXCLUDED.line_one, line_two = EXCLUDED.line_two, \
       source = EXCLUDED.source, fetched_at = EXCLUDED.fetched_at \
@@ -349,19 +423,114 @@ fn norad_column(norad_cat_id: u32) -> Result<i32, AppError> {
 
 async fn insert_history<'e>(
     executor: impl sqlx::PgExecutor<'e>,
-    satellite_id: Uuid,
-    elements: &ElementSet,
+    rows: &[(Uuid, &ElementSet)],
     provenance: &Provenance,
 ) -> Result<(), sqlx::Error> {
+    let column = |f: fn(&Tle) -> &String| -> Vec<&str> {
+        rows.iter().map(|(_, e)| f(&e.tle).as_str()).collect()
+    };
     sqlx::query(HISTORY_SQL)
-        .bind(satellite_id)
-        .bind(&elements.tle.line_one)
-        .bind(&elements.tle.line_two)
-        .bind(elements.epoch)
+        .bind(rows.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        .bind(column(|t| &t.line_one))
+        .bind(column(|t| &t.line_two))
+        .bind(rows.iter().map(|(_, e)| e.epoch).collect::<Vec<_>>())
         .bind(&provenance.source)
         .bind(provenance.fetched_at)
         .execute(executor)
         .await?;
+    Ok(())
+}
+
+/// Upserts records of distinct objects and adds what happened to `outcome`.
+async fn upsert_distinct(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    records: &[NamedElementSet],
+    provenance: &Provenance,
+    outcome: &mut UpsertOutcome,
+) -> Result<(), AppError> {
+    let elements = || records.iter().map(|r| &r.elements);
+    let norads = elements()
+        .map(|e| norad_column(e.norad_cat_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let unnamed: Vec<i32> = records
+        .iter()
+        .zip(&norads)
+        .filter(|(r, _)| r.name.is_none())
+        .map(|(_, norad)| *norad)
+        .collect();
+    let changed = sqlx::query(UPSERT_SQL)
+        .bind(records.iter().map(|_| Uuid::new_v4()).collect::<Vec<_>>())
+        .bind(&norads)
+        .bind(
+            records
+                .iter()
+                .map(NamedElementSet::name_or_default)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            elements()
+                .map(|e| e.tle.line_one.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            elements()
+                .map(|e| e.tle.line_two.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(elements().map(|e| e.epoch).collect::<Vec<_>>())
+        .bind(&provenance.source)
+        .bind(provenance.fetched_at)
+        .bind(Utc::now())
+        .bind(unnamed)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database)?;
+
+    let mut changed_norads = HashSet::new();
+    for row in &changed {
+        if row.try_get("inserted").map_err(internal)? {
+            outcome.inserted += 1;
+        } else {
+            outcome.updated += 1;
+        }
+        outcome
+            .changed_ids
+            .push(row.try_get("id").map_err(internal)?);
+        changed_norads.insert(row.try_get::<i32, _>("norad_cat_id").map_err(internal)?);
+    }
+    let rest: HashMap<i32, &ElementSet> = norads
+        .iter()
+        .copied()
+        .zip(elements())
+        .filter(|(norad, _)| !changed_norads.contains(norad))
+        .collect();
+    if rest.is_empty() {
+        return Ok(());
+    }
+
+    // Not changed: the upsert locked the conflicting rows, so they still exist.
+    let current = sqlx::query(
+        "SELECT id, norad_cat_id, tle_epoch FROM satellites WHERE norad_cat_id = ANY($1)",
+    )
+    .bind(rest.keys().copied().collect::<Vec<_>>())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(database)?;
+    let mut stale = Vec::new();
+    for row in &current {
+        let norad: i32 = row.try_get("norad_cat_id").map_err(internal)?;
+        let epoch: DateTime<Utc> = row.try_get("tle_epoch").map_err(internal)?;
+        if let Some(elements) = rest.get(&norad).filter(|e| e.epoch < epoch) {
+            stale.push((row.try_get("id").map_err(internal)?, *elements));
+        }
+    }
+    outcome.stale += stale.len();
+    outcome.unchanged += current.len() - stale.len();
+    if !stale.is_empty() {
+        insert_history(&mut **tx, &stale, provenance)
+            .await
+            .map_err(database)?;
+    }
     Ok(())
 }
 
@@ -374,7 +543,7 @@ impl DataProvider for PostgresDataProvider {
             .execute(&self.pool)
             .await
             .map(|_| ())
-            .map_err(|e| AppError::ServiceUnavailable(format!("PostgreSQL ping failed: {e}")))
+            .map_err(database)
     }
 
     async fn create_satellite(
@@ -401,7 +570,7 @@ impl DataProvider for PostgresDataProvider {
         .bind(satellite.last_modified_date)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| AppError::InternalServerError(format!("Failed to insert satellite: {}", e)))?;
+        .map_err(database)?;
 
         match inserted {
             Some(row) => satellite_from_row(&row),
@@ -416,7 +585,7 @@ impl DataProvider for PostgresDataProvider {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(internal)?;
+        .map_err(database)?;
         satellite_from_row(&row.ok_or(AppError::NotFound)?)
     }
 
@@ -424,7 +593,7 @@ impl DataProvider for PostgresDataProvider {
         let rows = sqlx::query(&format!("SELECT {SATELLITE_COLUMNS} FROM satellites"))
             .fetch_all(&self.pool)
             .await
-            .map_err(internal)?;
+            .map_err(database)?;
         rows.iter().map(satellite_from_row).collect()
     }
 
@@ -434,14 +603,14 @@ impl DataProvider for PostgresDataProvider {
         dto: UpdateSatelliteDto,
         provenance: &Provenance,
     ) -> Result<Satellite, AppError> {
-        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let mut tx = self.pool.begin().await.map_err(database)?;
         let row = sqlx::query(&format!(
             "SELECT {SATELLITE_COLUMNS} FROM satellites WHERE id = $1 FOR UPDATE"
         ))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(internal)?;
+        .map_err(database)?;
         let current = satellite_from_row(&row.ok_or(AppError::NotFound)?)?;
 
         let Some(updated) = plan_update(&current, dto, provenance)? else {
@@ -462,8 +631,8 @@ impl DataProvider for PostgresDataProvider {
         .bind(updated.last_modified_date)
         .fetch_one(&mut *tx)
         .await
-        .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
+        .map_err(database)?;
+        tx.commit().await.map_err(database)?;
         satellite_from_row(&row)
     }
 
@@ -472,7 +641,7 @@ impl DataProvider for PostgresDataProvider {
             .bind(id)
             .execute(&self.pool)
             .await
-            .map_err(internal)?;
+            .map_err(database)?;
 
         if res.rows_affected() == 0 {
             Err(AppError::NotFound)
@@ -488,7 +657,7 @@ impl DataProvider for PostgresDataProvider {
         .bind(satellite_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(internal)?;
+        .map_err(database)?;
 
         // Every satellite has at least its current element set in the history.
         if rows.is_empty() {
@@ -510,9 +679,9 @@ impl DataProvider for PostgresDataProvider {
         elements: ElementSet,
         provenance: &Provenance,
     ) -> Result<(), AppError> {
-        insert_history(&self.pool, satellite_id, &elements, provenance)
+        insert_history(&self.pool, &[(satellite_id, &elements)], provenance)
             .await
-            .map_err(internal)
+            .map_err(database)
     }
 
     async fn batch_upsert_satellites(
@@ -521,65 +690,36 @@ impl DataProvider for PostgresDataProvider {
         provenance: &Provenance,
     ) -> Result<UpsertOutcome, AppError> {
         // One lock order for all writers: concurrent batches wait for each other, not deadlock.
+        // The sort is stable, so several sets of one object stay in the order delivered.
         records.sort_by_key(|r| r.elements.norad_cat_id);
-        let mut tx = self.pool.begin().await.map_err(|e| {
-            AppError::InternalServerError(format!("Failed to begin batch transaction: {}", e))
-        })?;
-
-        let now = Utc::now();
+        let mut tx = self.pool.begin().await.map_err(database)?;
         let mut outcome = UpsertOutcome::default();
-        for record in records {
-            let elements = &record.elements;
-            let norad = norad_column(elements.norad_cat_id)?;
-            let changed = sqlx::query(UPSERT_SQL)
-                .bind(Uuid::new_v4())
-                .bind(norad)
-                .bind(&record.name)
-                .bind(record.name_or_default())
-                .bind(&elements.tle.line_one)
-                .bind(&elements.tle.line_two)
-                .bind(elements.epoch)
-                .bind(&provenance.source)
-                .bind(provenance.fetched_at)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(internal)?;
-
-            if let Some(row) = changed {
-                if row.try_get("inserted").map_err(internal)? {
-                    outcome.inserted += 1;
-                } else {
-                    outcome.updated += 1;
-                }
-                outcome
-                    .changed_ids
-                    .push(row.try_get("id").map_err(internal)?);
-                continue;
-            }
-
-            // Not changed: the conflicting row is locked by the upsert, so it still exists.
-            let row = sqlx::query("SELECT id, tle_epoch FROM satellites WHERE norad_cat_id = $1")
-                .bind(norad)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(internal)?;
-            let current_epoch: DateTime<Utc> = row.try_get("tle_epoch").map_err(internal)?;
-            if elements.epoch < current_epoch {
-                outcome.stale += 1;
-                let id: Uuid = row.try_get("id").map_err(internal)?;
-                insert_history(&mut *tx, id, elements, provenance)
-                    .await
-                    .map_err(internal)?;
-            } else {
-                outcome.unchanged += 1;
-            }
+        while !records.is_empty() {
+            // A statement can touch a row once, so repeats of an object go to the next round.
+            let mut previous = None;
+            let (round, repeats): (Vec<_>, Vec<_>) =
+                records.into_iter().partition(|r: &NamedElementSet| {
+                    previous.replace(r.elements.norad_cat_id) != Some(r.elements.norad_cat_id)
+                });
+            upsert_distinct(&mut tx, &round, provenance, &mut outcome).await?;
+            records = repeats;
         }
-
-        tx.commit().await.map_err(|e| {
-            AppError::InternalServerError(format!("Failed to commit batch transaction: {}", e))
-        })?;
+        tx.commit().await.map_err(database)?;
         Ok(outcome)
+    }
+
+    /// An advisory lock bound to a transaction, so that losing the guard or the connection in
+    /// any way releases it.
+    async fn lock_group(&self, group: &str) -> Result<Option<GroupLock>, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        let locked: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('astrea:sync:' || $1, 0))",
+        )
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        Ok(locked.then(|| Box::new(tx) as GroupLock))
     }
 
     async fn get_pipeline_sync_time(
@@ -591,7 +731,7 @@ impl DataProvider for PostgresDataProvider {
                 .bind(group)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+                .map_err(database)?;
 
         if let Some(r) = row {
             let dt: chrono::DateTime<Utc> = r
@@ -618,7 +758,7 @@ impl DataProvider for PostgresDataProvider {
         .bind(synced_count as i32)
         .execute(&self.pool)
         .await
-        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+        .map_err(database)?;
 
         Ok(())
     }

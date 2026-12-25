@@ -1,5 +1,5 @@
 use crate::cache::TieredCache;
-use crate::config::ServerConfig;
+use crate::config::{supabase_pair, ServerConfig};
 use crate::error::AppError;
 use crate::models::{CreateSatelliteDto, Satellite, Tle, UpdateSatelliteDto};
 use crate::pagination::{
@@ -12,6 +12,8 @@ use crate::repository::element_set::{
     validate_name, ElementSet, NamedElementSet, Provenance, UpsertOutcome,
 };
 use crate::services::compute::AstreaComputeEngine;
+use moka::future::Cache;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -19,11 +21,56 @@ use uuid::Uuid;
 /// Provenance of element sets written through the REST API.
 pub const API_SOURCE: &str = "api";
 
+/// Longest time a process may serve satellites that another process has changed. Its own writes
+/// are visible at once.
+pub const CATALOGUE_TTL: Duration = Duration::from_secs(10);
+
+/// Upper bound on satellites cached one by one.
+const SATELLITE_CACHE_CAPACITY: u64 = 10_000;
+
+/// Decoded satellites, cached in this process only.
+///
+/// Keys carry the number of writes this process has made. A read that started before a write
+/// therefore fills an entry that no later read looks at, and cannot bring old data back.
+#[derive(Clone)]
+struct CatalogueCache {
+    writes: Arc<AtomicU64>,
+    all: Cache<u64, Arc<[Satellite]>>,
+    by_id: Cache<(u64, Uuid), Satellite>,
+}
+
+impl CatalogueCache {
+    fn new() -> Self {
+        Self {
+            writes: Arc::default(),
+            all: Cache::builder()
+                .max_capacity(1)
+                .time_to_live(CATALOGUE_TTL)
+                .build(),
+            by_id: Cache::builder()
+                .max_capacity(SATELLITE_CACHE_CAPACITY)
+                .time_to_live(CATALOGUE_TTL)
+                .build(),
+        }
+    }
+
+    fn version(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Call after a write has been committed.
+    fn written(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct SatelliteRepository {
     pub provider: Arc<dyn DataProvider>,
+    /// Results computed from satellites, shared between processes. Not satellites themselves.
     pub cache: TieredCache,
     pub compute: AstreaComputeEngine,
+    catalogue: CatalogueCache,
 }
 
 impl SatelliteRepository {
@@ -34,9 +81,7 @@ impl SatelliteRepository {
         let cache = TieredCache::new(config.redis_url.as_deref(), Duration::from_secs(300)).await;
         let set = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
 
-        let provider: Arc<dyn DataProvider> = if let (Some(url), Some(key)) =
-            (set("SUPABASE_URL"), set("SUPABASE_ANON_KEY"))
-        {
+        let provider: Arc<dyn DataProvider> = if let Some((url, key)) = supabase_pair(set)? {
             // Row-level security lets the anon key read only; writes need the service role.
             let key = set("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|| {
                 tracing::warn!(
@@ -66,6 +111,7 @@ impl SatelliteRepository {
             provider,
             cache,
             compute: Self::compute_engine(config),
+            catalogue: CatalogueCache::new(),
         })
     }
 
@@ -94,6 +140,7 @@ impl SatelliteRepository {
             compute: Self::compute_engine(
                 &ServerConfig::from_env().expect("invalid server configuration"),
             ),
+            catalogue: CatalogueCache::new(),
         }
     }
 
@@ -105,18 +152,21 @@ impl SatelliteRepository {
             .provider
             .create_satellite(name, elements, &Provenance::now(API_SOURCE))
             .await?;
-        self.cache.invalidate("satellites:list").await;
+        self.catalogue.written();
         Ok(sat)
     }
 
-    pub async fn list_satellites(&self) -> Result<Vec<Satellite>, AppError> {
-        let provider = self.provider.clone();
-        self.cache
-            .get_or_insert_with("satellites:list", || async move {
-                provider.list_satellites().await.map_err(|e| e.to_string())
+    /// The whole catalogue in checkpoint order.
+    pub async fn list_satellites(&self) -> Result<Arc<[Satellite]>, AppError> {
+        self.catalogue
+            .all
+            .try_get_with(self.catalogue.version(), async {
+                let mut all = self.provider.list_satellites().await?;
+                all.sort_by_key(|s| (s.checkpoint_timestamp(), s.checkpoint_id()));
+                Ok(all.into())
             })
             .await
-            .map_err(AppError::InternalServerError)
+            .map_err(|e: Arc<AppError>| e.as_ref().clone())
     }
 
     pub async fn list_satellites_paginated(
@@ -132,31 +182,16 @@ impl SatelliteRepository {
                 None => None,
             };
 
-        let mut all_satellites = self.list_satellites().await?;
-        all_satellites.sort_by(|a, b| {
-            a.checkpoint_timestamp()
-                .cmp(&b.checkpoint_timestamp())
-                .then_with(|| a.checkpoint_id().cmp(&b.checkpoint_id()))
+        let all = self.list_satellites().await?;
+        let start = cursor_filter.map_or(0, |cursor| {
+            all.partition_point(|s| {
+                (s.checkpoint_timestamp(), s.checkpoint_id())
+                    <= (cursor.checkpoint_timestamp, cursor.last_id)
+            })
         });
-
-        let total_count = all_satellites.len();
-
-        let filtered: Vec<Satellite> = if let Some(cursor) = cursor_filter {
-            all_satellites
-                .into_iter()
-                .skip_while(|s| {
-                    let ts = s.checkpoint_timestamp();
-                    let id = s.checkpoint_id();
-                    ts < cursor.checkpoint_timestamp
-                        || (ts == cursor.checkpoint_timestamp && id <= cursor.last_id)
-                })
-                .collect()
-        } else {
-            all_satellites
-        };
-
-        let has_more = filtered.len() > limit;
-        let page_data: Vec<Satellite> = filtered.into_iter().take(limit).collect();
+        let total_count = all.len();
+        let has_more = total_count - start > limit;
+        let page_data: Vec<Satellite> = all[start..].iter().take(limit).cloned().collect();
 
         let next_cursor = if has_more && !page_data.is_empty() {
             let last_item = page_data.last().unwrap();
@@ -179,21 +214,14 @@ impl SatelliteRepository {
     }
 
     pub async fn get_satellite_by_id(&self, id: Uuid) -> Result<Satellite, AppError> {
-        let cache_key = format!("satellite:{}", id);
-        let provider = self.provider.clone();
-
-        self.cache
-            .get_or_insert_with(&cache_key, || async move {
-                provider.get_satellite(id).await.map_err(|e| e.to_string())
-            })
+        self.catalogue
+            .by_id
+            .try_get_with(
+                (self.catalogue.version(), id),
+                self.provider.get_satellite(id),
+            )
             .await
-            .map_err(|e| {
-                if e == AppError::NotFound.to_string() {
-                    AppError::NotFound
-                } else {
-                    AppError::InternalServerError(e)
-                }
-            })
+            .map_err(|e: Arc<AppError>| e.as_ref().clone())
     }
 
     pub async fn update_satellite_by_id(
@@ -205,16 +233,14 @@ impl SatelliteRepository {
             .provider
             .update_satellite(id, dto, &Provenance::now(API_SOURCE))
             .await?;
-        self.cache.invalidate("satellites:list").await;
-        self.cache.invalidate(&format!("satellite:{}", id)).await;
+        self.catalogue.written();
         Ok(updated)
     }
 
     pub async fn delete_satellite_by_id(&self, id: Uuid) -> Result<Satellite, AppError> {
-        let sat = self.get_satellite_by_id(id).await?;
+        let sat = self.provider.get_satellite(id).await?;
         self.provider.delete_satellite(id).await?;
-        self.cache.invalidate("satellites:list").await;
-        self.cache.invalidate(&format!("satellite:{}", id)).await;
+        self.catalogue.written();
         Ok(sat)
     }
 
@@ -251,50 +277,23 @@ impl SatelliteRepository {
                 .provider
                 .batch_upsert_satellites(chunk.to_vec(), provenance)
                 .await?;
-            // Cache invalidation takes place AFTER successful transaction commit per batch chunk
-            for id in &outcome.changed_ids {
-                self.cache.invalidate(&format!("satellite:{}", id)).await;
-            }
             if outcome.changed() > 0 {
-                self.cache.invalidate("satellites:list").await;
+                self.catalogue.written();
             }
             total.merge(outcome);
         }
         Ok(total)
     }
 
+    /// When `group` was last synchronised by any process.
     pub async fn get_pipeline_last_sync(
         &self,
         group: &str,
-    ) -> Option<chrono::DateTime<chrono::Utc>> {
-        let cache_key = format!("pipeline:last_sync:{}", group);
-        if let Some(ts_str) = self.cache.get_raw(&cache_key).await {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_str) {
-                return Some(dt.with_timezone(&chrono::Utc));
-            }
-        }
-        if let Ok(Some(dt)) = self.provider.get_pipeline_sync_time(group).await {
-            let ts_str = dt.to_rfc3339();
-            self.cache
-                .set_raw(&cache_key, ts_str, Duration::from_secs(86400 * 30))
-                .await;
-            return Some(dt);
-        }
-        None
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
+        self.provider.get_pipeline_sync_time(group).await
     }
 
     pub async fn record_pipeline_sync(&self, group: &str, count: usize) -> Result<(), AppError> {
-        self.provider
-            .record_pipeline_sync_time(group, count)
-            .await?;
-        let cache_key = format!("pipeline:last_sync:{}", group);
-        self.cache
-            .set_raw(
-                &cache_key,
-                chrono::Utc::now().to_rfc3339(),
-                Duration::from_secs(86400 * 30),
-            )
-            .await;
-        Ok(())
+        self.provider.record_pipeline_sync_time(group, count).await
     }
 }

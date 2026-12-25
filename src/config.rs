@@ -1,3 +1,4 @@
+use crate::auth::UserRole;
 use std::collections::HashMap;
 use std::env;
 use std::net::{IpAddr, SocketAddr};
@@ -108,7 +109,7 @@ pub struct RoleQuota {
 
 impl RoleQuota {
     /// Parses `role=limit` pairs, e.g. `default=5,editor=10,admin=50`. A missing `default`
-    /// is 5. Anything malformed (no `=`, empty role, non-positive or non-numeric limit) is
+    /// is 5. Anything malformed (no `=`, unknown role, non-positive or non-numeric limit) is
     /// an error: a misconfigured quota must stop startup, not silently change limits.
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut by_role = HashMap::new();
@@ -121,8 +122,11 @@ impl RoleQuota {
                 .trim()
                 .parse()
                 .ok()
-                .filter(|&n| n > 0 && !role.is_empty())
-                .ok_or_else(|| format!("{entry:?}: needs a role and a positive integer limit"))?;
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("{entry:?}: needs a positive integer limit"))?;
+            if role != "default" && UserRole::from_name(&role).is_none() {
+                return Err(format!("{entry:?}: no such role"));
+            }
             by_role.insert(role, n);
         }
         let default = by_role.remove("default").unwrap_or(5);
@@ -138,6 +142,20 @@ impl RoleQuota {
 }
 
 pub type Config = ServerConfig;
+
+/// URL and anon key of the Supabase project, if one is configured. Half of the pair is an error:
+/// ignoring it would silently run on other storage than intended.
+pub fn supabase_pair(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    let set = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+    match (set("SUPABASE_URL"), set("SUPABASE_ANON_KEY")) {
+        (Some(url), Some(key)) => Ok(Some((url, key))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("SUPABASE_URL is set without SUPABASE_ANON_KEY".into()),
+        (None, Some(_)) => Err("SUPABASE_ANON_KEY is set without SUPABASE_URL".into()),
+    }
+}
 
 /// A set-but-unparsable value is an error rather than a silent default: `PORT=80800` must
 /// stop startup, not quietly listen somewhere else.
@@ -218,11 +236,10 @@ pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "<redacted>".to_string();
     };
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let path = tail.split('?').next().unwrap_or("");
-    format!("{scheme}://{host}{path}")
+    // The last '@' of the whole URL, as passwords can contain any character unescaped.
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
+    let host_and_path = rest.split('?').next().unwrap_or("");
+    format!("{scheme}://{host_and_path}")
 }
 
 #[cfg(test)]
@@ -261,6 +278,7 @@ mod tests {
             ("CORS_ALLOWED_ORIGINS", "https://*.example.com"),
             ("CORS_ALLOWED_ORIGINS", "https://a.example/path"),
             ("COMPUTE_JOB_QUOTA_BY_ROLE", "admin=0"),
+            ("COMPUTE_JOB_QUOTA_BY_ROLE", "admn=50"),
         ] {
             assert!(cfg(&[(key, value)]).is_err(), "{key}={value} was accepted");
         }
@@ -316,5 +334,10 @@ mod tests {
             "redis://127.0.0.1:6379"
         );
         assert_eq!(redact_url("garbage"), "<redacted>");
+        // Unescaped separators in the password.
+        assert_eq!(
+            redact_url("redis://default:s3/cr?e@t@cache:6379/0"),
+            "redis://cache:6379/0"
+        );
     }
 }

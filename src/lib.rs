@@ -6,6 +6,7 @@ pub mod handlers;
 pub mod http;
 pub mod models;
 pub mod pagination;
+mod redis_link;
 pub mod repository;
 pub mod services;
 pub mod viewer;
