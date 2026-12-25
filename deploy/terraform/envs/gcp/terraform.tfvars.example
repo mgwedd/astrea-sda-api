@@ -1,0 +1,9 @@
+project  = "REPLACE-project-id"
+region   = "europe-west3"
+hostname = "astrea.example.com"
+
+# Where Terraform and administrators connect from. Leave empty for a private endpoint.
+cluster_endpoint_cidrs = ["192.0.2.10/32"]
+
+bootstrap_admin_email = "admin@example.com"
+image_digest          = "REPLACE with sha256:... after the push"

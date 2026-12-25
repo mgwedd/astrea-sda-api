@@ -1,0 +1,19 @@
+# US regulated workloads. Google Cloud has no separate government region: create an Assured Workloads
+# folder with the control package you need (for example FedRAMP High or IL4), create the project in it,
+# and check that every service used by modules/gcp is in scope of that package. Terraform here neither
+# creates nor verifies the folder.
+project  = "REPLACE-project-id"
+region   = "us-east4"
+hostname = "astrea.example.mil"
+
+# Private Kubernetes endpoint and internal load balancer: run Terraform from a connected network.
+cluster_endpoint_cidrs = []
+cluster_private_cidrs  = ["10.0.0.0/24"]
+internet_facing        = false
+tls_secret_name        = "astrea-tls"
+
+# Set it to your records schedule.
+log_retention_days = 1096
+
+bootstrap_admin_email = "admin@example.mil"
+image_digest          = "REPLACE with sha256:... after the push"
