@@ -268,7 +268,7 @@ fn test_openapi_schema_static_contract() {
         "Tle",
         "CreateSatelliteDto",
         "UpdateSatelliteDto",
-        "OverheadResult",
+        "OverheadResponse",
         "NextVisiblePassResult",
         "GroundTrackResponse",
         "GroundTrackPoint",

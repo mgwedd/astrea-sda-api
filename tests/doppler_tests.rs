@@ -28,7 +28,7 @@ fn test_doppler_shift_calculation_approaching_and_receding() {
     let lat = 34.0522; // Los Angeles
     let lon = -118.2437;
     let alt_km = 0.0;
-    let epoch = Utc.with_ymd_and_hms(2024, 3, 20, 12, 0, 0).unwrap();
+    let epoch = Utc.with_ymd_and_hms(2021, 8, 27, 16, 0, 0).unwrap();
 
     let res = astrodynamics::calculate_doppler_shift(
         &sat,
@@ -76,7 +76,7 @@ fn test_doppler_shift_calculation_approaching_and_receding() {
 fn relativistic_doppler_end_to_end_is_close_to_classical_but_not_equal() {
     let sat = sample_iss_satellite();
     let f0 = 1.0e10;
-    let t = Utc.with_ymd_and_hms(2024, 3, 20, 12, 0, 0).unwrap();
+    let t = Utc.with_ymd_and_hms(2021, 8, 27, 16, 0, 0).unwrap();
     let classic =
         astrodynamics::calculate_doppler_shift(&sat, f0, 34.05, -118.24, 0.0, t, false).unwrap();
     let rel =

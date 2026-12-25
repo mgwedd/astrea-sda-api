@@ -71,10 +71,27 @@ pub struct GroundPositionQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OverheadResponse {
-    pub satellite: Satellite,
-    pub elevation: f64,
+    /// The satellite closest to overhead; null when nothing evaluated is above the horizon
+    pub satellite: Option<Satellite>,
+    /// Elevation above the observer's horizon in degrees; null with `satellite`
+    pub elevation: Option<f64>,
+    /// Catalogue objects that could not be evaluated. One of them may be overhead, so a null
+    /// `satellite` with a non-empty list does not mean the sky is empty.
+    pub skipped: Vec<SkippedObject>,
 }
 
+/// A satellite that a catalogue scan could not evaluate (unusable TLE or failed propagation).
+/// Its absence from the results says nothing about it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedObject {
+    pub satellite_id: Uuid,
+    pub satellite_name: String,
+    pub reason: String,
+}
+
+/// Next rise above an elevation threshold. Geometric line of sight only: neither the satellite's
+/// illumination nor the darkness of the observer's sky is checked.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NextVisiblePassResponse {
@@ -191,7 +208,15 @@ pub struct ConjunctionSearchResponse {
     pub search_duration_hours: i64,
     pub max_distance_km: f64,
     pub conjunctions_found: usize,
+    /// Every local separation minimum within the threshold, closest first
     pub results: Vec<ConjunctionMatch>,
+    /// False when `skipped` or `droppedSamples` is non-empty: absence of a conjunction is then
+    /// not evidence of safety
+    pub is_complete: bool,
+    /// Objects that were not screened at all
+    pub skipped: Vec<SkippedObject>,
+    /// Object-instants on the 60 s screening grid that SGP4 could not produce
+    pub dropped_samples: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -213,6 +238,7 @@ pub struct SatellitePass {
     pub aos_time: DateTime<Utc>,
     pub aos_azimuth_deg: f64,
     pub aos_elevation_deg: f64,
+    /// Time of maximum elevation, which can differ slightly from the time of minimum range
     pub tca_time: DateTime<Utc>,
     pub tca_azimuth_deg: f64,
     pub max_elevation_deg: f64,
@@ -221,7 +247,14 @@ pub struct SatellitePass {
     pub los_azimuth_deg: f64,
     pub los_elevation_deg: f64,
     pub duration_seconds: f64,
+    /// True if the satellite is lit and the observer in nautical twilight or darker at any time in
+    /// the pass (checked at least every 10 s for passes up to 4 h)
     pub is_visible: bool,
+    /// Highest visible instant of the pass
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_visible_time: Option<DateTime<Utc>>,
+    /// Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of
+    /// magnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visual_magnitude: Option<f64>,
 }
@@ -275,6 +308,8 @@ pub struct RelativeMotionResponse {
     pub rpo_regime: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trajectory: Option<Vec<RelativeMotionPoint>>,
+    /// Requested trajectory instants SGP4 could not produce (omitted from `trajectory`)
+    pub dropped_samples: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -298,6 +333,11 @@ pub struct SatelliteStateResponse {
     pub satellite_id: Uuid,
     pub satellite_name: String,
     pub epoch: DateTime<Utc>,
+    /// Epoch of the TLE the state was propagated from
+    pub tle_epoch: DateTime<Utc>,
+    /// Days from the TLE epoch to `epoch` (negative before it). SGP4 error grows quickly with
+    /// this age; propagation beyond 365 days is refused.
+    pub tle_age_days: f64,
     pub position_eci_km: [f64; 3],
     pub velocity_eci_kms: [f64; 3],
     pub position_ecef_km: [f64; 3],
@@ -327,9 +367,12 @@ pub struct SatelliteDecayRiskResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DecayWatchResponse {
     pub scanned_satellites_count: usize,
+    /// All objects at or below the threshold, including those beyond `limit`
     pub decaying_satellites_found: usize,
     pub threshold_perigee_km: f64,
     pub objects: Vec<SatelliteDecayRiskResponse>,
+    /// Objects that could not be assessed
+    pub skipped: Vec<SkippedObject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -358,6 +401,14 @@ pub struct CollisionProbabilityResponse {
     pub sigma_2_m: f64,
     pub miss_angle_deg: f64,
     pub collision_probability: f64,
+    /// True when a smaller covariance would give a higher probability: a low Pc then reflects
+    /// poor tracking rather than a safe miss
+    pub is_diluted: bool,
+    /// Largest Pc over all scalings of the supplied covariance; present when `isDiluted`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_collision_probability: Option<f64>,
+    /// False when the encounter is too slow for the linear relative motion this Pc assumes
+    pub short_encounter_valid: bool,
     pub risk_category: String,
     pub recommendation: String,
 }

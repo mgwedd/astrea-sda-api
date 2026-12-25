@@ -250,7 +250,7 @@ async fn conjunction_search_over_the_cost_limit_is_422_naming_the_limit() {
 #[tokio::test]
 async fn no_pass_and_nothing_overhead_are_200_with_nulls() {
     let api = Api::new("viewer").await;
-    let nothing = json!({"satellite": null, "elevation": null});
+    let nothing = json!({"satellite": null, "elevation": null, "skipped": []});
 
     let uri = format!("/v1/satellites/overhead?lat=0&lon=0&time={EPOCH}");
     assert_eq!(api.get(&uri).await, (StatusCode::OK, nothing.clone()));

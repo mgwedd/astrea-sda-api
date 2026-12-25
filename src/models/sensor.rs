@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::SkippedObject;
+
 /// 2D azimuth-elevation coordinate defining a point on a terrain horizon profile.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +74,7 @@ pub struct ScheduledSensorPass {
     pub aos_time: DateTime<Utc>,
     pub aos_azimuth_deg: f64,
     pub aos_elevation_deg: f64,
+    /// Time of maximum elevation, which can differ slightly from the time of minimum range
     pub tca_time: DateTime<Utc>,
     pub tca_azimuth_deg: f64,
     pub max_elevation_deg: f64,
@@ -79,14 +82,21 @@ pub struct ScheduledSensorPass {
     pub tca_range_rate_kms: f64,
     pub tca_azimuth_rate_deg_s: f64,
     pub tca_elevation_rate_deg_s: f64,
-    /// Peak azimuth rate experienced during the pass in deg/s
+    /// Peak azimuth rate experienced during the pass in deg/s. Unbounded for a pass through the
+    /// exact zenith, which is reported as 1000000.
     pub peak_azimuth_rate_deg_s: f64,
     /// Peak elevation rate experienced during the pass in deg/s
     pub peak_elevation_rate_deg_s: f64,
     /// True if pass rates and elevations stay within sensor mount mechanical limits
     pub is_mount_feasible: bool,
-    /// True if satellite is illuminated and observer is in twilight/darkness
+    /// True if the satellite is lit and the observer in nautical twilight or darker at any time in
+    /// the pass (checked at least every 10 s for passes up to 4 h)
     pub is_optical_visible: bool,
+    /// Highest instant of the pass at which it is optically visible
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_visible_time: Option<DateTime<Utc>>,
+    /// Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of
+    /// magnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visual_magnitude: Option<f64>,
     pub los_time: DateTime<Utc>,
@@ -147,4 +157,6 @@ pub struct SensorScheduleResponse {
     pub total_passes: usize,
     pub passes: Vec<ScheduledSensorPass>,
     pub handovers: Vec<SensorHandover>,
+    /// Satellites that could not be scheduled; they have no entries in `passes`
+    pub skipped: Vec<SkippedObject>,
 }

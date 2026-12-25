@@ -42,7 +42,7 @@ fn local_radius_matches_wgs84_closed_forms() {
 #[test]
 fn footprint_radius_uses_local_radius() {
     for (lat, expected) in [(0.0, 2446.9500), (45.0, 2444.7818), (90.0, 2442.5933)] {
-        let got = calculate_footprint_radius(500.0, lat);
+        let got = calculate_footprint_radius(500.0, lat).unwrap();
         assert!(
             (got - expected).abs() < 1e-3,
             "lat {lat}: {got} vs {expected}"

@@ -106,6 +106,10 @@ fn a04_ground_track_subpoint_matches_skyfield() {
         p.lon
     );
     assert!((p.alt_km - 467.2497).abs() < 1.0, "alt {}", p.alt_km);
+    // Latitude and altitude do not depend on Earth rotation, so they isolate the SGP4 constants:
+    // WGS-84 in place of WGS-72 misses by 6e-5 deg and 3 m here.
+    assert!((p.lat - SUB_LAT).abs() < 5e-6, "lat {} vs {SUB_LAT}", p.lat);
+    assert!((p.alt_km - 467.2497).abs() < 5e-4, "alt {}", p.alt_km);
 }
 
 #[test]
@@ -136,14 +140,14 @@ fn a06_look_angles_observer_due_east_of_subpoint() {
 #[test]
 fn a07_look_angles_pure_geometry_azimuth_convention() {
     // Observer at (0,0) on equator; target 100 km due north, 100 km up. Az must be 0 (north).
-    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 0.0, 100.0]);
+    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 0.0, 100.0]).unwrap();
     assert!(
         ang_diff(la.azimuth, 0.0) < 1e-6,
         "az north expected 0, got {}",
         la.azimuth
     );
     // Target due east: az must be 90.
-    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 100.0, 0.0]);
+    let la = ecf_to_look_angles(0.0, 0.0, 0.0, [6378.137 + 100.0, 100.0, 0.0]).unwrap();
     assert!(
         ang_diff(la.azimuth, 90.0) < 1e-6,
         "az east expected 90, got {}",
@@ -205,11 +209,11 @@ fn a12_observer_sun_elevation_matches_skyfield() {
 #[test]
 fn a13_overhead_never_returns_satellite_below_horizon() {
     // Observer at the antipode of the sub-satellite point: satellite elevation ~ -90 deg.
-    let r = find_overhead_satellite(&[atlas()], -SUB_LAT, SUB_LON - 180.0, 0.0, t0());
+    let r = find_overhead_satellite(&[atlas()], -SUB_LAT, SUB_LON - 180.0, 0.0, t0()).unwrap();
     assert!(
-        r.is_none(),
+        r.satellite.is_none() && r.elevation.is_none() && r.skipped.is_empty(),
         "below-horizon satellite reported overhead: {:?}",
-        r.map(|o| o.elevation)
+        r.elevation
     );
 }
 
@@ -231,7 +235,7 @@ fn a15_conjunction_not_missed_by_coarse_sampling() {
     // epoch + 2 s. Start 30 s before epoch so the 1-minute grid straddles the TCA.
     let start = Utc.with_ymd_and_hms(2021, 8, 27, 11, 59, 30).unwrap();
     let (a, b) = crossing_pair();
-    let res = find_conjunctions(&[a, b], start, 5.0, 1);
+    let res = find_conjunctions(&[a, b], start, 5.0, 1).unwrap();
     assert_eq!(
         res.conjunctions_found, 1,
         "1.58 km miss not reported at 5 km threshold"
@@ -297,7 +301,7 @@ fn a19_footprint_is_instantaneous_and_omitted_when_ring_is_not_simple() {
     .unwrap();
     assert_eq!(
         gt.footprint_radius_km,
-        calculate_footprint_radius(gt.trajectory[0].alt_km, gt.trajectory[0].lat)
+        calculate_footprint_radius(gt.trajectory[0].alt_km, gt.trajectory[0].lat).unwrap()
     );
     assert!(footprint_ring_is_simple(0.0, 0.0, 2000.0));
     assert!(
@@ -317,6 +321,6 @@ fn a20_same_catalogue_object_is_not_a_conjunction() {
     let (a, _) = crossing_pair();
     let mut dup = a.clone();
     dup.id = Uuid::new_v4();
-    let res = find_conjunctions(&[a, dup], t0(), 10.0, 1);
+    let res = find_conjunctions(&[a, dup], t0(), 10.0, 1).unwrap();
     assert_eq!(res.conjunctions_found, 0);
 }

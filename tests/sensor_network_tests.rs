@@ -3,8 +3,7 @@ use astrea_sda_api::{
     models::{HorizonMaskPoint, Satellite, SensorDefinition, Tle},
     repository::SatelliteRepository,
     services::sensor::{
-        calculate_tracking_rates, find_sensor_passes, interpolate_horizon_elevation,
-        schedule_sensor_network,
+        calculate_tracking_rates, find_sensor_passes, schedule_sensor_network, HorizonMask,
     },
 };
 use axum::{body::Body, http::Request};
@@ -13,6 +12,10 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+fn interpolate_horizon_elevation(mask: &[HorizonMaskPoint], azimuth_deg: f64) -> f64 {
+    HorizonMask::new(mask).unwrap().elevation(azimuth_deg)
+}
 
 fn sample_iss() -> Satellite {
     Satellite {
@@ -99,7 +102,7 @@ fn test_analytical_tracking_rates_against_numerical_oracle() {
     let pos_sez = [1200.0, -850.0, 450.0];
     let vel_sez = [-3.5, 4.2, 1.8];
 
-    let rates = calculate_tracking_rates(pos_sez, vel_sez);
+    let rates = calculate_tracking_rates(pos_sez, vel_sez).unwrap();
 
     // Finite difference numerical oracle with small dt
     let dt = 1e-4_f64;
@@ -165,9 +168,9 @@ fn test_zenith_keyhole_handling() {
     let pos_zenith = [1e-9, 1e-9, 600.0];
     let vel_horizontal = [7.5, 0.0, 0.0];
 
-    let rates = calculate_tracking_rates(pos_zenith, vel_horizontal);
+    let rates = calculate_tracking_rates(pos_zenith, vel_horizontal).unwrap();
 
-    // Azimuth rate should be safely handled (0.0 guard) without NaN or panic
+    // Off the exact singularity the rates are huge but finite
     assert!(rates.azimuth_rate_deg_s.is_finite());
     assert!(rates.elevation_rate_deg_s.is_finite());
     assert!(rates.range_rate_kms.is_finite());
@@ -415,6 +418,7 @@ async fn test_api_sensor_endpoints_integration() {
                     }
                 ],
                 "satelliteIds": [sat_id],
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),
@@ -442,6 +446,7 @@ async fn test_api_sensor_endpoints_integration() {
                     "minElevationDeg": 15.0
                 },
                 "satelliteId": sat_id,
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),

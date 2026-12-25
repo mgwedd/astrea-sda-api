@@ -160,7 +160,7 @@ fn test_decay_risk_and_decay_watch() {
     let iss_risk: SatelliteDecayRiskResponse =
         calculate_decay_risk(&iss).expect("ISS decay calculation failed");
     assert!(iss_risk.perigee_altitude_km > 380.0);
-    assert_eq!(iss_risk.decay_status, "Low Risk / Long-Term LEO Decay");
+    assert_eq!(iss_risk.decay_status, "Low (perigee 300-500 km)");
 
     let debris_risk: SatelliteDecayRiskResponse =
         calculate_decay_risk(&debris).expect("Debris decay calculation failed");
@@ -169,7 +169,7 @@ fn test_decay_risk_and_decay_watch() {
     assert!(debris_risk.reentry_risk_score > 80.0);
 
     let catalog = vec![iss, debris];
-    let watch: DecayWatchResponse = scan_decay_watch(&catalog, 300.0, 10);
+    let watch: DecayWatchResponse = scan_decay_watch(&catalog, 300.0, 10).unwrap();
     assert_eq!(watch.decaying_satellites_found, 1);
     assert_eq!(watch.objects[0].satellite_name, "DECAYING DEBRIS");
 }
@@ -178,21 +178,36 @@ fn test_decay_risk_and_decay_watch() {
 fn test_foster_collision_probability() {
     // 50 m miss, isotropic 50 m sigma, 10 m HBR
     let res: CollisionProbabilityResponse =
-        calculate_foster_collision_probability(0.05, 14.5, 10.0, 50.0, 50.0, 0.0);
+        calculate_foster_collision_probability(0.05, 14.5, 10.0, 50.0, 50.0, 0.0).unwrap();
     assert_eq!(res.hard_body_radius_m, 10.0);
     assert_eq!((res.sigma_1_m, res.sigma_2_m), (50.0, 50.0));
     assert_eq!(res.risk_category, "Critical (Pc >= 1e-4)");
 
     // Far miss: 10 km -> negligible
-    let far = calculate_foster_collision_probability(10.0, 10.0, 10.0, 50.0, 50.0, 0.0);
+    let far = calculate_foster_collision_probability(10.0, 10.0, 10.0, 50.0, 50.0, 0.0).unwrap();
     assert!(far.collision_probability < 1e-10);
     assert_eq!(far.risk_category, "Negligible (Pc < 1e-7)");
+}
+
+// The score must never drop as perigee drops, nor jump at a regime boundary (it used to step from
+// 95 up to 100 on climbing through 150 km), and no status may claim a lifetime.
+#[test]
+fn decay_score_is_continuous_and_monotonic() {
+    use astrea_sda_api::services::astrodynamics::decay_risk_score;
+    let mut prev = decay_risk_score(0.0);
+    assert_eq!(prev, 100.0);
+    for i in 1..=7000 {
+        let s = decay_risk_score(f64::from(i) * 0.1);
+        assert!(s <= prev && prev - s < 0.05, "{i}: {prev} -> {s}");
+        prev = s;
+    }
+    assert_eq!(prev, 0.0);
 }
 
 // Oracle: isotropic direct hit has the exact closed form 1 - exp(-R^2 / 2 sigma^2).
 #[test]
 fn foster_pc_isotropic_direct_hit_matches_closed_form() {
-    let r = calculate_foster_collision_probability(0.0, 7.0, 10.0, 50.0, 50.0, 0.0);
+    let r = calculate_foster_collision_probability(0.0, 7.0, 10.0, 50.0, 50.0, 0.0).unwrap();
     let exact = 1.0 - (-(10.0f64 * 10.0) / (2.0 * 50.0 * 50.0)).exp();
     assert!((r.collision_probability - exact).abs() < 1e-9 * exact.max(1.0));
 }
@@ -206,6 +221,7 @@ fn foster_pc_anisotropic_matches_constant_density_form() {
     let expected =
         r * r / (2.0 * s1 * s2) * (-0.5 * (m1 * m1 / (s1 * s1) + m2 * m2 / (s2 * s2))).exp();
     let got = calculate_foster_collision_probability(d / 1000.0, 7.0, r, s1, s2, 35.0)
+        .unwrap()
         .collision_probability;
     assert!(
         ((got - expected) / expected).abs() < 5e-3,
@@ -216,9 +232,10 @@ fn foster_pc_anisotropic_matches_constant_density_form() {
 // Circularizing the covariance must change the answer materially for anisotropic input.
 #[test]
 fn foster_pc_is_not_circularized() {
-    let aniso = calculate_foster_collision_probability(0.2, 7.0, 10.0, 500.0, 20.0, 90.0);
+    let aniso = calculate_foster_collision_probability(0.2, 7.0, 10.0, 500.0, 20.0, 90.0).unwrap();
     let sigma_iso = ((500.0f64 * 500.0 + 20.0 * 20.0) / 2.0).sqrt();
-    let iso = calculate_foster_collision_probability(0.2, 7.0, 10.0, sigma_iso, sigma_iso, 90.0);
+    let iso =
+        calculate_foster_collision_probability(0.2, 7.0, 10.0, sigma_iso, sigma_iso, 90.0).unwrap();
     let ratio = aniso.collision_probability / iso.collision_probability;
     assert!(ratio > 2.0 || ratio < 0.5, "ratio {ratio}");
 }

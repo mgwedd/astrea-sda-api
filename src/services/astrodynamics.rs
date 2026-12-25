@@ -8,13 +8,14 @@ use crate::models::{
     ModifiedEquinoctialElements, NextVisiblePassResponse, ObserverTwilightState, OverheadResponse,
     PassScheduleResponse, RelativeMotionPoint, RelativeMotionResponse, Satellite,
     SatelliteDecayRiskResponse, SatellitePass, SatelliteStateResponse, SatelliteSummary,
-    TransitMatch, TransitPredictionResponse, TransitTarget,
+    SkippedObject, TransitMatch, TransitPredictionResponse, TransitTarget,
 };
 use crate::services::czml;
-use crate::services::ephemeris::{Ephemeris, Samples};
+use crate::services::ephemeris::{offset_secs, offset_time, Ephemeris, Samples};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use sgp4::Elements;
+use std::cell::{Cell, RefCell};
 use tokio_util::sync::CancellationToken;
 
 pub struct LookAngles {
@@ -110,13 +111,14 @@ pub fn eci_to_ecf(eci: [f64; 3], lst_rad: f64) -> [f64; 3] {
     [x, y, z]
 }
 
-/// Calculates Topocentric Horizon look angles (Azimuth, Elevation, Slant Range)
+/// Calculates Topocentric Horizon look angles (Azimuth, Elevation, Slant Range).
+/// Errors when the range is zero or not finite: no direction is defined.
 pub fn ecf_to_look_angles(
     lat_deg: f64,
     lon_deg: f64,
     alt_km: f64,
     sat_ecf: [f64; 3],
-) -> LookAngles {
+) -> Result<LookAngles, AppError> {
     let lat_rad = lat_deg.to_radians();
     let lon_rad = lon_deg.to_radians();
 
@@ -143,18 +145,23 @@ pub fn ecf_to_look_angles(
         + lat_rad.sin() * rz;
 
     let range_km = (rx * rx + ry * ry + rz * rz).sqrt();
-    let elevation = (top_u / range_km).asin().to_degrees();
+    if !range_km.is_finite() || range_km < 1e-6 {
+        return Err(AppError::BadRequest(format!(
+            "look angles are undefined at a range of {range_km} km from the observer"
+        )));
+    }
+    let elevation = (top_u / range_km).clamp(-1.0, 1.0).asin().to_degrees();
 
     let mut azimuth = top_e.atan2(-top_s).to_degrees();
     if azimuth < 0.0 {
         azimuth += 360.0;
     }
 
-    LookAngles {
+    Ok(LookAngles {
         azimuth,
         elevation,
         range_km,
-    }
+    })
 }
 
 /// SGP4 propagation helper returning LookAngles at a specific timestamp
@@ -180,7 +187,7 @@ pub fn calculate_look_angles_from_ephemeris(
     let prediction = ephem.propagate(time)?;
     let lst = calculate_local_sidereal_time(time, 0.0);
     let sat_ecf = eci_to_ecf(prediction.position, lst);
-    Ok(ecf_to_look_angles(lat, lon, alt / 1000.0, sat_ecf))
+    ecf_to_look_angles(lat, lon, alt / 1000.0, sat_ecf)
 }
 
 /// SGP4 TEME position (km) at a timestamp
@@ -250,27 +257,47 @@ pub fn observer_position_eci(
     ]
 }
 
-/// Multi-threaded batch evaluation of all satellites using **Rayon** (`par_iter()`)
+/// Highest satellite above the observer's horizon at `time`, evaluated in parallel.
+///
+/// Objects that could not be evaluated are listed in `skipped`. Errors with the first failure when
+/// no object could be evaluated, and with `NotFound` when none of the evaluated ones is up.
 pub fn find_overhead_satellite(
     satellites: &[Satellite],
     lat: f64,
     lon: f64,
     alt: f64,
     time: DateTime<Utc>,
-) -> Option<OverheadResponse> {
-    satellites
+) -> Result<OverheadResponse, AppError> {
+    let elevations: Vec<Result<f64, AppError>> = satellites
         .par_iter()
-        .filter_map(|sat| {
-            calculate_look_angles(sat, lat, lon, alt, time)
-                .ok()
-                .map(|look| (sat, look.elevation))
-                .filter(|(_, elevation)| *elevation > 0.0)
-        })
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(sat, elevation)| OverheadResponse {
-            satellite: sat.clone(),
-            elevation,
-        })
+        .map(|sat| calculate_look_angles(sat, lat, lon, alt, time).map(|look| look.elevation))
+        .collect();
+
+    let mut best: Option<(&Satellite, f64)> = None;
+    let mut skipped_objects = Vec::new();
+    let mut first_error = None;
+    for (sat, elevation) in satellites.iter().zip(elevations) {
+        match elevation {
+            Ok(e) if e > best.map_or(0.0, |b| b.1) => best = Some((sat, e)),
+            Ok(_) => {}
+            Err(e) => {
+                skipped_objects.push(skipped(sat, &e));
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    // Nothing could be evaluated: that is a failure, not an empty sky.
+    if let Some(e) = first_error {
+        if skipped_objects.len() == satellites.len() {
+            return Err(e);
+        }
+    }
+    let (satellite, elevation) = best.map(|(sat, e)| (sat.clone(), e)).unzip();
+    Ok(OverheadResponse {
+        satellite,
+        elevation,
+        skipped: skipped_objects,
+    })
 }
 
 /// Predicts the next pass of a satellite above an elevation threshold.
@@ -294,6 +321,11 @@ pub fn find_next_visible_pass(
     };
     let at =
         |t0: DateTime<Utc>, secs: f64| t0 + chrono::Duration::milliseconds((secs * 1000.0) as i64);
+
+    // One step past the search end is evaluated, so check that it is representable.
+    let search = chrono::Duration::try_minutes(search_duration_minutes.saturating_add(1))
+        .ok_or_else(|| AppError::BadRequest("search duration is too long".to_string()))?;
+    offset_time(start_time, search)?;
 
     let step = 60.0;
     let mut prev_t = start_time;
@@ -421,21 +453,29 @@ pub fn local_earth_radius_km(lat_deg: f64) -> f64 {
 /// Perigee and apogee altitudes (km) above the WGS-84 ellipsoid for mean/osculating elements.
 /// The apsides lie at geocentric latitudes +/- asin(sin i sin w), which share one ellipsoid radius.
 pub fn apsis_altitudes_km(a_km: f64, ecc: f64, inc_deg: f64, argp_deg: f64) -> (f64, f64) {
-    let phi_gc = (inc_deg.to_radians().sin() * argp_deg.to_radians().sin()).asin();
+    let phi_gc = (inc_deg.to_radians().sin() * argp_deg.to_radians().sin())
+        .clamp(-1.0, 1.0)
+        .asin();
     let re = earth_radius_at_geocentric_lat_km(phi_gc);
     (a_km * (1.0 - ecc) - re, a_km * (1.0 + ecc) - re)
 }
 
 /// Computes the sub-satellite footprint coverage circle radius on Earth in km,
-/// using the local geocentric radius at the sub-satellite geodetic latitude
-pub fn calculate_footprint_radius(alt_km: f64, lat_deg: f64) -> f64 {
+/// using the local geocentric radius at the sub-satellite geodetic latitude.
+/// Errors for a non-finite altitude or one below the ellipsoid, which has no footprint.
+pub fn calculate_footprint_radius(alt_km: f64, lat_deg: f64) -> Result<f64, AppError> {
     let re = local_earth_radius_km(lat_deg);
-    let safe_alt = alt_km.max(0.0);
-    let cos_val = (re / (re + safe_alt)).clamp(-1.0, 1.0);
-    re * cos_val.acos()
+    // NaN fails both comparisons
+    if !(alt_km >= 0.0 && re > 0.0) || alt_km.is_infinite() {
+        return Err(AppError::Sgp4Error(format!(
+            "no footprint for altitude {alt_km} km at latitude {lat_deg}"
+        )));
+    }
+    Ok(re * (re / (re + alt_km)).acos())
 }
 
-/// Calculates 36 boundary ring coordinates forming a sub-satellite ground footprint circle on Earth
+/// Closed ring of 37 points (36 distinct, 10 degrees apart) forming a sub-satellite ground
+/// footprint circle on Earth, counter-clockwise as RFC 7946 requires of an exterior ring
 pub fn generate_footprint_polygon_coords(
     lat_deg: f64,
     lon_deg: f64,
@@ -447,9 +487,11 @@ pub fn generate_footprint_polygon_coords(
 
     let mut ring = Vec::with_capacity(37);
     for step in 0..=36 {
-        let azimuth = (step as f64 * 10.0).to_radians();
-        let lat_rad =
-            (lat0.sin() * ang_dist.cos() + lat0.cos() * ang_dist.sin() * azimuth.cos()).asin();
+        // Decreasing azimuth: north, west, south, east
+        let azimuth = (-(step as f64) * 10.0).to_radians();
+        let lat_rad = (lat0.sin() * ang_dist.cos() + lat0.cos() * ang_dist.sin() * azimuth.cos())
+            .clamp(-1.0, 1.0)
+            .asin();
         let dlon = (azimuth.sin() * ang_dist.sin() * lat0.cos())
             .atan2(ang_dist.cos() - lat0.sin() * lat_rad.sin());
         let mut lon = (lon0 + dlon).to_degrees();
@@ -535,11 +577,12 @@ pub fn generate_ground_track(
 ) -> Result<GroundTrackResponse, AppError> {
     let eph = Ephemeris::from_satellite(satellite)?;
     let mean_motion_revs_day = eph.mean_motion_revs_day;
-    let orbital_period_minutes = if mean_motion_revs_day > 0.0 {
-        1440.0 / mean_motion_revs_day
-    } else {
-        90.0
-    };
+    if !(mean_motion_revs_day > 0.0 && mean_motion_revs_day.is_finite()) {
+        return Err(AppError::Sgp4Error(format!(
+            "no orbital period for a mean motion of {mean_motion_revs_day} rev/day"
+        )));
+    }
+    let orbital_period_minutes = 1440.0 / mean_motion_revs_day;
 
     if include_czml {
         czml::check_step(step_seconds)?;
@@ -548,19 +591,21 @@ pub fn generate_ground_track(
         points: trajectory,
         dropped: dropped_samples,
     } = eph.range(start_time, duration_minutes * 60, step_seconds, cancel)?;
+    // RFC 7946: the third coordinate is height in metres above the WGS-84 ellipsoid
     let geojson_coords: Vec<[f64; 3]> = if include_geojson {
         trajectory
             .iter()
-            .map(|p| [p.lon, p.lat, p.alt_km])
+            .map(|p| [p.lon, p.lat, p.alt_km * 1000.0])
             .collect()
     } else {
         Vec::new()
     };
 
     // Footprint is instantaneous: evaluated at the first trajectory point.
-    let footprint_radius_km = trajectory
+    let first_pt = trajectory
         .first()
-        .map_or(0.0, |p| calculate_footprint_radius(p.alt_km, p.lat));
+        .ok_or_else(|| AppError::Sgp4Error("no trajectory point could be computed".to_string()))?;
+    let footprint_radius_km = calculate_footprint_radius(first_pt.alt_km, first_pt.lat)?;
 
     let (geojson, footprint_polygon) = if include_geojson {
         let geometry = build_anti_meridian_geojson_geometry(&geojson_coords);
@@ -575,29 +620,30 @@ pub fn generate_ground_track(
             }),
         };
 
-        let footprint_poly = if let Some(first_pt) = trajectory
-            .first()
-            .filter(|p| footprint_ring_is_simple(p.lat, p.lon, footprint_radius_km))
-        {
-            let poly_ring =
-                generate_footprint_polygon_coords(first_pt.lat, first_pt.lon, footprint_radius_km);
-            Some(GeoJsonFeature {
-                r#type: "Feature".to_string(),
-                geometry: GeoJsonGeometry {
-                    r#type: "Polygon".to_string(),
-                    coordinates: serde_json::json!(poly_ring),
-                },
-                properties: serde_json::json!({
-                    "satelliteId": satellite.id,
-                    "satelliteName": satellite.name,
-                    "footprintRadiusKm": footprint_radius_km,
-                    "centerLat": first_pt.lat,
-                    "centerLon": first_pt.lon,
-                }),
-            })
-        } else {
-            None
-        };
+        let footprint_poly =
+            if footprint_ring_is_simple(first_pt.lat, first_pt.lon, footprint_radius_km) {
+                let poly_ring = generate_footprint_polygon_coords(
+                    first_pt.lat,
+                    first_pt.lon,
+                    footprint_radius_km,
+                );
+                Some(GeoJsonFeature {
+                    r#type: "Feature".to_string(),
+                    geometry: GeoJsonGeometry {
+                        r#type: "Polygon".to_string(),
+                        coordinates: serde_json::json!(poly_ring),
+                    },
+                    properties: serde_json::json!({
+                        "satelliteId": satellite.id,
+                        "satelliteName": satellite.name,
+                        "footprintRadiusKm": footprint_radius_km,
+                        "centerLat": first_pt.lat,
+                        "centerLon": first_pt.lon,
+                    }),
+                })
+            } else {
+                None
+            };
 
         (Some(feature), footprint_poly)
     } else {
@@ -657,40 +703,73 @@ pub fn calculate_sun_position_eci(time: DateTime<Utc>) -> [f64; 3] {
 }
 
 /// Determines solar lighting state (Umbra, Penumbra, FullSunlight) of a position in ECI at given time.
-pub fn get_satellite_lighting_state(sat_eci: [f64; 3], time: DateTime<Utc>) -> LightingState {
+/// Errors for a position that is not finite or is inside the Earth.
+pub fn get_satellite_lighting_state(
+    sat_eci: [f64; 3],
+    time: DateTime<Utc>,
+) -> Result<LightingState, AppError> {
     let sun_eci = calculate_sun_position_eci(time);
     let rs_km = 696_340.0;
 
-    let r_sat_mag =
-        (sat_eci[0] * sat_eci[0] + sat_eci[1] * sat_eci[1] + sat_eci[2] * sat_eci[2]).sqrt();
-    if r_sat_mag < 1.0 {
-        return LightingState::Umbra;
-    }
+    let r_sat_mag = dot(sat_eci, sat_eci).sqrt();
     // Oblate Earth: local radius at the satellite's geocentric latitude
-    let re_km = earth_radius_at_geocentric_lat_km((sat_eci[2] / r_sat_mag).asin());
-    let d_vec = [
-        sun_eci[0] - sat_eci[0],
-        sun_eci[1] - sat_eci[1],
-        sun_eci[2] - sat_eci[2],
-    ];
-    let d_mag = (d_vec[0] * d_vec[0] + d_vec[1] * d_vec[1] + d_vec[2] * d_vec[2]).sqrt();
-    if d_mag < 1.0 {
-        return LightingState::FullSunlight;
+    let re_km = earth_radius_at_geocentric_lat_km(sat_eci[2].atan2(sat_eci[0].hypot(sat_eci[1])));
+    // A metre of slack for frame round trips of a position on the surface
+    if !r_sat_mag.is_finite() || r_sat_mag < re_km - 1e-3 {
+        return Err(AppError::Sgp4Error(format!(
+            "no lighting state for a position {r_sat_mag} km from the Earth's centre"
+        )));
     }
+    let d_vec = sub(sun_eci, sat_eci);
+    let d_mag = dot(d_vec, d_vec).sqrt();
 
-    let theta_e = (re_km / r_sat_mag).asin();
-    let theta_s = (rs_km / d_mag).asin();
+    let theta_e = (re_km / r_sat_mag).min(1.0).asin();
+    let theta_s = (rs_km / d_mag).min(1.0).asin();
+    let theta = (-dot(sat_eci, d_vec) / (r_sat_mag * d_mag))
+        .clamp(-1.0, 1.0)
+        .acos();
 
-    let dot_prod = (-sat_eci[0] * d_vec[0] - sat_eci[1] * d_vec[1] - sat_eci[2] * d_vec[2])
-        / (r_sat_mag * d_mag);
-    let theta = dot_prod.clamp(-1.0, 1.0).acos();
-
-    if theta < theta_e - theta_s {
+    Ok(if theta < theta_e - theta_s {
         LightingState::Umbra
-    } else if (theta_e - theta_s).abs() <= theta && theta < theta_e + theta_s {
+    } else if theta < theta_e + theta_s {
         LightingState::Penumbra
     } else {
         LightingState::FullSunlight
+    })
+}
+
+/// Optical geometry of a satellite and an observer at one instant.
+struct OpticalState {
+    lighting: LightingState,
+    sun_elevation_deg: f64,
+    look: LookAngles,
+    sat_eci: [f64; 3],
+}
+
+impl OpticalState {
+    fn at(
+        ephem: &Ephemeris,
+        lat: f64,
+        lon: f64,
+        alt_km: f64,
+        time: DateTime<Utc>,
+    ) -> Result<Self, AppError> {
+        let sat_eci = ephem.propagate(time)?.position;
+        let gmst = calculate_local_sidereal_time(time, 0.0);
+        let sun_ecf = eci_to_ecf(calculate_sun_position_eci(time), gmst);
+        Ok(Self {
+            lighting: get_satellite_lighting_state(sat_eci, time)?,
+            sun_elevation_deg: ecf_to_look_angles(lat, lon, alt_km, sun_ecf)?.elevation,
+            look: ecf_to_look_angles(lat, lon, alt_km, eci_to_ecf(sat_eci, gmst))?,
+            sat_eci,
+        })
+    }
+
+    /// Lit satellite above the horizon of an observer in nautical twilight or darker.
+    fn is_observable(&self) -> bool {
+        self.lighting != LightingState::Umbra
+            && self.sun_elevation_deg <= -6.0
+            && self.look.elevation > 0.0
     }
 }
 
@@ -703,16 +782,9 @@ pub fn calculate_illumination(
     time: DateTime<Utc>,
 ) -> Result<IlluminationResponse, AppError> {
     let ephem = Ephemeris::from_satellite(satellite)?;
-    let prediction = ephem.propagate(time)?;
-
-    let sat_eci = prediction.position;
-    let sun_eci = calculate_sun_position_eci(time);
-    let lighting_state = get_satellite_lighting_state(sat_eci, time);
-
-    let gmst = calculate_local_sidereal_time(time, 0.0);
-    let sun_ecf = eci_to_ecf(sun_eci, gmst);
-    let sun_look = ecf_to_look_angles(lat, lon, alt / 1000.0, sun_ecf);
-    let observer_sun_elevation_deg = sun_look.elevation;
+    let state = OpticalState::at(&ephem, lat, lon, alt / 1000.0, time)?;
+    let is_visibly_observable = state.is_observable();
+    let observer_sun_elevation_deg = state.sun_elevation_deg;
 
     let observer_twilight_state = if observer_sun_elevation_deg > 0.0 {
         ObserverTwilightState::Daylight
@@ -726,20 +798,182 @@ pub fn calculate_illumination(
         ObserverTwilightState::Night
     };
 
-    let sat_ecf = eci_to_ecf(sat_eci, gmst);
-    let obs_look = ecf_to_look_angles(lat, lon, alt / 1000.0, sat_ecf);
-
-    let is_visibly_observable = lighting_state != LightingState::Umbra
-        && observer_sun_elevation_deg <= -6.0
-        && obs_look.elevation > 0.0;
     Ok(IlluminationResponse {
         satellite_id: satellite.id,
         satellite_name: satellite.name.clone(),
-        lighting_state,
+        lighting_state: state.lighting,
         observer_twilight_state,
         observer_sun_elevation_deg,
         is_visibly_observable,
     })
+}
+
+/// Highest instant of the pass `[aos, los]` at which the satellite is optically observable, with
+/// its visual magnitude there. The peak is tried first, then a grid of at most 10 s (coarser only
+/// for passes over 4 h). `None` when no sampled instant is observable.
+pub(crate) fn best_visible_instant(
+    ephem: &Ephemeris,
+    lat: f64,
+    lon: f64,
+    alt_km: f64,
+    aos: DateTime<Utc>,
+    peak: DateTime<Utc>,
+    los: DateTime<Utc>,
+) -> Result<Option<(DateTime<Utc>, f64)>, AppError> {
+    let span_ms = (los - aos).num_milliseconds().max(0);
+    let steps = (span_ms as u64).div_ceil(10_000).clamp(1, 1440) as i64;
+    let grid = (0..=steps).map(|i| aos + chrono::Duration::milliseconds(span_ms * i / steps));
+
+    let mut best: Option<(DateTime<Utc>, OpticalState)> = None;
+    for t in std::iter::once(peak).chain(grid) {
+        let state = OpticalState::at(ephem, lat, lon, alt_km, t)?;
+        if state.is_observable()
+            && best
+                .as_ref()
+                .is_none_or(|(_, b)| state.look.elevation > b.look.elevation)
+        {
+            best = Some((t, state));
+            if t == peak {
+                break;
+            }
+        }
+    }
+    Ok(best.map(|(t, state)| {
+        let gamma = phase_angle_rad(
+            state.sat_eci,
+            observer_position_eci(lat, lon, alt_km, t),
+            calculate_sun_position_eci(t),
+        );
+        (t, visual_magnitude(state.look.range_km, gamma))
+    }))
+}
+
+/// Start and end of a contact interval.
+type Window = (DateTime<Utc>, DateTime<Utc>);
+
+/// Spacing of the grid on which contact windows are searched.
+const WINDOW_STEP_MIN: i64 = 1;
+
+/// Instant in `[lo, hi]` that maximises `f`, by golden-section search to 10 ms. Assumes a single
+/// maximum in the interval.
+pub(crate) fn refine_max(
+    f: impl Fn(DateTime<Utc>) -> Result<f64, AppError>,
+    mut lo: DateTime<Utc>,
+    mut hi: DateTime<Utc>,
+) -> Result<DateTime<Utc>, AppError> {
+    while (hi - lo).num_milliseconds() > 10 {
+        let span_ms = (hi - lo).num_milliseconds() as f64;
+        let d = chrono::Duration::milliseconds((0.618_033_988_75 * span_ms) as i64);
+        let (m1, m2) = (hi - d, lo + d);
+        if f(m1)? > f(m2)? {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    Ok(lo + (hi - lo) / 2)
+}
+
+/// Instant in `[lo, hi]` that maximises `f`: best of a grid of `step`, then `refine_max` around it.
+pub(crate) fn grid_max(
+    f: impl Fn(DateTime<Utc>) -> Result<f64, AppError>,
+    lo: DateTime<Utc>,
+    hi: DateTime<Utc>,
+    step: chrono::Duration,
+) -> Result<DateTime<Utc>, AppError> {
+    let mut best = (lo, f(lo)?);
+    let mut t = lo;
+    while t < hi {
+        t = (t + step).min(hi);
+        let v = f(t)?;
+        if v > best.1 {
+            best = (t, v);
+        }
+    }
+    refine_max(f, (best.0 - step).max(lo), (best.0 + step).min(hi))
+}
+
+/// Intervals of `[start, start + minutes]` in which `margin >= 0`, edges bisected to 100 ms.
+///
+/// `margin` is evaluated every minute. Where a negative sample is a local maximum the peak between
+/// its neighbours is refined, so a window shorter than the grid is found as long as the margin has
+/// one maximum there. A gap shorter than the grid inside a window is not detected.
+pub(crate) fn find_windows(
+    margin: impl Fn(DateTime<Utc>) -> Result<f64, AppError>,
+    start: DateTime<Utc>,
+    minutes: i64,
+    cancel: &CancellationToken,
+) -> Result<Vec<Window>, AppError> {
+    let end = offset_time(start, chrono::Duration::minutes(minutes))?;
+    let margin = |t| {
+        margin(t).and_then(|m| {
+            if m.is_finite() {
+                Ok(m)
+            } else {
+                Err(AppError::BadRequest(
+                    "observer location and limits must be finite numbers".to_string(),
+                ))
+            }
+        })
+    };
+    let at = |k: usize| start + chrono::Duration::minutes(k as i64 * WINDOW_STEP_MIN);
+    // Edge between an instant outside the window and one inside; returns the inside end
+    let edge = |mut outside: DateTime<Utc>, mut inside: DateTime<Utc>| {
+        while (inside - outside).num_milliseconds().abs() > 100 {
+            let mid = outside + (inside - outside) / 2;
+            if margin(mid)? >= 0.0 {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        Ok::<_, AppError>(inside)
+    };
+
+    let last = (minutes / WINDOW_STEP_MIN) as usize;
+    let mut m = Vec::with_capacity(last + 1);
+    for k in 0..=last {
+        if cancel.is_cancelled() {
+            return Err(crate::services::ephemeris::cancelled());
+        }
+        m.push(margin(at(k))?);
+    }
+
+    let mut windows = Vec::new();
+    let mut k = 0;
+    while k <= last {
+        if m[k] >= 0.0 {
+            let first = k;
+            while k < last && m[k + 1] >= 0.0 {
+                k += 1;
+            }
+            let from = if first == 0 {
+                start
+            } else {
+                edge(at(first - 1), at(first))?
+            };
+            let to = if k == last {
+                end
+            } else {
+                edge(at(k + 1), at(k))?
+            };
+            if to > from {
+                windows.push((from, to));
+            }
+        } else {
+            let rises = k == 0 || (m[k - 1] < 0.0 && m[k - 1] <= m[k]);
+            let falls = k == last || (m[k + 1] < 0.0 && m[k + 1] < m[k]);
+            if rises && falls {
+                let (lo, hi) = (at(k.saturating_sub(1)), at((k + 1).min(last)));
+                let peak = refine_max(margin, lo, hi)?;
+                if margin(peak)? >= 0.0 {
+                    windows.push((edge(lo, peak)?, edge(hi, peak)?));
+                }
+            }
+        }
+        k += 1;
+    }
+    Ok(windows)
 }
 
 /// Foster 2D collision probability for a Gaussian encounter-plane covariance given by its
@@ -747,33 +981,103 @@ pub fn calculate_illumination(
 /// spec 10.5 (substitution u1 = R sin(t) removes the endpoint singularity; Simpson in t).
 /// All lengths in metres; (m1, m2) is the miss vector in the principal-axis frame.
 pub fn foster_pc_principal_axes(r_hbr: f64, sigma_1: f64, sigma_2: f64, m1: f64, m2: f64) -> f64 {
-    const STEPS: usize = 20_000; // even
+    foster_pc_with_steps(r_hbr, sigma_1, sigma_2, m1, m2, 1000)
+}
+
+/// `foster_pc_principal_axes` with `steps` (even) Simpson panels between breakpoints. The
+/// breakpoints follow the integrand's own length scales, so a covariance much thinner than the
+/// disk is resolved instead of falling between fixed nodes.
+fn foster_pc_with_steps(r: f64, sigma_1: f64, sigma_2: f64, m1: f64, m2: f64, steps: usize) -> f64 {
     let s2 = sigma_2 * std::f64::consts::SQRT_2;
     let m2 = m2.abs();
     let integrand = |t: f64| {
         let (sin_t, cos_t) = t.sin_cos();
-        let u1 = r_hbr * sin_t;
-        let w = r_hbr * cos_t;
+        let u1 = r * sin_t;
+        let w = r * cos_t;
         let g = (-(u1 - m1).powi(2) / (2.0 * sigma_1 * sigma_1)).exp()
             / (sigma_1 * (2.0 * std::f64::consts::PI).sqrt());
         // 0.5 [erf((w - m2)/s2) - erf((-w - m2)/s2)], rewritten with erfc to avoid cancellation
         let band = 0.5 * (libm::erfc((m2 - w) / s2) - libm::erfc((m2 + w) / s2));
-        g * band * r_hbr * cos_t
+        g * band * r * cos_t
     };
-    let (lo, hi) = (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-    let h = (hi - lo) / STEPS as f64;
-    let mut sum = integrand(lo) + integrand(hi);
-    for k in 1..STEPS {
-        let w = if k % 2 == 1 { 4.0 } else { 2.0 };
-        sum += w * integrand(lo + k as f64 * h);
+
+    // Along axis 1 the density is negligible 10 sigma from its largest value on the disk.
+    let centre = m1.clamp(-r, r);
+    let (lo, hi) = (
+        (centre - 10.0 * sigma_1).max(-r),
+        (centre + 10.0 * sigma_1).min(r),
+    );
+    let mut cuts = vec![lo, centre, hi];
+    // Along axis 2 the band switches on where the chord half-width w passes |m2|.
+    for k in [-8.0, 0.0, 8.0] {
+        let w = m2 + k * sigma_2;
+        if w > 0.0 && w < r {
+            let u = (r * r - w * w).sqrt();
+            cuts.extend([-u, u]);
+        }
     }
-    (sum * h / 3.0).clamp(0.0, 1.0)
+    cuts.retain(|u| (lo..=hi).contains(u));
+    cuts.sort_by(f64::total_cmp);
+
+    let total: f64 = cuts
+        .windows(2)
+        .map(|c| {
+            let (a, b) = ((c[0] / r).asin(), (c[1] / r).asin());
+            let h = (b - a) / steps as f64;
+            let inner: f64 = (1..steps)
+                .map(|k| if k % 2 == 1 { 4.0 } else { 2.0 } * integrand(a + k as f64 * h))
+                .sum();
+            (integrand(a) + integrand(b) + inner) * h / 3.0
+        })
+        .sum();
+    total.min(1.0)
 }
+
+/// Largest Pc over every scaling k of the covariance (sigma -> k sigma), with the k that gives it
+/// (spec 10.6). A miss inside the hard-body disk tends to certain collision as k -> 0.
+fn max_pc_over_covariance_scale(
+    r: f64,
+    sigma_1: f64,
+    sigma_2: f64,
+    m1: f64,
+    m2: f64,
+) -> (f64, f64) {
+    if m1.hypot(m2) <= r {
+        return (0.0, 1.0);
+    }
+    let pc = |ln_k: f64, steps| {
+        let k = ln_k.exp();
+        foster_pc_with_steps(r, k * sigma_1, k * sigma_2, m1, m2, steps)
+    };
+    // Constant-density optimum k^2 = (m1^2/s1^2 + m2^2/s2^2)/2; a finite disk only shifts it.
+    let k0 = ((m1 / sigma_1).hypot(m2 / sigma_2) / std::f64::consts::SQRT_2).ln();
+    const GRID: f64 = 0.25;
+    let best = (-32..=32)
+        .map(|i| k0 + f64::from(i) * GRID)
+        .max_by(|a, b| pc(*a, 64).total_cmp(&pc(*b, 64)))
+        .unwrap_or(k0);
+    let (mut lo, mut hi) = (best - GRID, best + GRID);
+    while hi - lo > 1e-4 {
+        let third = (hi - lo) / 3.0;
+        if pc(lo + third, 64) < pc(hi - third, 64) {
+            lo += third;
+        } else {
+            hi -= third;
+        }
+    }
+    let ln_k = (lo + hi) / 2.0;
+    (ln_k.exp(), pc(ln_k, 1000))
+}
+
+/// Longest half-crossing time 3 sigma_max / v_rel (s) for which relative motion counts as linear.
+/// Differential gravity bends the path by about 1.5 (n t)^2 of the separation, 1 % at 75 s in LEO.
+const MAX_LINEAR_ENCOUNTER_S: f64 = 75.0;
 
 /// Computes Foster 2D encounter-plane collision probability (Pc) from principal-axis
 /// 1-sigma uncertainties (sigma_1_m, sigma_2_m) of the combined encounter-plane covariance.
 /// `miss_angle_deg` is the angle of the miss vector from the sigma_1 axis.
-/// The covariance is never circularized (spec 10.5).
+/// The covariance is never circularized (spec 10.5). Inputs that are non-finite, or not positive
+/// where they must be, are errors; a diluted or slow encounter is never labelled as safe.
 pub fn calculate_foster_collision_probability(
     miss_distance_km: f64,
     relative_velocity_kms: f64,
@@ -781,22 +1085,60 @@ pub fn calculate_foster_collision_probability(
     sigma_1_m: f64,
     sigma_2_m: f64,
     miss_angle_deg: f64,
-) -> CollisionProbabilityResponse {
-    let d_m = (miss_distance_km * 1000.0).max(0.0);
-    let r_hbr = hard_body_radius_m.max(0.1);
+) -> Result<CollisionProbabilityResponse, AppError> {
+    if !(miss_distance_km.is_finite() && miss_distance_km >= 0.0) {
+        return Err(AppError::BadRequest(
+            "miss distance must be a finite number >= 0".into(),
+        ));
+    }
+    if !miss_angle_deg.is_finite() {
+        return Err(AppError::BadRequest("miss angle must be finite".into()));
+    }
+    for (name, v) in [
+        ("relative velocity", relative_velocity_kms),
+        ("hard-body radius", hard_body_radius_m),
+        ("sigma 1", sigma_1_m),
+        ("sigma 2", sigma_2_m),
+    ] {
+        if !(v.is_finite() && v > 0.0) {
+            return Err(AppError::BadRequest(format!(
+                "{name} must be a positive finite number"
+            )));
+        }
+    }
+
+    let d_m = miss_distance_km * 1000.0;
     let alpha = miss_angle_deg.to_radians();
-    let pc = foster_pc_principal_axes(
-        r_hbr,
-        sigma_1_m,
-        sigma_2_m,
-        d_m * alpha.cos(),
-        d_m * alpha.sin(),
-    );
+    let (m1, m2) = (d_m * alpha.cos(), d_m * alpha.sin());
+    let pc = foster_pc_principal_axes(hard_body_radius_m, sigma_1_m, sigma_2_m, m1, m2);
+    let (k_max, max_pc) =
+        max_pc_over_covariance_scale(hard_body_radius_m, sigma_1_m, sigma_2_m, m1, m2);
+    if !(pc.is_finite() && max_pc.is_finite()) {
+        return Err(AppError::BadRequest(
+            "collision probability is not computable for these inputs".into(),
+        ));
+    }
+    // Diluted: a better-known (smaller) covariance would give a higher probability.
+    let is_diluted = k_max < 1.0 && max_pc > pc * (1.0 + 1e-6);
+    let short_encounter_valid =
+        3.0 * sigma_1_m.max(sigma_2_m) / 1000.0 / relative_velocity_kms <= MAX_LINEAR_ENCOUNTER_S;
 
     let (risk_category, recommendation) = if pc >= 1e-4 {
         (
             "Critical (Pc >= 1e-4)".to_string(),
             "Immediate collision avoidance maneuver (CAM) planning recommended.".to_string(),
+        )
+    } else if !short_encounter_valid {
+        (
+            "Indeterminate (slow encounter)".to_string(),
+            "Relative velocity is too low for the short-encounter model; this Pc does not bound the risk. Use a long-encounter method.".to_string(),
+        )
+    } else if is_diluted {
+        (
+            "Indeterminate (diluted covariance)".to_string(),
+            format!(
+                "Pc is low because the uncertainty is large, not because the miss is safe; it could reach {max_pc:.1e} with better tracking. Obtain more tracking data."
+            ),
         )
     } else if pc >= 1e-5 {
         (
@@ -815,163 +1157,296 @@ pub fn calculate_foster_collision_probability(
         )
     };
 
-    CollisionProbabilityResponse {
+    Ok(CollisionProbabilityResponse {
         miss_distance_km,
         relative_velocity_kms,
-        hard_body_radius_m: r_hbr,
+        hard_body_radius_m,
         sigma_1_m,
         sigma_2_m,
         miss_angle_deg,
         collision_probability: pc,
+        is_diluted,
+        max_collision_probability: is_diluted.then_some(max_pc),
+        short_encounter_valid,
         risk_category,
         recommendation,
+    })
+}
+
+pub(crate) fn skipped(satellite: &Satellite, reason: &AppError) -> SkippedObject {
+    SkippedObject {
+        satellite_id: satellite.id,
+        satellite_name: satellite.name.clone(),
+        reason: reason.to_string(),
     }
 }
 
-/// Multi-threaded conjunction and satellite collision radar using Rayon `par_iter()`
+/// True when both records carry the same NORAD catalogue number: one object, not a pair.
+pub fn is_same_catalogue_object(a: &Satellite, b: &Satellite) -> bool {
+    a.id == b.id || norad_id(a).is_some_and(|id| norad_id(b) == Some(id))
+}
+
+fn norad_id(s: &Satellite) -> Option<String> {
+    normalize_tle_line(&s.tle.line_one, '1')
+        .get(2..7)
+        .map(str::to_owned)
+}
+
+/// Screening grid spacing (s). Separation minima are found from range-rate sign changes between
+/// grid points, so only two minima closer together than this could be merged.
+const SCREEN_STEP_S: i64 = 60;
+/// Grid points per block. Blocks bound memory for large catalogues and keep the shells tight.
+const SCREEN_BLOCK: i64 = 120;
+/// Upper bound on closing speed (km/s) between two Earth-bound objects: twice the surface
+/// escape speed of 11.2 km/s.
+const MAX_CLOSING_KMS: f64 = 22.4;
+/// Furthest (km) a radius can lie outside the range of its 60 s samples, for two objects:
+/// 2 * (1/2) g (30 s)^2 = 8.8 km.
+const SHELL_PAD_KM: f64 = 9.0;
+
+/// TEME position (km) and velocity (km/s).
+type State = ([f64; 3], [f64; 3]);
+
+/// Instant with the relative geometry there, as returned by `relative`.
+type Approach = (DateTime<Utc>, (f64, f64, f64));
+
+/// Separation (km), relative speed (km/s) and dr . dv (km^2/s; negative while closing).
+fn relative(a: &State, b: &State) -> (f64, f64, f64) {
+    let dr = sub(a.0, b.0);
+    let dv = sub(a.1, b.1);
+    (dot(dr, dr).sqrt(), dot(dv, dv).sqrt(), dot(dr, dv))
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Closest approach inside `[t, t + span_s]`, given closing at the start and opening at the end.
+/// Newton on dr . dv = 0 with derivative |dv|^2, i.e. t* = t - (dr . dv) / |dv|^2, kept inside
+/// the sign-change bracket; every fourth step bisects so slow drifts converge too.
+/// Returns the time, separation (km) and relative speed (km/s).
+fn refine_tca(
+    a: &Ephemeris,
+    b: &Ephemeris,
+    t: DateTime<Utc>,
+    span_s: f64,
+) -> Result<(DateTime<Utc>, f64, f64), AppError> {
+    let at = |x: f64| -> Result<Approach, AppError> {
+        let ti = offset_secs(t, x)?;
+        let (pa, pb) = (a.propagate(ti)?, b.propagate(ti)?);
+        Ok((
+            ti,
+            relative(&(pa.position, pa.velocity), &(pb.position, pb.velocity)),
+        ))
+    };
+    let (mut lo, mut hi) = (0.0, span_s);
+    let mut x = span_s / 2.0;
+    for i in 1..=80 {
+        let (_, (_, v, f)) = at(x)?;
+        if f < 0.0 {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        let newton = x - f / (v * v);
+        let next = if i % 4 != 0 && newton > lo && newton < hi {
+            newton
+        } else {
+            (lo + hi) / 2.0
+        };
+        let moved = (next - x).abs();
+        x = next;
+        if moved < 1e-6 {
+            break;
+        }
+    }
+    let (ti, (d, v, _)) = at(x)?;
+    Ok((ti, d, v))
+}
+
+/// All-pairs conjunction screening (spec 10.1), parallel over satellites and pairs.
+///
+/// Reports every local separation minimum within `max_distance_km`. Pairs whose radial shells
+/// stay further apart than the threshold are skipped. Objects that cannot be parsed or propagated
+/// are listed in `skipped`, instants that failed are counted in `dropped_samples`, and either
+/// makes `is_complete` false: an empty result is then not evidence of safety.
 pub fn find_conjunctions(
     satellites: &[Satellite],
     start_time: DateTime<Utc>,
     max_distance_km: f64,
     duration_hours: i64,
-) -> ConjunctionSearchResponse {
+) -> Result<ConjunctionSearchResponse, AppError> {
+    if !(max_distance_km.is_finite() && max_distance_km > 0.0) {
+        return Err(AppError::BadRequest(
+            "max distance must be a positive finite number".into(),
+        ));
+    }
     let duration_hrs = duration_hours.clamp(1, 72);
-    // Fixed 60 s grid; every sampled local minimum is refined below. Coarser grids can
-    // step over an entire encounter, so the step is not user-configurable.
-    let step_mins: i64 = 1;
-    let total_steps = (duration_hrs * 60) / step_mins;
+    let last_step = duration_hrs * 3600 / SCREEN_STEP_S;
+    let step_time = |k: i64| offset_time(start_time, chrono::Duration::seconds(k * SCREEN_STEP_S));
+    step_time(last_step)?;
 
-    // Two records with the same NORAD ID are one object, not a conjunction.
-    let norad = |s: &Satellite| {
-        normalize_tle_line(&s.tle.line_one, '1')
-            .get(2..7)
-            .map(str::to_owned)
-    };
-    let mut pairs = Vec::new();
-    for i in 0..satellites.len() {
-        for j in (i + 1)..satellites.len() {
-            if norad(&satellites[i]) != norad(&satellites[j]) {
-                pairs.push((&satellites[i], &satellites[j]));
+    let mut skipped_objects = Vec::new();
+    let mut objects = Vec::new();
+    for sat in satellites {
+        match Ephemeris::from_satellite(sat) {
+            Ok(eph) => objects.push((sat, norad_id(sat), eph)),
+            Err(e) => skipped_objects.push(skipped(sat, &e)),
+        }
+    }
+
+    // Failed instants and the first failure, per object.
+    let mut failures: Vec<(usize, Option<AppError>)> = objects.iter().map(|_| (0, None)).collect();
+    let mut dropped_samples = 0;
+    let mut results = Vec::new();
+
+    for first in (0..=last_step).step_by(SCREEN_BLOCK as usize) {
+        let last = (first + SCREEN_BLOCK - 1).min(last_step);
+        // One extra point on each side, so that a minimum is judged against its neighbours.
+        let times = (first - 1..=last + 1)
+            .map(|k| {
+                (0..=last_step)
+                    .contains(&k)
+                    .then(|| step_time(k))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let owned = 1..times.len() - 1;
+
+        let blocks: Vec<_> = objects
+            .par_iter()
+            .map(|(_, _, eph)| {
+                let (mut failed, mut error) = (0, None);
+                let (mut r_min, mut r_max) = (f64::INFINITY, 0.0_f64);
+                let states: Vec<Option<State>> = times
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| match eph.propagate((*t)?) {
+                        Ok(p) => {
+                            let r = dot(p.position, p.position).sqrt();
+                            (r_min, r_max) = (r_min.min(r), r_max.max(r));
+                            Some((p.position, p.velocity))
+                        }
+                        Err(e) => {
+                            failed += usize::from(owned.contains(&i));
+                            error.get_or_insert(e);
+                            None
+                        }
+                    })
+                    .collect();
+                (states, r_min, r_max, failed, error)
+            })
+            .collect();
+
+        let found: Vec<(Vec<ConjunctionMatch>, usize)> = (0..objects.len())
+            .into_par_iter()
+            .map(|i| {
+                let (mut matches, mut failed) = (Vec::new(), 0);
+                let (sat_a, norad_a, eph_a) = &objects[i];
+                let (states_a, a_min, a_max, ..) = &blocks[i];
+                for j in i + 1..objects.len() {
+                    let (sat_b, norad_b, eph_b) = &objects[j];
+                    let (states_b, b_min, b_max, ..) = &blocks[j];
+                    if sat_a.id == sat_b.id || (norad_a.is_some() && norad_a == norad_b) {
+                        continue;
+                    }
+                    // |r_a - r_b| never exceeds the separation, so disjoint shells cannot meet.
+                    if (a_min - b_max).max(b_min - a_max) > max_distance_km + SHELL_PAD_KM {
+                        continue;
+                    }
+                    let pair = |k: usize| Some(relative(&states_a[k]?, &states_b[k]?));
+                    let mut push = |(t, d, v): (DateTime<Utc>, f64, f64)| {
+                        if d <= max_distance_km {
+                            matches.push(ConjunctionMatch {
+                                satellite_a: SatelliteSummary {
+                                    id: sat_a.id,
+                                    name: sat_a.name.clone(),
+                                },
+                                satellite_b: SatelliteSummary {
+                                    id: sat_b.id,
+                                    name: sat_b.name.clone(),
+                                },
+                                closest_approach_time: t,
+                                min_distance_km: d,
+                                relative_velocity_kms: v,
+                                // TLEs carry no covariance, so no Pc is reported here.
+                                collision_probability: None,
+                                risk_category: None,
+                            });
+                        }
+                    };
+                    let mut k = owned.start;
+                    while k < owned.end {
+                        let (Some(t), Some((d, v, f))) = (times[k], pair(k)) else {
+                            k += 1;
+                            continue;
+                        };
+                        // Steps in which this pair cannot close to the threshold.
+                        let idle = (d - max_distance_km) / (MAX_CLOSING_KMS * SCREEN_STEP_S as f64);
+                        if idle > 1.0 {
+                            k += idle as usize;
+                            continue;
+                        }
+                        if f < 0.0 {
+                            match pair(k + 1) {
+                                Some((_, _, f_next)) if f_next >= 0.0 => {
+                                    match refine_tca(eph_a, eph_b, t, SCREEN_STEP_S as f64) {
+                                        Ok(m) => push(m),
+                                        Err(_) => failed += 1,
+                                    }
+                                }
+                                Some(_) => {}
+                                // Still closing at the end of the screened interval.
+                                None => push((t, d, v)),
+                            }
+                        } else if pair(k - 1).is_none() {
+                            // Already opening at its start.
+                            push((t, d, v));
+                        }
+                        k += 1;
+                    }
+                }
+                (matches, failed)
+            })
+            .collect();
+
+        for (matches, failed) in found {
+            results.extend(matches);
+            dropped_samples += failed;
+        }
+        for (total, (.., failed, error)) in failures.iter_mut().zip(blocks) {
+            total.0 += failed;
+            if total.1.is_none() {
+                total.1 = error;
             }
         }
     }
 
-    let matches: Vec<ConjunctionMatch> = pairs
-        .par_iter()
-        .filter_map(|(sat_a, sat_b)| {
-            let ephem_a = Ephemeris::from_satellite(sat_a).ok()?;
-            let ephem_b = Ephemeris::from_satellite(sat_b).ok()?;
+    for ((sat, ..), (failed, error)) in objects.iter().zip(failures) {
+        match error {
+            Some(e) if failed as i64 == last_step + 1 => skipped_objects.push(skipped(sat, &e)),
+            _ => dropped_samples += failed,
+        }
+    }
 
-            let mut min_dist_km = f64::MAX;
-            let mut closest_time = start_time;
-            let mut rel_vel_kms = 0.0;
-            let mut samples: Vec<(i64, f64)> = Vec::new();
-
-            for step in 0..=total_steps {
-                let current_time = start_time + chrono::Duration::minutes(step * step_mins);
-
-                if let (Ok(pred_a), Ok(pred_b)) = (
-                    ephem_a.propagate(current_time),
-                    ephem_b.propagate(current_time),
-                ) {
-                    let dx = pred_a.position[0] - pred_b.position[0];
-                    let dy = pred_a.position[1] - pred_b.position[1];
-                    let dz = pred_a.position[2] - pred_b.position[2];
-                    let dist_km = (dx * dx + dy * dy + dz * dz).sqrt();
-                    samples.push((step, dist_km));
-
-                    if dist_km < min_dist_km {
-                        min_dist_km = dist_km;
-                        closest_time = current_time;
-
-                        let dvx = pred_a.velocity[0] - pred_b.velocity[0];
-                        let dvy = pred_a.velocity[1] - pred_b.velocity[1];
-                        let dvz = pred_a.velocity[2] - pred_b.velocity[2];
-                        rel_vel_kms = (dvx * dvx + dvy * dvy + dvz * dvz).sqrt();
-                    }
-                }
-            }
-
-            let dist_at = |mins_from_start: f64| -> Option<(f64, f64)> {
-                let ms = (mins_from_start * 60000.0) as i64;
-                let t = start_time + chrono::Duration::milliseconds(ms);
-                let pa = ephem_a.propagate(t).ok()?;
-                let pb = ephem_b.propagate(t).ok()?;
-                let d = (0..3)
-                    .map(|k| (pa.position[k] - pb.position[k]).powi(2))
-                    .sum::<f64>();
-                let v = (0..3)
-                    .map(|k| (pa.velocity[k] - pb.velocity[k]).powi(2))
-                    .sum::<f64>();
-                Some((d.sqrt(), v.sqrt()))
-            };
-            let gr = 0.618_033_988_75;
-            for w in 0..samples.len() {
-                let prev = if w > 0 { samples[w - 1].1 } else { f64::MAX };
-                let next = samples.get(w + 1).map_or(f64::MAX, |x| x.1);
-                if samples[w].1 > prev || samples[w].1 > next {
-                    continue;
-                }
-                let centre = (samples[w].0 * step_mins) as f64;
-                let (mut lo, mut hi) = (centre - step_mins as f64, centre + step_mins as f64);
-                while hi - lo > 1.0 / 600.0 {
-                    let m1 = hi - gr * (hi - lo);
-                    let m2 = lo + gr * (hi - lo);
-                    let d1 = dist_at(m1).map_or(f64::MAX, |x| x.0);
-                    let d2 = dist_at(m2).map_or(f64::MAX, |x| x.0);
-                    if d1 < d2 {
-                        hi = m2
-                    } else {
-                        lo = m1
-                    }
-                }
-                let tca = (lo + hi) / 2.0;
-                if let Some((d, v)) = dist_at(tca) {
-                    if d < min_dist_km {
-                        min_dist_km = d;
-                        rel_vel_kms = v;
-                        closest_time =
-                            start_time + chrono::Duration::milliseconds((tca * 60000.0) as i64);
-                    }
-                }
-            }
-
-            if min_dist_km <= max_distance_km {
-                Some(ConjunctionMatch {
-                    satellite_a: SatelliteSummary {
-                        id: sat_a.id,
-                        name: sat_a.name.clone(),
-                    },
-                    satellite_b: SatelliteSummary {
-                        id: sat_b.id,
-                        name: sat_b.name.clone(),
-                    },
-                    closest_approach_time: closest_time,
-                    min_distance_km: min_dist_km,
-                    relative_velocity_kms: rel_vel_kms,
-                    // No covariance is available from TLEs, so no Pc is reported here.
-                    collision_probability: None,
-                    risk_category: None,
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut sorted_matches = matches;
-    sorted_matches.sort_by(|a, b| {
+    results.sort_by(|a, b| {
         a.min_distance_km
-            .partial_cmp(&b.min_distance_km)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.min_distance_km)
+            .then(a.closest_approach_time.cmp(&b.closest_approach_time))
     });
-
-    ConjunctionSearchResponse {
+    Ok(ConjunctionSearchResponse {
         search_duration_hours: duration_hrs,
         max_distance_km,
-        conjunctions_found: sorted_matches.len(),
-        results: sorted_matches,
-    }
+        conjunctions_found: results.len(),
+        results,
+        is_complete: skipped_objects.is_empty() && dropped_samples == 0,
+        skipped: skipped_objects,
+        dropped_samples,
+    })
 }
 
 /// Relativistic received frequency (spec 8.2): time dilation of transmitter and receiver in the
@@ -1077,7 +1552,11 @@ pub fn calculate_doppler_shift(
     })
 }
 
-/// Computes low-precision geocentric Moon position vector [X, Y, Z] in ECI (km) using Meeus Chapter 47 algorithm
+/// Computes low-precision geocentric Moon position vector [X, Y, Z] in ECI (km).
+///
+/// Keeps only the leading term of each coordinate; evection, variation and the annual equation are
+/// neglected, so the ecliptic longitude can be wrong by about 2 degrees (spec 4.2). That is several
+/// lunar diameters: do not use it to decide whether something crosses the lunar disc.
 pub fn calculate_lunar_position_eci(time: DateTime<Utc>) -> [f64; 3] {
     let d = julian_date_tt(time) - 2451545.0;
 
@@ -1106,7 +1585,15 @@ pub fn calculate_lunar_position_eci(time: DateTime<Utc>) -> [f64; 3] {
     [x, y, z]
 }
 
-/// Multi-threaded evaluation of solar or lunar satellite transits across a multi-day forecast window
+/// Reported with every lunar transit prediction (spec 4.2).
+const LUNAR_LIMITATION: &str =
+    "The lunar position keeps only the leading periodic term and can be \
+wrong by about 2 degrees, several times the 0.26 degree disc radius. Listed events are candidates \
+only, and real transits can be missing; confirm with a full lunar ephemeris.";
+
+/// Satellites passing within `max_angular_separation_deg` of the Sun's or Moon's centre while both
+/// are above the observer's horizon, over a multi-day window. Closest approaches between the
+/// one-minute samples are refined, so second-long transits are found.
 #[allow(clippy::too_many_arguments)]
 pub fn find_transits(
     target: TransitTarget,
@@ -1118,133 +1605,117 @@ pub fn find_transits(
     duration_days: usize,
     max_angular_separation_deg: f64,
 ) -> Result<TransitPredictionResponse, AppError> {
-    let forecast_hours = duration_days * 24;
-    let total_minutes = forecast_hours * 60;
+    let minutes = i64::try_from(duration_days)
+        .ok()
+        .and_then(|d| d.checked_mul(1440))
+        .filter(|m| *m <= 366 * 1440)
+        .ok_or_else(|| AppError::BadRequest("forecast window is too long".to_string()))?;
+    let target_radius_km = match target {
+        TransitTarget::Sun => 696_340.0,
+        TransitTarget::Moon => 1737.4,
+    };
+    let target_look = |t: DateTime<Utc>| {
+        let eci = match target {
+            TransitTarget::Sun => calculate_sun_position_eci(t),
+            TransitTarget::Moon => calculate_lunar_position_eci(t),
+        };
+        let gmst = calculate_local_sidereal_time(t, 0.0);
+        ecf_to_look_angles(lat, lon, alt_km, eci_to_ecf(eci, gmst))
+    };
+    // Request faults, rejected before any satellite is blamed for them
+    offset_time(start_time, chrono::Duration::minutes(minutes))?;
+    target_look(start_time)?;
+    if !max_angular_separation_deg.is_finite() {
+        return Err(AppError::BadRequest(
+            "maximum angular separation must be a finite number".to_string(),
+        ));
+    }
 
-    let results: Vec<TransitMatch> = satellites
-        .par_iter()
-        .flat_map(|sat| {
-            let mut matches = Vec::new();
-            let ephem = match Ephemeris::from_satellite(sat) {
-                Ok(e) => e,
-                Err(_) => return matches,
+    type Screened = (Vec<TransitMatch>, usize);
+    let screen = |sat: &Satellite| -> Result<Screened, AppError> {
+        let ephem = Ephemeris::from_satellite(sat)?;
+        let separation = |t: DateTime<Utc>, target: &LookAngles| {
+            let look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_km * 1000.0, t)?;
+            let unit = |l: &LookAngles| {
+                let (az, el) = (l.azimuth.to_radians(), l.elevation.to_radians());
+                [el.cos() * az.sin(), el.cos() * az.cos(), el.sin()]
             };
+            let sep = dot(unit(&look), unit(target)).clamp(-1.0, 1.0).acos();
+            Ok::<_, AppError>((sep.to_degrees(), look.elevation))
+        };
 
-            // Angular separation (deg) and target elevation (deg) at `t`; None when SGP4 fails or
-            // either body is below the horizon.
-            let sample = |t: DateTime<Utc>| -> Option<(f64, f64)> {
-                let prediction = ephem.propagate(t).ok()?;
-                let gmst = calculate_local_sidereal_time(t, 0.0);
-                let sat_look =
-                    ecf_to_look_angles(lat, lon, alt_km, eci_to_ecf(prediction.position, gmst));
-                if sat_look.elevation <= 0.0 {
-                    return None;
+        // Failed instants count as far out of view. Grid instants are whole minutes from the
+        // start; refinement also evaluates others, which must not be counted twice.
+        let (evaluated, dropped) = (Cell::new(0usize), Cell::new(0usize));
+        let first_error = RefCell::new(None);
+        let margin = |t: DateTime<Utc>| {
+            let target = target_look(t)?;
+            // Well below the horizon there is nothing to find: skip the propagation
+            if target.elevation < -1.0 {
+                return Ok(target.elevation);
+            }
+            let on_grid = (t - start_time).num_milliseconds() % 60_000 == 0;
+            match separation(t, &target) {
+                Ok((sep, elevation)) => {
+                    evaluated.set(evaluated.get() + usize::from(on_grid));
+                    Ok((max_angular_separation_deg - sep)
+                        .min(elevation)
+                        .min(target.elevation))
                 }
-                let target_eci = match target {
-                    TransitTarget::Sun => calculate_sun_position_eci(t),
-                    TransitTarget::Moon => calculate_lunar_position_eci(t),
-                };
-                let target_look =
-                    ecf_to_look_angles(lat, lon, alt_km, eci_to_ecf(target_eci, gmst));
-                if target_look.elevation <= 0.0 {
-                    return None;
-                }
-                let unit = |az_deg: f64, el_deg: f64| {
-                    let (az, el) = (az_deg.to_radians(), el_deg.to_radians());
-                    [el.cos() * az.sin(), el.cos() * az.cos(), el.sin()]
-                };
-                let u_sat = unit(sat_look.azimuth, sat_look.elevation);
-                let u_tgt = unit(target_look.azimuth, target_look.elevation);
-                let dot = (u_sat[0] * u_tgt[0] + u_sat[1] * u_tgt[1] + u_sat[2] * u_tgt[2])
-                    .clamp(-1.0, 1.0);
-                Some((dot.acos().to_degrees(), target_look.elevation))
-            };
-            let inside = |t: DateTime<Utc>| {
-                sample(t).is_some_and(|(sep, _)| sep <= max_angular_separation_deg)
-            };
-            let step_time = |m: usize| start_time + chrono::Duration::minutes(m as i64);
-
-            // Detection runs on a 1-minute grid. Each contiguous run of in-threshold samples is one
-            // transit whose edges and closest approach are then refined to ~0.1 s.
-            let mut run: Option<(usize, usize, usize, f64)> = None; // first, last, best, best_sep
-            let mut runs = Vec::new();
-            for min_step in 0..total_minutes {
-                let hit = sample(step_time(min_step))
-                    .filter(|(sep, _)| *sep <= max_angular_separation_deg)
-                    .map(|(sep, _)| sep);
-                match (hit, run.as_mut()) {
-                    (Some(sep), Some(r)) => {
-                        r.1 = min_step;
-                        if sep < r.3 {
-                            r.2 = min_step;
-                            r.3 = sep;
-                        }
-                    }
-                    (Some(sep), None) => run = Some((min_step, min_step, min_step, sep)),
-                    (None, _) => runs.extend(run.take()),
+                Err(e) => {
+                    dropped.set(dropped.get() + usize::from(on_grid));
+                    first_error.borrow_mut().get_or_insert(e);
+                    Ok(-180.0)
                 }
             }
-            runs.extend(run.take());
+        };
+        let windows = find_windows(margin, start_time, minutes, &CancellationToken::new())?;
+        if let (0, Some(e)) = (evaluated.get(), first_error.take()) {
+            return Err(e);
+        }
 
-            for (first, last, best, _) in runs {
-                // Bisect the in/out boundary between an outside and an inside instant
-                let edge = |mut out: DateTime<Utc>, mut inn: DateTime<Utc>| {
-                    while (inn - out).num_milliseconds().abs() > 100 {
-                        let mid = out + (inn - out) / 2;
-                        if inside(mid) {
-                            inn = mid;
-                        } else {
-                            out = mid;
-                        }
-                    }
-                    inn
-                };
-                let one_min = chrono::Duration::minutes(1);
-                let transit_start = if first == 0 {
-                    step_time(0)
-                } else {
-                    edge(step_time(first) - one_min, step_time(first))
-                };
-                let transit_end = if last + 1 >= total_minutes {
-                    step_time(last)
-                } else {
-                    edge(step_time(last) + one_min, step_time(last))
-                };
+        let mut matches = Vec::with_capacity(windows.len());
+        for (from, to) in windows {
+            let closeness = |t| separation(t, &target_look(t)?).map(|(sep, _)| -sep);
+            let centre = grid_max(closeness, from, to, chrono::Duration::minutes(1))?;
+            let look = target_look(centre)?;
+            let (sep, _) = separation(centre, &look)?;
+            let disc_radius = (target_radius_km / look.range_km)
+                .min(1.0)
+                .asin()
+                .to_degrees();
+            matches.push(TransitMatch {
+                satellite_id: sat.id,
+                satellite_name: sat.name.clone(),
+                transit_start_utc: from,
+                transit_center_utc: centre,
+                transit_end_utc: to,
+                transit_duration_seconds: (to - from).num_milliseconds() as f64 / 1000.0,
+                min_angular_separation_deg: (sep * 1000.0).round() / 1000.0,
+                target_elevation_deg: (look.elevation * 100.0).round() / 100.0,
+                target_angular_radius_deg: (disc_radius * 10_000.0).round() / 10_000.0,
+                crosses_disc: match target {
+                    TransitTarget::Sun => Some(sep <= disc_radius),
+                    TransitTarget::Moon => None,
+                },
+            });
+        }
+        Ok((matches, dropped.get()))
+    };
 
-                // Ternary search for the closest approach within one minute of the best sample
-                let mut lo = (step_time(best) - one_min).max(transit_start);
-                let mut hi = (step_time(best) + one_min).min(transit_end);
-                let sep_at = |t| sample(t).map_or(f64::INFINITY, |(sep, _)| sep);
-                while (hi - lo).num_milliseconds() > 100 {
-                    let third = (hi - lo) / 3;
-                    let (m1, m2) = (lo + third, hi - third);
-                    if sep_at(m1) < sep_at(m2) {
-                        hi = m2;
-                    } else {
-                        lo = m1;
-                    }
-                }
-                let transit_center = lo + (hi - lo) / 2;
-                let Some((sep_deg, target_el)) = sample(transit_center) else {
-                    continue;
-                };
-
-                matches.push(TransitMatch {
-                    satellite_id: sat.id,
-                    satellite_name: sat.name.clone(),
-                    transit_start_utc: transit_start,
-                    transit_center_utc: transit_center,
-                    transit_end_utc: transit_end,
-                    transit_duration_seconds: (transit_end - transit_start).num_milliseconds()
-                        as f64
-                        / 1000.0,
-                    min_angular_separation_deg: (sep_deg * 1000.0).round() / 1000.0,
-                    target_elevation_deg: (target_el * 100.0).round() / 100.0,
-                });
+    let screened: Vec<Result<Screened, AppError>> = satellites.par_iter().map(screen).collect();
+    let mut results = Vec::new();
+    let mut skipped_objects = Vec::new();
+    let mut dropped_samples = 0;
+    for (sat, outcome) in satellites.iter().zip(screened) {
+        match outcome {
+            Ok((matches, dropped)) => {
+                results.extend(matches);
+                dropped_samples += dropped;
             }
-            matches
-        })
-        .collect();
+            Err(e) => skipped_objects.push(skipped(sat, &e)),
+        }
+    }
 
     Ok(TransitPredictionResponse {
         target,
@@ -1253,6 +1724,12 @@ pub fn find_transits(
         forecast_days: duration_days,
         transits_found: results.len(),
         results,
+        skipped: skipped_objects,
+        dropped_samples,
+        accuracy_limitation: match target {
+            TransitTarget::Sun => None,
+            TransitTarget::Moon => Some(LUNAR_LIMITATION.to_string()),
+        },
     })
 }
 
@@ -1274,144 +1751,49 @@ pub fn find_pass_schedule(
     let threshold = elevation_threshold_deg.clamp(-10.0, 89.0);
 
     let ephem = Ephemeris::from_satellite(satellite)?;
-    let elev = |t: DateTime<Utc>| -> Result<f64, AppError> {
-        calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, t).map(|l| l.elevation)
-    };
+    let look = |t: DateTime<Utc>| calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, t);
+    let elev = |t: DateTime<Utc>| look(t).map(|l| l.elevation);
+    let round2 = |x: f64| (x * 100.0).round() / 100.0;
 
     let mut passes = Vec::new();
-    let mut pass_id = 1;
-    let mut k: i64 = 0;
-
-    while k < total_minutes {
-        if cancel.is_cancelled() {
-            return Err(crate::services::ephemeris::cancelled());
+    for (aos_time, los_time) in find_windows(
+        |t| elev(t).map(|e| e - threshold),
+        start_time,
+        total_minutes,
+        cancel,
+    )? {
+        let tca_time = grid_max(elev, aos_time, los_time, chrono::Duration::minutes(1))?;
+        let (aos_look, tca_look, los_look) = (look(aos_time)?, look(tca_time)?, look(los_time)?);
+        let duration_sec = (los_time - aos_time).num_milliseconds() as f64 / 1000.0;
+        let visible = best_visible_instant(
+            &ephem,
+            lat,
+            lon,
+            alt_m / 1000.0,
+            aos_time,
+            tca_time,
+            los_time,
+        )?;
+        if visible_only && visible.is_none() {
+            continue;
         }
-        let t_curr = start_time + chrono::Duration::minutes(k);
-        let e_curr = elev(t_curr)?;
-
-        if e_curr >= threshold {
-            // Find AOS (crossing threshold from below)
-            let mut below = t_curr - chrono::Duration::minutes(1);
-            let mut above = t_curr;
-            let aos_time = if k == 0 {
-                start_time
-            } else {
-                while (above - below).num_milliseconds() > 1000 {
-                    let mid = below + (above - below) / 2;
-                    if elev(mid)? >= threshold {
-                        above = mid;
-                    } else {
-                        below = mid;
-                    }
-                }
-                above
-            };
-
-            let aos_look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, aos_time)?;
-
-            // Trace forward to find LOS (crossing threshold back below)
-            let mut t_scan = t_curr + chrono::Duration::minutes(1);
-            let mut peak_time = t_curr;
-            let mut peak_elev = e_curr;
-
-            while k < total_minutes {
-                let e_scan = elev(t_scan)?;
-                if e_scan > peak_elev {
-                    peak_elev = e_scan;
-                    peak_time = t_scan;
-                }
-                if e_scan < threshold {
-                    break;
-                }
-                t_scan += chrono::Duration::minutes(1);
-                k += 1;
-            }
-
-            let los_time = if k >= total_minutes {
-                start_time + chrono::Duration::minutes(total_minutes)
-            } else {
-                let mut los_above = t_scan - chrono::Duration::minutes(1);
-                let mut los_below = t_scan;
-                while (los_below - los_above).num_milliseconds() > 1000 {
-                    let mid = los_above + (los_below - los_above) / 2;
-                    if elev(mid)? >= threshold {
-                        los_above = mid;
-                    } else {
-                        los_below = mid;
-                    }
-                }
-                los_below
-            };
-
-            // Refine peak elevation with golden section search around peak_time
-            let gr = 0.618_033_988_75;
-            let (mut lo_t, mut hi_t) = (
-                peak_time - chrono::Duration::minutes(1),
-                peak_time + chrono::Duration::minutes(1),
-            );
-            if lo_t < aos_time {
-                lo_t = aos_time;
-            }
-            if hi_t > los_time {
-                hi_t = los_time;
-            }
-
-            while (hi_t - lo_t).num_milliseconds() > 1000 {
-                let diff_ms = (hi_t - lo_t).num_milliseconds() as f64;
-                let m1 = hi_t - chrono::Duration::milliseconds((gr * diff_ms) as i64);
-                let m2 = lo_t + chrono::Duration::milliseconds((gr * diff_ms) as i64);
-                if elev(m1)? > elev(m2)? {
-                    hi_t = m2;
-                } else {
-                    lo_t = m1;
-                }
-            }
-            let tca_time = lo_t + (hi_t - lo_t) / 2;
-            let tca_look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, tca_time)?;
-            let los_look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, los_time)?;
-
-            let duration_sec = (los_time - aos_time).num_milliseconds() as f64 / 1000.0;
-
-            // Illumination and visibility at TCA
-            let is_visible = match calculate_illumination(satellite, lat, lon, alt_m, tca_time) {
-                Ok(illum) => illum.is_visibly_observable,
-                Err(_) => false,
-            };
-
-            let visual_magnitude = if is_visible {
-                let sat_eci = ephem.propagate(tca_time)?.position;
-                let gamma = phase_angle_rad(
-                    sat_eci,
-                    observer_position_eci(lat, lon, alt_m / 1000.0, tca_time),
-                    calculate_sun_position_eci(tca_time),
-                );
-                let mag = visual_magnitude(tca_look.range_km, gamma);
-                Some((mag * 10.0).round() / 10.0)
-            } else {
-                None
-            };
-
-            if !visible_only || is_visible {
-                passes.push(SatellitePass {
-                    pass_id,
-                    aos_time,
-                    aos_azimuth_deg: (aos_look.azimuth * 100.0).round() / 100.0,
-                    aos_elevation_deg: (aos_look.elevation * 100.0).round() / 100.0,
-                    tca_time,
-                    tca_azimuth_deg: (tca_look.azimuth * 100.0).round() / 100.0,
-                    max_elevation_deg: (tca_look.elevation * 100.0).round() / 100.0,
-                    tca_range_km: (tca_look.range_km * 10.0).round() / 10.0,
-                    los_time,
-                    los_azimuth_deg: (los_look.azimuth * 100.0).round() / 100.0,
-                    los_elevation_deg: (los_look.elevation * 100.0).round() / 100.0,
-                    duration_seconds: (duration_sec * 10.0).round() / 10.0,
-                    is_visible,
-                    visual_magnitude,
-                });
-                pass_id += 1;
-            }
-        }
-        k += 1;
+        passes.push(SatellitePass {
+            pass_id: passes.len() + 1,
+            aos_time,
+            aos_azimuth_deg: round2(aos_look.azimuth),
+            aos_elevation_deg: round2(aos_look.elevation),
+            tca_time,
+            tca_azimuth_deg: round2(tca_look.azimuth),
+            max_elevation_deg: round2(tca_look.elevation),
+            tca_range_km: (tca_look.range_km * 10.0).round() / 10.0,
+            los_time,
+            los_azimuth_deg: round2(los_look.azimuth),
+            los_elevation_deg: round2(los_look.elevation),
+            duration_seconds: (duration_sec * 10.0).round() / 10.0,
+            is_visible: visible.is_some(),
+            best_visible_time: visible.map(|(t, _)| t),
+            visual_magnitude: visible.map(|(_, mag)| (mag * 10.0).round() / 10.0),
+        });
     }
 
     Ok(PassScheduleResponse {
@@ -1532,7 +1914,7 @@ pub fn calculate_relative_motion(
     let (initial_pt, v_components) = compute_pt(epoch)?;
 
     let rpo_regime = if initial_pt.range_km < 1.0 {
-        "Mating / Docking Box (< 1 km)".to_string()
+        "Within TLE Error (< 1 km, relative position unreliable)".to_string()
     } else if initial_pt.range_km < 10.0 {
         "Close Proximity / Inspection Zone (1 - 10 km)".to_string()
     } else if initial_pt.range_km < 100.0 {
@@ -1543,6 +1925,7 @@ pub fn calculate_relative_motion(
         "Co-orbital Drift / Distant Tracking (> 1000 km)".to_string()
     };
 
+    let mut dropped_samples = 0;
     let trajectory = if duration_minutes > 0 {
         let dur_mins = duration_minutes.min(1440);
         let step_s = step_seconds.clamp(5, 300);
@@ -1550,9 +1933,10 @@ pub fn calculate_relative_motion(
         let mut pts = Vec::with_capacity(total_secs / step_s + 1);
 
         for sec in (0..=total_secs).step_by(step_s) {
-            let t = epoch + chrono::Duration::seconds(sec as i64);
-            if let Ok((pt, _)) = compute_pt(t) {
-                pts.push(pt);
+            let t = offset_time(epoch, chrono::Duration::seconds(sec as i64))?;
+            match compute_pt(t) {
+                Ok((pt, _)) => pts.push(pt),
+                Err(_) => dropped_samples += 1,
             }
         }
         Some(pts)
@@ -1571,15 +1955,16 @@ pub fn calculate_relative_motion(
         },
         epoch,
         relative_distance_km: (initial_pt.range_km * 1000.0).round() / 1000.0,
-        range_rate_kms: (initial_pt.range_rate_kms * 10000.0).round() / 10000.0,
+        range_rate_kms: (initial_pt.range_rate_kms * 1e6).round() / 1e6,
         radial_distance_km: (initial_pt.radial_km * 1000.0).round() / 1000.0,
         in_track_distance_km: (initial_pt.in_track_km * 1000.0).round() / 1000.0,
         cross_track_distance_km: (initial_pt.cross_track_km * 1000.0).round() / 1000.0,
-        radial_velocity_kms: (v_components[0] * 10000.0).round() / 10000.0,
-        in_track_velocity_kms: (v_components[1] * 10000.0).round() / 10000.0,
-        cross_track_velocity_kms: (v_components[2] * 10000.0).round() / 10000.0,
+        radial_velocity_kms: (v_components[0] * 1e6).round() / 1e6,
+        in_track_velocity_kms: (v_components[1] * 1e6).round() / 1e6,
+        cross_track_velocity_kms: (v_components[2] * 1e6).round() / 1e6,
         rpo_regime,
         trajectory,
+        dropped_samples,
     })
 }
 
@@ -1761,6 +2146,8 @@ pub fn calculate_satellite_state(
         satellite_id: satellite.id,
         satellite_name: satellite.name.clone(),
         epoch,
+        tle_epoch: ephem.epoch(),
+        tle_age_days: ephem.age_days(epoch),
         position_eci_km: pos_eci,
         velocity_eci_kms: vel_eci,
         position_ecef_km: pos_ecef,
@@ -1783,6 +2170,22 @@ pub fn calculate_satellite_state(
     })
 }
 
+/// Risk score 0-100 from perigee altitude: linear between the knots of spec 9.4, so it is
+/// continuous and never decreases as perigee drops.
+pub fn decay_risk_score(perigee_altitude_km: f64) -> f64 {
+    const KNOTS: [(f64, f64); 5] = [
+        (100.0, 100.0),
+        (200.0, 85.0),
+        (300.0, 50.0),
+        (500.0, 10.0),
+        (600.0, 0.0),
+    ];
+    let h = perigee_altitude_km.clamp(KNOTS[0].0, KNOTS[4].0);
+    let i = KNOTS[1..4].iter().filter(|k| k.0 <= h).count();
+    let ((h0, s0), (h1, s1)) = (KNOTS[i], KNOTS[i + 1]);
+    s0 + (h - h0) / (h1 - h0) * (s1 - s0)
+}
+
 /// Evaluates atmospheric drag decay rate, perigee altitude, and re-entry risk for a satellite
 pub fn calculate_decay_risk(satellite: &Satellite) -> Result<SatelliteDecayRiskResponse, AppError> {
     let elements = parse_satellite_elements(satellite)?;
@@ -1799,34 +2202,23 @@ pub fn calculate_decay_risk(satellite: &Satellite) -> Result<SatelliteDecayRiskR
     let bstar = elements.drag_term;
     let mean_motion_derivative = elements.mean_motion_dot * 2.0;
 
+    if !perigee_altitude_km.is_finite() {
+        return Err(AppError::Sgp4Error(
+            "perigee altitude is not finite for this TLE".into(),
+        ));
+    }
+
     // Regime and score depend on perigee altitude only. B* is an SGP4 fit parameter, not a
     // ballistic coefficient, so no lifetime is estimated from a TLE alone (spec 9.2).
-    let (decay_status, risk_score) = if perigee_altitude_km < 150.0 {
-        (
-            "Critical Re-entry Imminent (< 48 hrs)".to_string(),
-            (100.0 - (perigee_altitude_km - 100.0).clamp(0.0, 50.0) * 0.1).clamp(0.0, 100.0),
-        )
-    } else if perigee_altitude_km < 200.0 {
-        (
-            "High Risk / Imminent Re-entry (< 2 weeks)".to_string(),
-            (85.0 + (200.0 - perigee_altitude_km) * 0.3).clamp(0.0, 100.0),
-        )
-    } else if perigee_altitude_km < 300.0 {
-        (
-            "Moderate Risk / Active Orbital Decay".to_string(),
-            (50.0 + (300.0 - perigee_altitude_km) * 0.35).clamp(0.0, 100.0),
-        )
-    } else if perigee_altitude_km < 500.0 {
-        (
-            "Low Risk / Long-Term LEO Decay".to_string(),
-            (10.0 + (500.0 - perigee_altitude_km) * 0.2).clamp(0.0, 100.0),
-        )
-    } else {
-        (
-            "Stable Orbit / Negligible Drag".to_string(),
-            ((600.0 - perigee_altitude_km).max(0.0) * 0.05).clamp(0.0, 9.9),
-        )
-    };
+    let decay_status = match perigee_altitude_km {
+        h if h < 150.0 => "Critical (perigee below 150 km)",
+        h if h < 200.0 => "High (perigee 150-200 km)",
+        h if h < 300.0 => "Moderate (perigee 200-300 km)",
+        h if h < 500.0 => "Low (perigee 300-500 km)",
+        _ => "Minimal (perigee 500 km or higher)",
+    }
+    .to_string();
+    let risk_score = decay_risk_score(perigee_altitude_km);
 
     Ok(SatelliteDecayRiskResponse {
         satellite_id: satellite.id,
@@ -1841,35 +2233,39 @@ pub fn calculate_decay_risk(satellite: &Satellite) -> Result<SatelliteDecayRiskR
     })
 }
 
-/// Catalog-wide scan for decaying satellites and uncontrolled re-entry hazards
+/// Catalogue scan for objects with perigee at or below `max_perigee_km`, highest risk first.
+/// At most `limit` are returned; the count covers all of them, and unusable TLEs are listed.
 pub fn scan_decay_watch(
     satellites: &[Satellite],
     max_perigee_km: f64,
     limit: usize,
-) -> DecayWatchResponse {
-    let mut objects: Vec<SatelliteDecayRiskResponse> = satellites
-        .par_iter()
-        .filter_map(|sat| {
-            calculate_decay_risk(sat)
-                .ok()
-                .filter(|risk| risk.perigee_altitude_km <= max_perigee_km)
-        })
-        .collect();
+) -> Result<DecayWatchResponse, AppError> {
+    if !max_perigee_km.is_finite() {
+        return Err(AppError::BadRequest("max perigee must be finite".into()));
+    }
+    let risks: Vec<Result<SatelliteDecayRiskResponse, AppError>> =
+        satellites.par_iter().map(calculate_decay_risk).collect();
 
-    objects.sort_by(|a, b| {
-        b.reentry_risk_score
-            .partial_cmp(&a.reentry_risk_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
+    let mut objects = Vec::new();
+    let mut skipped_objects = Vec::new();
+    for (sat, risk) in satellites.iter().zip(risks) {
+        match risk {
+            Ok(r) if r.perigee_altitude_km <= max_perigee_km => objects.push(r),
+            Ok(_) => {}
+            Err(e) => skipped_objects.push(skipped(sat, &e)),
+        }
+    }
+    objects.sort_by(|a, b| a.perigee_altitude_km.total_cmp(&b.perigee_altitude_km));
+    let found = objects.len();
     objects.truncate(limit.clamp(1, 500));
 
-    DecayWatchResponse {
+    Ok(DecayWatchResponse {
         scanned_satellites_count: satellites.len(),
-        decaying_satellites_found: objects.len(),
+        decaying_satellites_found: found,
         threshold_perigee_km: max_perigee_km,
         objects,
-    }
+        skipped: skipped_objects,
+    })
 }
 
 /// Converts a Cartesian TEME state (km, km/s) into classical Keplerian elements.

@@ -176,25 +176,6 @@ pub struct PipelineSyncResponse {
     pub force: Option<bool>,
 }
 
-/// The satellite closest to overhead; both fields are null when nothing is above the horizon.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct OverheadResult {
-    pub satellite: Option<Satellite>,
-    /// Elevation above the observer's horizon in degrees
-    pub elevation: Option<f64>,
-}
-
-impl From<Option<OverheadResponse>> for OverheadResult {
-    fn from(found: Option<OverheadResponse>) -> Self {
-        let (satellite, elevation) = found.map(|o| (o.satellite, o.elevation)).unzip();
-        Self {
-            satellite,
-            elevation,
-        }
-    }
-}
-
 /// The next visible pass; the pass fields are null when there is none in the next 24 hours.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -511,7 +492,7 @@ pub async fn trigger_pipeline_sync(
     operation_id = "getOverheadSatellite",
     params(OverheadQueryParams),
     responses(
-        (status = 200, description = "Satellite closest to overhead; null fields when nothing is above the horizon", body = OverheadResult),
+        (status = 200, description = "Satellite closest to overhead; `satellite` is null when nothing evaluated is above the horizon", body = OverheadResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         ComputeErrors
     ),
@@ -522,7 +503,7 @@ pub async fn get_overhead(
     claims: Claims,
     State(repo): State<SatelliteRepository>,
     Query(params): Query<OverheadQueryParams>,
-) -> Result<Json<OverheadResult>, AppError> {
+) -> Result<Json<OverheadResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
     let observer = Observer::new(params.lat, params.lon, params.alt)?;
     let time = timestamp("time", params.time)?;
@@ -537,14 +518,13 @@ pub async fn get_overhead(
     let est_cost_ms = ((satellites.len() as f64 * SAMPLE_COST_MS).ceil() as u64).max(1);
 
     let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        let overhead = astrodynamics::find_overhead_satellite(
+        astrodynamics::find_overhead_satellite(
             &satellites,
             observer.lat,
             observer.lon,
             observer.alt_m,
             time,
-        );
-        Ok(OverheadResult::from(overhead))
+        )
     })
     .await?;
     Ok(Json(res))
@@ -817,12 +797,7 @@ pub async fn search_conjunctions(
     .max(1);
 
     let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        Ok(astrodynamics::find_conjunctions(
-            &satellites,
-            start_time,
-            max_distance_km,
-            duration_hours,
-        ))
+        astrodynamics::find_conjunctions(&satellites, start_time, max_distance_km, duration_hours)
     })
     .await?;
     Ok(Json(res))
@@ -1345,11 +1320,7 @@ pub async fn get_decay_watch(
     let est_cost_ms = (satellites.len() as u64).max(1);
 
     let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        Ok(astrodynamics::scan_decay_watch(
-            &satellites,
-            max_perigee,
-            limit,
-        ))
+        astrodynamics::scan_decay_watch(&satellites, max_perigee, limit)
     })
     .await?;
     Ok(Json(res))
@@ -1400,14 +1371,14 @@ pub async fn calculate_collision_probability(
             claims.sub.clone(),
             claims.canonical_role(),
             move |_cancel| {
-                Ok::<_, AppError>(astrodynamics::calculate_foster_collision_probability(
+                astrodynamics::calculate_foster_collision_probability(
                     miss_km,
                     velocity_kms,
                     hbr_m,
                     sigma_1_m,
                     sigma_2_m,
                     miss_angle_deg,
-                ))
+                )
             },
         )
         .await??;
