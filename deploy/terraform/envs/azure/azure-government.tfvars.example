@@ -1,0 +1,19 @@
+# Azure Government. Run `az cloud set --name AzureUSGovernment` and `az login` first.
+# Differences from the public cloud, handled by the module: the chart runs Redis in the cluster, and
+# Kubernetes Secrets use the older Key Vault integration. See the README.
+environment     = "usgovernment"
+subscription_id = "REPLACE"
+location        = "usgovvirginia"
+hostname        = "astrea.example.mil"
+
+# Private endpoints only: run Terraform from the virtual network or one connected to it.
+operator_cidrs       = []
+internet_facing      = false
+allowed_client_cidrs = ["10.0.0.0/8"]
+
+fips_nodes      = true
+host_encryption = true
+
+log_retention_days    = 1095
+bootstrap_admin_email = "admin@example.mil"
+image_digest          = "REPLACE with sha256:... after the push"
