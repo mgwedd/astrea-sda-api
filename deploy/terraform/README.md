@@ -81,7 +81,8 @@ Same roots, other variables.
 - Values you pass in `helm_values` override the platform's. Lists are replaced, not merged; that
   includes `extraObjects`.
 - The service connects to PostgreSQL as the owner of its database, because it runs its own migrations.
-- `terraform destroy` stops at deletion protection. Turn it off deliberately.
+- `terraform destroy` stops at deletion protection. To lift it, set `deletion_protection = false` on
+  `module.platform` in the root's `main.tf` and apply first.
 
 **AWS**
 - Container output is not shipped anywhere. Install a log agent: audit events are written there.
