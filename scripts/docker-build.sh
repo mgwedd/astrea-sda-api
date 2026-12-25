@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
-set -e
+# Builds the production image. The test suite runs inside the build and has to pass.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+tag="${1:-astrea-sda-api:latest}"
 
-TAG="${1:-astrea-sda-api:latest}"
-
-echo "=========================================================="
-echo "🐳 Building Production Multi-Stage Docker Container: $TAG"
-echo "=========================================================="
-
-docker build -t "$TAG" -f Dockerfile .
-
-echo ""
-echo "=========================================================="
-echo "✅ Production container built successfully: $TAG"
-echo "=========================================================="
+docker build -t "$tag" .
+echo "Built $tag"

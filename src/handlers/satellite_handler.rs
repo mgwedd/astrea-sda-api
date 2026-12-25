@@ -18,7 +18,7 @@ use crate::pagination::{PaginatedResponse, PaginationQuery};
 use crate::repository::SatelliteRepository;
 use crate::services::compute::AstreaComputeEngine;
 use crate::services::ephemeris::Ephemeris;
-use crate::services::pipeline::{CelesTrakGroup, DiscoveryPipeline};
+use crate::services::pipeline::{CelesTrakGroup, DiscoveryPipeline, SyncSettings};
 use crate::services::{astrodynamics, czml, maneuver};
 
 /// Engine cost estimates, empirically validated across LEO, SSO, MEO, GEO, Molniya/HEO, and Deep Space (Issue #74):
@@ -136,7 +136,7 @@ pub struct GroundTrackQueryParams {
 pub struct PipelineSyncQueryParams {
     /// CelesTrak satellite group name to synchronize. Options: 'curated' (default: stations, visual, last-30-days), 'all', 'stations', 'visual', 'starlink', 'weather', 'last-30-days', 'active', or a comma-separated list (e.g. 'stations,visual').
     pub group: Option<String>,
-    /// Maximum allowed data age in hours before triggering a CelesTrak query (default: 12.0 hours). If existing data was synced within this period, CelesTrak requests are skipped to prevent spamming.
+    /// Maximum allowed data age in hours before triggering a CelesTrak query (default: `PIPELINE_MAX_AGE_HOURS`, 6 unless configured). If existing data was synced within this period, CelesTrak requests are skipped to prevent spamming.
     pub max_age_hours: Option<f64>,
     /// Force an immediate fetch from CelesTrak, bypassing freshness checks.
     pub force: Option<bool>,
@@ -149,6 +149,8 @@ pub struct PipelineGroupSyncDetail {
     pub group: String,
     /// Number of satellites upserted for this specific group (0 if skipped because data was already fresh)
     pub synced_count: usize,
+    /// Number of feed records refused by validation; the reasons are in the server log
+    pub rejected_count: usize,
     /// Freshness status: 'synced' (fetched from CelesTrak) or 'fresh' (skipped because records are within maxAgeHours)
     pub status: String,
     /// UTC timestamp when this group was last synchronized from CelesTrak
@@ -403,12 +405,14 @@ pub async fn trigger_pipeline_sync(
     let requested_groups = CelesTrakGroup::parse_groups(raw_input).map_err(AppError::BadRequest)?;
 
     let force = params.force.unwrap_or(false);
-    let max_age_hours: f64 = params.max_age_hours.unwrap_or_else(|| {
-        std::env::var("PIPELINE_MAX_AGE_HOURS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(12.0)
-    });
+    let max_age_hours = match params.max_age_hours {
+        Some(hours) => in_range("max_age_hours", hours, 0.0..=8760.0)?,
+        None => {
+            SyncSettings::from_env()
+                .map_err(AppError::InternalServerError)?
+                .max_age_hours
+        }
+    };
 
     let mut group_details = Vec::with_capacity(requested_groups.len());
     let mut total_synced = 0usize;
@@ -430,6 +434,7 @@ pub async fn trigger_pipeline_sync(
         group_details.push(PipelineGroupSyncDetail {
             group: res.group,
             synced_count: res.synced_count,
+            rejected_count: res.rejected_count,
             status: res.status,
             last_synced_at: res.last_synced_at,
             age_hours: res.age_hours,

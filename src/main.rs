@@ -5,7 +5,7 @@ use astrea_sda_api::{
     http::shutdown_signal,
     repository::SatelliteRepository,
     services::{
-        pipeline::DiscoveryPipeline,
+        pipeline::{DiscoveryPipeline, SyncSettings},
         ratelimit::{RateLimitConfig, RateLimits},
     },
 };
@@ -51,6 +51,7 @@ fn init_logging() -> Result<(), String> {
 async fn run() -> Result<(), String> {
     let config = ServerConfig::from_env()?;
     let enable_pipeline = env_bool("ENABLE_DISCOVERY_PIPELINE", true)?;
+    let sync_settings = SyncSettings::from_env()?;
     let rate_limit_config = RateLimitConfig::from_env()?;
 
     let repo = SatelliteRepository::connect(&config).await?;
@@ -70,7 +71,7 @@ async fn run() -> Result<(), String> {
 
     if enable_pipeline {
         tracing::info!("Starting the discovery pipeline ({PIPELINE_INTERVAL_HOURS}-hour refresh)");
-        DiscoveryPipeline::start_background_sync(repo, PIPELINE_INTERVAL_HOURS);
+        DiscoveryPipeline::start_background_sync(repo, sync_settings, PIPELINE_INTERVAL_HOURS);
     }
 
     let stopping = Arc::new(Notify::new());

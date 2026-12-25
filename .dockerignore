@@ -1,0 +1,16 @@
+# Allowlist: nothing enters the build context unless it is named here, so secrets (.env, .keys/),
+# target/ and .git stay out even when new files appear.
+*
+
+!Cargo.toml
+!Cargo.lock
+!src
+!tests
+!migrations
+!viewer
+!api-docs/openapi.json
+!scripts/fetch-cesium.sh
+
+**/.DS_Store
+**/*.pem
+**/.env*

@@ -18,6 +18,40 @@ use tracing::{debug, warn};
 /// Upper bound on the L1 cache, counting key and value bytes.
 const L1_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Longest wait for Redis at startup.
+const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest wait for one Redis reply. An unresponsive Redis must cost less than recomputing.
+const REDIS_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A Redis read as a cache lookup: errors and timeouts are misses.
+async fn l2_get(mut redis: ConnectionManager, key: &str) -> Option<String> {
+    match tokio::time::timeout(REDIS_REPLY_TIMEOUT, redis.get(key)).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            warn!("L2 cache read failed: {err}");
+            None
+        }
+        Err(_) => {
+            warn!("L2 cache read timed out");
+            None
+        }
+    }
+}
+
+/// Writes in the background: the request that produced the value does not wait for Redis.
+fn l2_set(mut redis: ConnectionManager, key: String, value: String, ttl: Duration) {
+    tokio::spawn(async move {
+        let write = redis.set_ex::<_, _, ()>(key, value, ttl.as_secs());
+        if !matches!(
+            tokio::time::timeout(REDIS_REPLY_TIMEOUT, write).await,
+            Ok(Ok(()))
+        ) {
+            debug!("L2 cache write failed or timed out");
+        }
+    });
+}
+
 #[derive(Clone)]
 struct L1Entry {
     json: String,
@@ -67,16 +101,25 @@ impl TieredCache {
         let l2_redis = if let Some(ref url) = effective_redis_url {
             if !url.trim().is_empty() {
                 match redis::Client::open(url.as_str()) {
-                    Ok(client) => match ConnectionManager::new(client).await {
-                        Ok(manager) => {
+                    Ok(client) => match tokio::time::timeout(
+                        REDIS_CONNECT_TIMEOUT,
+                        ConnectionManager::new(client),
+                    )
+                    .await
+                    {
+                        Ok(Ok(manager)) => {
                             tracing::info!(
                                 "Connected to L2 Redis Cache at {}",
                                 crate::config::redact_url(url)
                             );
                             Some(manager)
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             warn!("Failed to create Redis connection manager: {:?}", err);
+                            None
+                        }
+                        Err(_) => {
+                            warn!("Redis did not answer; the cache is per process");
                             None
                         }
                     },
@@ -156,10 +199,8 @@ impl TieredCache {
             .l1_cache
             .try_get_with(key_str.clone(), async move {
                 // 1. Check L2 Redis Cache (Single coalesced request executes network IO to Redis)
-                if let Some(mut redis_conn) = l2_redis.clone() {
-                    let redis_res: Result<Option<String>, redis::RedisError> =
-                        redis_conn.get(&key_str).await;
-                    if let Ok(Some(json)) = redis_res {
+                if let Some(redis_conn) = l2_redis.clone() {
+                    if let Some(json) = l2_get(redis_conn, &key_str).await {
                         match serde_json::from_str::<T>(&json) {
                             Ok(_) => {
                                 debug!("L2 Redis Cache HIT (coalesced) for key: {}", key_str);
@@ -184,14 +225,8 @@ impl TieredCache {
                 let json = serde_json::to_string(&val).map_err(|e| codec_error(e.to_string()))?;
 
                 // 3. Populate L2 Redis Cache asynchronously (fire-and-forget)
-                if let Some(mut redis_conn) = l2_redis {
-                    let k = key_str.clone();
-                    let payload = json.clone();
-                    let ttl_secs = default_ttl.as_secs();
-                    tokio::spawn(async move {
-                        let _: Result<(), redis::RedisError> =
-                            redis_conn.set_ex(k, payload, ttl_secs).await;
-                    });
+                if let Some(redis_conn) = l2_redis {
+                    l2_set(redis_conn, key_str.clone(), json.clone(), default_ttl);
                 }
 
                 Ok(L1Entry {
@@ -228,9 +263,8 @@ impl TieredCache {
         if let Some(entry) = self.l1_cache.get(key).await {
             return Some(entry.json);
         }
-        if let Some(mut redis_conn) = self.l2_redis.clone() {
-            let redis_res: Result<Option<String>, redis::RedisError> = redis_conn.get(key).await;
-            if let Ok(Some(val)) = redis_res {
+        if let Some(redis_conn) = self.l2_redis.clone() {
+            if let Some(val) = l2_get(redis_conn, key).await {
                 self.insert_l1(key, val.clone(), self.default_ttl).await;
                 return Some(val);
             }
@@ -241,13 +275,8 @@ impl TieredCache {
     /// Sets a raw String in L1 (Memory) and L2 (Redis) with custom TTL
     pub async fn set_raw(&self, key: &str, value: String, ttl: Duration) {
         self.insert_l1(key, value.clone(), ttl).await;
-        if let Some(mut redis_conn) = self.l2_redis.clone() {
-            let key_str = key.to_string();
-            let ttl_secs = ttl.as_secs();
-            tokio::spawn(async move {
-                let _: Result<(), redis::RedisError> =
-                    redis_conn.set_ex(key_str, value, ttl_secs).await;
-            });
+        if let Some(redis_conn) = self.l2_redis.clone() {
+            l2_set(redis_conn, key.to_string(), value, ttl);
         }
     }
 }

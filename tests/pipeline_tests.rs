@@ -576,3 +576,48 @@ async fn test_pipeline_sync_freshness_anti_spam_and_force() {
         .unwrap()
         .contains("skipped to prevent spam"));
 }
+
+#[test]
+fn sync_settings_have_defaults_and_refuse_bad_values() {
+    use astrea_sda_api::services::pipeline::SyncSettings;
+    let parse = |vars: &'static [(&str, &str)]| {
+        SyncSettings::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        })
+    };
+
+    let defaults = parse(&[]).unwrap();
+    assert_eq!(defaults.max_age_hours, 6.0);
+    assert_eq!(defaults.groups, CelesTrakGroup::CURATED.to_vec());
+
+    let set = parse(&[
+        ("DISCOVERY_SYNC_GROUPS", "stations"),
+        ("PIPELINE_MAX_AGE_HOURS", "0.5"),
+    ])
+    .unwrap();
+    assert_eq!((set.groups.len(), set.max_age_hours), (1, 0.5));
+
+    for (name, vars) in [
+        (
+            "DISCOVERY_SYNC_GROUPS",
+            &[("DISCOVERY_SYNC_GROUPS", "stattions")][..],
+        ),
+        (
+            "PIPELINE_MAX_AGE_HOURS",
+            &[("PIPELINE_MAX_AGE_HOURS", "six")][..],
+        ),
+        (
+            "PIPELINE_MAX_AGE_HOURS",
+            &[("PIPELINE_MAX_AGE_HOURS", "NaN")][..],
+        ),
+        (
+            "PIPELINE_MAX_AGE_HOURS",
+            &[("PIPELINE_MAX_AGE_HOURS", "-1")][..],
+        ),
+    ] {
+        let error = parse(vars).unwrap_err();
+        assert!(error.starts_with(name), "{error}");
+    }
+}

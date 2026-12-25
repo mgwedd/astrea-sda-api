@@ -3,7 +3,12 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-healthcheckPath = "/health"
+# Railway calls this once per deployment, before it moves traffic to the new version. Readiness
+# (storage reachable) is therefore the right gate: a deployment that cannot reach its database
+# must not replace a working one.
+healthcheckPath = "/ready"
 healthcheckTimeout = 60
+# Longer than SHUTDOWN_GRACE_SECS (25), so in-flight requests finish before SIGKILL.
+drainingSeconds = 30
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 5

@@ -1,50 +1,28 @@
 #!/usr/bin/env bash
-set -e
+# Opens one of the API documentation front ends.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-echo "============================================================"
-echo "🛰️  Astrea SDA API - Interactive OpenAPI UI Launcher"
-echo "============================================================"
-echo ""
-echo "Available Interactive UI Modes:"
-echo "  1) Axum Live API + Swagger UI & Redoc"
-echo "     Runs cargo run. Interactive Swagger UI: http://localhost:8080/"
-echo "     Redoc documentation view: http://localhost:8080/docs"
-echo ""
-echo "  2) Fern Interactive Docs Dev Portal"
-echo "     Runs 'fern docs dev' for live multi-language SDK playground."
-echo ""
-echo "  3) Static HTML UI Preview"
-echo "     Serves api-docs/index.html on http://localhost:8000"
-echo ""
-echo "  4) Generate Local JWT Token"
-echo "     Generates a valid Bearer token for authenticating in Swagger UI / Fern Docs / Docker"
-echo "============================================================"
-
-MODE="${1:-1}"
-
-case "$MODE" in
-  1|"server"|"swagger")
-    echo "🚀 Launching Axum Astrea SDA API Server..."
-    export PATH="$HOME/.cargo/bin:$PATH"
-    cargo run
+case "${1:-server}" in
+  1 | server | swagger)
+    echo "Swagger UI: http://localhost:8080/"
+    ./scripts/setup-keys.sh
+    # In-memory storage, reachable from this machine only.
+    ASTREA_ENV=development HOST=127.0.0.1 exec cargo run --locked
     ;;
-  2|"fern")
-    echo "🌿 Launching Fern Docs Dev Portal..."
-    fern docs dev
+  2 | fern)
+    exec npx --yes fern-api@5.143.1 docs dev
     ;;
-  3|"static"|"html")
-    echo "🌐 Launching local HTTP server for api-docs/index.html..."
-    python3 -m http.server 8000 --directory api-docs
+  3 | static | html)
+    echo "http://localhost:8000"
+    exec python3 -m http.server 8000 --bind 127.0.0.1 --directory api-docs
     ;;
-  4|"jwt"|"token")
-    ./scripts/make-jwt.sh "${2:-admin_user}" "${3:-admin}"
+  4 | jwt | token)
+    exec ./scripts/make-jwt.sh "${2:-admin_user}" "${3:-admin}"
     ;;
   *)
-    echo "Usage: ./scripts/dev-ui.sh [1|2|3|4|server|fern|static|jwt]"
-    exit 1
+    echo "usage: $0 [server|fern|static|jwt [subject] [role]]" >&2
+    exit 2
     ;;
 esac
-

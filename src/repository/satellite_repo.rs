@@ -37,6 +37,14 @@ impl SatelliteRepository {
         let provider: Arc<dyn DataProvider> = if let (Some(url), Some(key)) =
             (set("SUPABASE_URL"), set("SUPABASE_ANON_KEY"))
         {
+            // Row-level security lets the anon key read only; writes need the service role.
+            let key = set("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_else(|| {
+                tracing::warn!(
+                    "SUPABASE_SERVICE_ROLE_KEY is not set: the shipped row-level security \
+                     policies refuse every write made with SUPABASE_ANON_KEY"
+                );
+                key
+            });
             Arc::new(SupabaseDataProvider::new(url, key))
         } else if let Some(url) = set("POSTGRES_URI").or_else(|| set("DATABASE_URL")) {
             let pg = PostgresDataProvider::connect(&url)

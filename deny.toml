@@ -1,0 +1,62 @@
+# Dependency policy, checked in CI and by `make deny` (https://embarkstudios.github.io/cargo-deny).
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained crates fail only when we depend on them directly.
+unmaintained = "workspace"
+unsound = "all"
+# Every entry needs a reason and a way out. Fixable advisories do not belong here: update Cargo.lock.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa timing side channel; no fixed release. Used only to parse and generate keys: signing and verification go through aws-lc-rs" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; sgp4 and sqlx expose its types" },
+
+    # reqwest 0.11 (ours, and required by postgrest 1.6). Remove with the move to reqwest 0.12.
+    { id = "RUSTSEC-2026-0258", reason = "h2 0.3, client side only: Supabase and the element-set feed" },
+    # Its rustls 0.21 stack is compiled in through postgrest, but reqwest 0.11 picks native-tls
+    # whenever that is enabled, as it is here. [bans] keeps these ids fixed in the rustls 0.23 stack.
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21, not used at run time" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21, not used at run time" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101, not used at run time" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101, not used at run time" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101, not used at run time" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101, not used at run time" },
+    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.25, not used at run time" },
+
+    # zip 1.1 is a build dependency of utoipa-swagger-ui 7, which unpacks one Swagger UI archive.
+    { id = "RUSTSEC-2026-0367", reason = "zip 1.1, build time only" },
+    { id = "RUSTSEC-2026-0368", reason = "zip 1.1, build time only" },
+    { id = "RUSTSEC-2026-0369", reason = "zip 1.1, build time only" },
+    { id = "RUSTSEC-2026-0429", reason = "zip 1.1, build time only" },
+    { id = "RUSTSEC-2026-0545", reason = "zip 1.1, build time only" },
+    { id = "RUSTSEC-2026-0548", reason = "zip 1.1, build time only" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # Certificate bundles (webpki-roots); file-level copyleft on data we do not modify.
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Ignored above for the old major versions; the ones in use must have the fix.
+deny = [
+    { crate = "rustls:>=0.22, <0.23.46", reason = "RUSTSEC-2026-0346, RUSTSEC-2026-0349" },
+    { crate = "rustls-webpki:>=0.102, <0.103.16", reason = "RUSTSEC-2026-0382" },
+    { crate = "webpki-roots:>=1.0, <1.0.10", reason = "RUSTSEC-2026-0381" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

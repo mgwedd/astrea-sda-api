@@ -764,7 +764,11 @@ impl DiscoveryPipeline {
     }
 
     /// Starts a background worker on a dedicated low-priority OS thread with an isolated Tokio runtime
-    pub fn start_background_sync(repo: SatelliteRepository, interval_hours: u64) {
+    pub fn start_background_sync(
+        repo: SatelliteRepository,
+        settings: SyncSettings,
+        interval_hours: u64,
+    ) {
         std::thread::Builder::new()
             .name("ingestion-pipeline-worker".to_string())
             .spawn(move || {
@@ -782,19 +786,10 @@ impl DiscoveryPipeline {
 
                 rt.block_on(async move {
                     let interval_hours = interval_hours.max(1);
-                    let groups_env = std::env::var("DISCOVERY_SYNC_GROUPS")
-                        .unwrap_or_else(|_| "curated".to_string());
-                    let groups = CelesTrakGroup::parse_groups(&groups_env).unwrap_or_else(|e| {
-                        error!(
-                            "Invalid DISCOVERY_SYNC_GROUPS ('{}'): {}. Falling back to 'curated'",
-                            groups_env, e
-                        );
-                        CelesTrakGroup::CURATED.to_vec()
-                    });
-                    let max_age_hours: f64 = std::env::var("PIPELINE_MAX_AGE_HOURS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(interval_hours as f64);
+                    let SyncSettings {
+                        groups,
+                        max_age_hours,
+                    } = settings;
 
                     let group_names: Vec<&str> = groups.iter().map(|g| g.as_str()).collect();
                     info!(
@@ -826,6 +821,43 @@ impl DiscoveryPipeline {
                 error!("Failed discovery sync for group {}: {}", group.as_str(), e);
             }
         }
+    }
+}
+
+/// What the background worker synchronises, from `DISCOVERY_SYNC_GROUPS` and
+/// `PIPELINE_MAX_AGE_HOURS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncSettings {
+    pub groups: Vec<CelesTrakGroup>,
+    /// Groups synchronised more recently than this are skipped. Also the default of
+    /// `POST /v1/pipelines/sync`.
+    pub max_age_hours: f64,
+}
+
+impl SyncSettings {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let set = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+        let groups = set("DISCOVERY_SYNC_GROUPS").unwrap_or_else(|| "curated".to_string());
+        let max_age_hours = match set("PIPELINE_MAX_AGE_HOURS") {
+            None => 6.0,
+            Some(raw) => raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|h| h.is_finite() && *h >= 0.0)
+                .ok_or_else(|| {
+                    format!("PIPELINE_MAX_AGE_HOURS={raw:?}: expected a number of hours, 0 or more")
+                })?,
+        };
+        Ok(Self {
+            groups: CelesTrakGroup::parse_groups(&groups)
+                .map_err(|e| format!("DISCOVERY_SYNC_GROUPS={groups:?}: {e}"))?,
+            max_age_hours,
+        })
     }
 }
 

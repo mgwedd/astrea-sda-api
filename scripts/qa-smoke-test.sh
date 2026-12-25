@@ -1,75 +1,64 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Astrea SDA API - Automated QA Smoke Test Runner
-# ==============================================================================
-set -e
+# Read-only smoke test of a running API; safe to point at any deployment.
+#
+#   API_URL  base URL (default http://localhost:8080)
+#   TOKEN    access token; for a local URL one is signed with .keys/ when it is unset
+#   CURL_CA_BUNDLE  CA file, if the certificate is not publicly trusted (caddy/README.md)
+set -euo pipefail
 
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 API_URL="${API_URL:-http://localhost:8080}"
-echo "=========================================================="
-echo "🛰️  Astrea SDA API Smoke Test Suite"
-echo "Target URL: $API_URL"
-echo "=========================================================="
+API_URL="${API_URL%/}"
 
-# Colors
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-NC='\033[0m'
+command -v jq > /dev/null || { echo "jq is required" >&2; exit 1; }
 
-pass() { echo -e "${GREEN}✔ PASS:${NC} $1"; }
-fail() { echo -e "${RED}✖ FAIL:${NC} $1"; exit 1; }
+if [ -z "${TOKEN:-}" ]; then
+  case "$API_URL" in
+    http://localhost:* | http://127.0.0.1:* | https://localhost:* | https://sda.localtest.me:*)
+      TOKEN="$(./scripts/make-jwt.sh -q smoke-test viewer 300)" ;;
+    *) echo "set TOKEN to an access token for $API_URL" >&2; exit 2 ;;
+  esac
+fi
 
-# 1. OpenAPI Docs
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$API_URL/swagger-ui/")
-[ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "303" ] || [ "$HTTP_CODE" = "307" ] && pass "Swagger UI Accessible (/swagger-ui/)" || fail "Swagger UI failed ($HTTP_CODE)"
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+failed=0
 
-# 2. Auth: Signup Editor
-EMAIL="qa-run-$(date +%s)@astrealabs.com"
-LOGIN_RES=$(curl -s -X POST "$API_URL/v1/auth/signup" \
+# check <name> <expected status> <jq condition or -> <curl arguments...>
+check() {
+  local name="$1" expected="$2" condition="$3" status
+  shift 3
+  status="$(curl -sS --max-time 60 -o "$body" -w '%{http_code}' "$@")" || status="no answer"
+  if [ "$status" != "$expected" ]; then
+    echo "FAIL  $name: status $status, expected $expected"
+  elif [ "$condition" != "-" ] && ! jq -e "$condition" "$body" > /dev/null 2>&1; then
+    echo "FAIL  $name: unexpected body: $(head -c 300 "$body")"
+  else
+    echo "PASS  $name"
+    return
+  fi
+  failed=$((failed + 1))
+}
+
+# From a file descriptor, so the token does not show up in the process list.
+authorized() {
+  local name="$1" expected="$2" condition="$3"
+  shift 3
+  check "$name" "$expected" "$condition" -K <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN") "$@"
+}
+
+echo "Smoke test: $API_URL"
+check "liveness" 200 - "$API_URL/health"
+check "readiness" 200 - "$API_URL/ready"
+check "OpenAPI document" 200 '.paths | length > 0' "$API_URL/api-docs/openapi.json"
+check "no token gets 401" 401 - "$API_URL/v1/satellites?limit=1"
+authorized "token accepted" 200 '.sub | length > 0' "$API_URL/v1/auth/me"
+authorized "satellite list" 200 '.data | type == "array"' "$API_URL/v1/satellites?limit=1"
+authorized "decay watch" 200 '.objects | type == "array"' "$API_URL/v1/satellites/decay-watch?limit=1"
+authorized "collision probability" 200 '.collisionProbability >= 0 and .collisionProbability <= 1' \
   -H "Content-Type: application/json" \
-  -d "{\"email\":\"$EMAIL\",\"password\":\"P@ssword12345!\",\"role\":\"editor\"}")
-TOKEN=$(echo "$LOGIN_RES" | jq -r .token)
-[ "$TOKEN" != "null" ] && [ -n "$TOKEN" ] && pass "User Signup & JWT Issuance" || fail "Signup failed: $LOGIN_RES"
+  -d '{"missDistanceKm":0.5,"relativeVelocityKms":10,"hardBodyRadiusM":10,"sigma1M":100,"sigma2M":100}' \
+  "$API_URL/v1/conjunctions/collision-probability"
 
-# 3. Auth: Profile
-ME_ROLE=$(curl -s "$API_URL/v1/auth/me" -H "Authorization: Bearer $TOKEN" | jq -r .role)
-[ "$ME_ROLE" = "editor" ] && pass "Profile Verified (/v1/auth/me - Role: $ME_ROLE)" || fail "Profile mismatch ($ME_ROLE)"
-
-# 4. Satellites: Create
-CREATE_RES=$(curl -s -X POST "$API_URL/v1/satellites" \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{
-    "name": "ATLAS CENTAUR 2",
-    "lineOne": "00694U 63047A   21239.66170074  .00000250  00000-0  20987-4 0  9994",
-    "lineTwo": "00694  30.3579   8.5616 0584817  14.9507 346.7615 14.02868132898397"
-  }')
-SAT_ID=$(echo "$CREATE_RES" | jq -r .id)
-[ "$SAT_ID" != "null" ] && [ -n "$SAT_ID" ] && pass "Create Satellite ($SAT_ID)" || fail "Create failed: $CREATE_RES"
-
-# 5. Satellites: List (Protected: Requires Bearer Auth)
-COUNT=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/satellites?limit=1" | jq '.data | length')
-[ "$COUNT" -ge 1 ] && pass "List Satellites Paginated (Count: $COUNT)" || fail "List failed"
-
-# 6. Satellites: Overhead (Protected: Requires Bearer Auth; tests canonical /v1/satellites/overhead)
-OVERHEAD_ELEV=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/satellites/overhead?lat=13.923&lon=177.315&time=2021-08-27T16:00:00Z" | jq .elevation)
-[ "$OVERHEAD_ELEV" != "null" ] && [ -n "$OVERHEAD_ELEV" ] && pass "Overhead Search (/v1/satellites/overhead - Elevation: ${OVERHEAD_ELEV}°)" || fail "Overhead query failed"
-
-# 7. Satellites: Groundtrack GeoJSON (Protected: Requires Bearer Auth)
-FORMAT=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/satellites/$SAT_ID/groundtrack?start_time=2021-08-27T16:00:00Z&duration_minutes=30&step_seconds=60&format=geojson" | jq -r '.geojson.type // .type')
-([ "$FORMAT" = "Feature" ] || [ "$FORMAT" = "FeatureCollection" ]) && pass "Ground Track GeoJSON Validated (Type: $FORMAT)" || fail "Groundtrack invalid format: $FORMAT"
-
-# 8. Satellites: Illumination (Protected: Requires Bearer Auth)
-LIGHTING=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/satellites/$SAT_ID/illumination?lat=13.923&lon=177.315&time=2021-08-27T16:00:00Z" | jq -r .lightingState)
-[ -n "$LIGHTING" ] && [ "$LIGHTING" != "null" ] && pass "Illumination State ($LIGHTING)" || fail "Illumination failed"
-
-# 9. Satellites: Doppler (Protected: Requires Bearer Auth)
-DOPPLER=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/satellites/$SAT_ID/doppler?center_freq_hz=437500000&lat=13.923&lon=177.315&time=2021-08-27T16:00:00Z" | jq .dopplerShiftHz)
-[ -n "$DOPPLER" ] && [ "$DOPPLER" != "null" ] && pass "RF Doppler Shift Calculated (${DOPPLER} Hz)" || fail "Doppler failed"
-
-# 10. Astrodynamics: Solar Transits (Protected: Requires Bearer Auth)
-TRANSIT_TARGET=$(curl -s -H "Authorization: Bearer $TOKEN" "$API_URL/v1/transits/solar?lat=28.57&lon=-80.64&durationDays=1" | jq -r .target)
-[ "$TRANSIT_TARGET" = "Sun" ] && pass "Solar Transit Predictor (/v1/transits/solar)" || fail "Transit target mismatch: $TRANSIT_TARGET"
-
-echo "=========================================================="
-echo -e "${GREEN}🎉 All 10 Smoke Test Assertions Passed Successfully!${NC}"
-echo "=========================================================="
+[ "$failed" -eq 0 ] || { echo "$failed failed"; exit 1; }
+echo "all passed"

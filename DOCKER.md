@@ -1,214 +1,164 @@
-# 🐳 Astrea SDA API Containerization & Docker Guide
+# Containers and deployment
 
-Astrea SDA API provides enterprise-grade containerization with a 100% open-source, zero-account, zero-configuration gateway powered by **Caddy** (Apache 2.0).
+- [Production deployment](#production-deployment)
+- [Upgrading to the hardened version](#upgrading-to-the-hardened-version)
+- [Local stacks](#local-stacks)
 
----
+## The image
 
-## 🏗️ Architecture Overview
+`Dockerfile` builds an Alpine image with the API binary and the CesiumJS files for `/viewer`. It contains no reverse
+proxy: TLS terminates in front of it.
 
-The multi-container stack uses **Docker DNS Resolution** and an internal bridge network (`astrea-dev-net` / `astrea-net`). **No `localhost` hardcoding is used in service-to-service communications.**
-
-```
-                                  ┌─────────────────────────────┐
-                                  │      Client / Browser       │
-                                  └──────────────┬──────────────┘
-                                                 │
-                                                 │ HTTPS :8443 (sda.localtest.me)
-                                                 │ HTTP  :8888 (localhost)
-                                                 ▼
-                                  ┌─────────────────────────────┐
-                                  │    Caddy Gateway (OSS)      │
-                                  │       (caddy:2-alpine)      │
-                                  │   Automatic TLS (Internal)  │
-                                  └──────────────┬──────────────┘
-                                                 │
-                                                 ▼ Docker DNS: api:8080 (or host.docker.internal:8080)
-                                  ┌─────────────────────────────┐
-                                  │       Astrea SDA API        │
-                                  │   (Axum 0.7 + SGP4 Engine)  │
-                                  └──────┬───────────────┬──────┘
-                                         │               │
-                     Docker DNS: postgres:5432           │ Docker DNS: redis:6379
-                                         ▼               ▼
-                        ┌──────────────────┐   ┌──────────────────┐
-                        │   PostgreSQL 16  │   │     Redis 7      │
-                        │  (Generic Data)  │   │   (L2 Cache)     │
-                        └──────────────────┘   └──────────────────┘
-```
-
----
-
-## ⚡ Why Caddy & `localtest.me`?
-
-1. **Zero Account Signups & 100% Open Source**: Powered by Caddy (Apache 2.0, Go). No third-party SaaS accounts, no external auth keys, and no subscriptions.
-2. **Zero `/etc/hosts` Configuration**: Uses `sda.localtest.me`. `*.localtest.me` is a globally registered public domain whose DNS records permanently resolve to `127.0.0.1`. It works out of the box for any developer without modifying system files.
-3. **Automatic Local HTTPS**: Caddy's built-in Certificate Authority (`tls internal`) provisions and manages local TLS certificates automatically on the fly.
-4. **Convenient Endpoints**:
-   - `https://sda.localtest.me:8443/` (Redirects to Swagger UI)
-   - `https://sda.localtest.me:8443/docs` (ReDoc Interactive API Reference)
-   - `https://sda.localtest.me:8443/v1/...` (Direct API Endpoints)
-   - `https://sda.localtest.me:8443/sda/api/v1/...` (Subpath prefix alias)
-   - `http://localhost:8888` (HTTP fallback)
-   - `http://localhost:8880` (Direct container port)
-
----
-
-## 🚀 Build & Container Targets (`Makefile`)
-
-Astrea SDA API provides simple commands depending on your workflow:
+- Base images are pinned by digest, dependencies by `Cargo.lock`.
+- The test suite runs during the build, and a failing test fails the build.
+- The process runs as uid 10001 and cannot write to its own files. The root file system can be read-only.
+- It listens on port 8080. The image's health check calls `/health`.
+- `.dockerignore` admits only the files the build needs, so `.env`, `.keys/` and `.git` never reach the build context.
 
 ```bash
-# 1. Local host hot-reload (Postgres + Redis + Caddy routing to host cargo-watch instance)
-make dev-hot
-
-# 2. Fully containerized local dev stack (cargo-watch running inside Docker with Caddy)
-make dev
-
-# 3. Local production multi-container stack (compiled release image + Postgres + Redis + Caddy)
-make prod-run
-
-# 4. Optimized production container image build
-make prod
+make build                                         # astrea-sda-api:latest
+make build IMAGE=registry.example.com/sda:1.2.3
 ```
 
----
+## Production deployment
 
-### Option 1: Local Host Hot-Reload (`make dev-hot`)
+The API expects a load balancer or ingress that terminates TLS and forwards plain HTTP to port 8080.
+`docker-compose.yml` is for a workstation; do not deploy it.
 
-Spins up PostgreSQL, Redis, and Caddy in Docker while running your Rust application locally on your host machine via `cargo-watch`. Caddy uses `Caddyfile.dev-hot` to proxy requests via Docker DNS (`host.docker.internal:8080`) directly to your host process for sub-second hot reloading without container compilation delays:
+A minimal start with keys mounted as secrets:
 
 ```bash
-make dev-hot
+docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --stop-timeout 30 -p 10.0.0.10:8080:8080 \
+  -v /etc/astrea/keys:/run/secrets/astrea:ro \
+  -e RSA_PRIVATE_KEY_FILE=/run/secrets/astrea/rsa_private.pem \
+  -e RSA_PUBLIC_KEY_FILE=/run/secrets/astrea/rsa_public.pem \
+  -e POSTGRES_URI -e REDIS_URL -e BOOTSTRAP_ADMIN_EMAIL -e BOOTSTRAP_ADMIN_PASSWORD \
+  astrea-sda-api:latest
 ```
 
-- ⚡ **HTTPS Gateway**: `https://sda.localtest.me:8443` (or `https://localhost:8443`)
-- 🌐 **HTTP Gateway**: `http://sda.localtest.me:8888` (or `http://localhost:8888`)
-- 🗄️ **PostgreSQL**: `localhost:5432`
-- 💾 **Redis**: `localhost:6379`
+[README.md](README.md#configuration) lists every variable.
 
----
+### Checklist
 
-### Option 2: Containerized Local Dev (`make dev`)
+**Configuration**
 
-Runs the full application stack inside Docker containers using `cargo-watch` with source file volume mounts and Caddy:
+- [ ] `ASTREA_ENV` is unset or `production`.
+- [ ] `POSTGRES_URI` uses TLS with certificate verification (`?sslmode=verify-full`) and an account of its own. That
+      account owns the schema, because the API applies migrations at startup. For a private CA add `sslrootcert=/path/ca.pem`.
+- [ ] The signing key pair was generated for this deployment and is not the one from `.keys/`:
+      `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out rsa_private.pem` and
+      `openssl pkey -in rsa_private.pem -pubout -out rsa_public.pem`. The private key comes from a secret store and is
+      readable by uid 10001 only.
+- [ ] `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` are set for the first start. While they stay set, every
+      start resets that account to this password. Remove them if you manage the account another way.
+- [ ] `AUTH_ALLOW_SIGNUP` is unset, unless anyone may create a viewer account.
+- [ ] `CORS_ALLOWED_ORIGINS` is unset or lists exact origins.
+- [ ] `M2M_CLIENTS_FILE` contains only clients in use, each with its own key and the lowest sufficient role.
 
-```bash
-make dev
-```
+**Network**
 
-- ⚡ **HTTPS Gateway**: `https://sda.localtest.me:8443`
-- 🌐 **HTTP Gateway**: `http://localhost:8888`
-- ⚡ **Direct Container Port**: `http://localhost:8880`
-- 🗄️ **PostgreSQL Port**: `localhost:5433`
-- 💾 **Redis Port**: `localhost:6380`
-- **Live Source Mount**: Host repository directory (`.`) mounted to `/app`
-- **Compilation Caching**: Named volumes for `cargo_cache` and `target_cache`
+- [ ] Only the load balancer can reach port 8080.
+- [ ] The load balancer accepts TLS 1.2 or later and redirects or refuses plain HTTP.
+- [ ] `RATE_LIMIT_TRUSTED_PROXY_HOPS` equals the number of your own proxies that append to `X-Forwarded-For`. Too low, and all
+      clients behind the proxy share one limit; too high, and clients can choose their own address.
+- [ ] `MTLS_TRUSTED_CERT_HEADER` is unset, or the proxy verifies client certificates and overwrites the header as described in
+      [caddy/README.md](caddy/README.md#client-certificates-rfc-8705).
+- [ ] PostgreSQL and Redis are not reachable from outside. Redis requires a password and shares a
+      private network with the API: TLS to Redis (`rediss://`) has not been tested.
+- [ ] Outbound HTTPS to `celestrak.org` is allowed, or `DISCOVERY_FEED_URL` or `DISCOVERY_FEED_DIR` names another source, or
+      `ENABLE_DISCOVERY_PIPELINE=false`.
 
----
+**Operation**
 
-### Option 3: Local Production Multi-Container Stack (`make prod-run`)
+- [ ] The orchestrator uses `/health` for liveness and `/ready` for readiness. With `/ready` as a liveness check, a database
+      outage would restart every instance.
+- [ ] The stop timeout is longer than `SHUTDOWN_GRACE_SECS` (25 seconds).
+- [ ] With more than one instance, `REDIS_URL` is set. Without it, every instance counts rate limits on its own. Login lockouts
+      are counted per instance in any case.
+- [ ] CPU limits leave room for `MAX_EXPRESS_CORES` + `MAX_HEAVY_CORES` threads.
+- [ ] Database backups exist and a restore has been tried.
+- [ ] Logs are collected. Audit records (logins, lockouts, signups, token exchanges, rejected tokens) use the log target
+      `astrea::audit` and are written whatever `RUST_LOG` says. `LOG_FORMAT=json` writes one JSON object per line.
+- [ ] The image is deployed by digest, and the previous digest is recorded for a rollback. Migrations are not reversed by
+      deploying an older image; restore the backup if it cannot run with the new schema.
+- [ ] After the deployment, `API_URL=https://... TOKEN=... make smoke` passes. It only reads.
 
-Runs the compiled production container image locally on your workstation alongside PostgreSQL, Redis, and Caddy to test the production build in a staging-equivalent environment before cloud deployment:
+**Key rotation.** The API verifies tokens with one public key. Replacing the pair ends every session at once, and clients have to
+log in again. Do this immediately if the private key may have leaked.
 
-```bash
-make prod-run
-```
+### Railway
 
-- ⚡ **HTTPS Gateway (Local Machine)**: `https://sda.localtest.me:8443`
-- 🌐 **HTTP Gateway**: `http://localhost:8888`
-- ⚡ **Direct Production API**: `http://localhost:8880`
-- 🗄️ **PostgreSQL**: `postgres:5432` (Docker DNS)
-- 💾 **Redis**: `redis:6379` (Docker DNS)
+`railway.toml` builds the `Dockerfile` and moves traffic to a new version once `/ready` answers. Set the variables of the
+checklist in the Railway service first: without storage and keys the new version refuses to start, and the old one keeps running.
 
-> [!NOTE]
-> In `docker-compose.yml`, the `caddy` service is assigned `profiles: [local, gateway]`. In true production deployments, `docker compose up` starts **only** the API and database services; Caddy only starts when `--profile local` is passed (handled automatically by `make prod-run`).
+CI deploys from `main` after all checks, if the repository secret `RAILWAY_TOKEN` exists. If Railway's own GitHub integration is
+connected as well, enable its "Wait for CI" option, or it deploys commits before they are checked. Railway builds the image again
+from the tested commit; it does not deploy the image CI tested.
 
----
+### Supabase
 
-### Option 4: Production Image Container Build (`make prod`)
+With `SUPABASE_URL` and `SUPABASE_ANON_KEY`, accounts come from Supabase Auth and data from its REST interface.
 
-Builds an optimized, unprivileged production container image (`astrea-sda-api:latest`) with automated build verification tests:
+- The API cannot apply migrations this way. Apply `migrations/` yourself, for example with the Supabase CLI.
+- An administrator sets a user's role in `app_metadata.role`. Values in `user_metadata`, which users can change, are ignored.
+- Row-level security applies to the anon key, and the policies in `migrations/` let it read but not write. Creating, changing and
+  synchronising satellites need `SUPABASE_SERVICE_ROLE_KEY`, which bypasses those policies; the API checks roles itself.
 
-```bash
-make prod
-```
+## Upgrading to the hardened version
 
----
+These changes need action when you upgrade from v0.11.0 or earlier:
 
-## ☁️ Cloud Production Networking vs. Local Workstations
+1. **Mode.** Unset `ASTREA_ENV` now means production. Provide storage and signing keys, or the API does not start.
+2. **Passwords.** Accounts whose passwords were stored as plain text can no longer log in, and there is no reset endpoint. Set
+   `BOOTSTRAP_ADMIN_*` to regain an administrator; other users need a new password hash or a new account. Treat the old
+   passwords as exposed.
+3. **Tokens.** Tokens without `iss`, `aud` and `nbf` are rejected. Users log in again.
+4. **Machine clients.** Register every client with its own key in `M2M_CLIENTS_FILE`. Assertions signed with the API's key no longer
+   work.
+5. **Proxies.** `RATE_LIMIT_TRUST_FORWARDED_FOR` and `TRUST_FORWARDED_FOR` stop startup. Use `RATE_LIMIT_TRUSTED_PROXY_HOPS`.
+6. **Database.** The migration identifies satellites by catalogue number. Rows it cannot attribute to an object move to
+   `element_set_quarantine`. Back up first.
+7. **Local volumes.** The compose files used to hard-code the database password `astreadbpass`. PostgreSQL applies a password only
+   when it creates the volume, so an existing one still has the old password. Either delete the volume, with its data
+   (`docker compose down -v`), or change the password to the one in `.env`:
 
-Astrea SDA API follows 12-factor cloud-native application standards:
+   ```bash
+   make keys
+   docker compose up -d postgres
+   docker compose exec postgres sh -c \
+     'psql -U astrea -d astrea_sda -c "ALTER USER astrea PASSWORD '"'"'$POSTGRES_PASSWORD'"'"'"'
+   ```
 
-```
-[ Real Cloud Production Architecture ]
-Client / Traffic ---> Cloud LB / Ingress (AWS ALB, GCP LB, Cloudflare, Envoy)
-                            │  (Terminates TLS, Rate Limiting, DDoS Protection)
-                            ▼  HTTP :8080
-                      [astrea-sda-api] (Pure Alpine + compiled Rust binary)
+   For the other stacks add `-f docker-compose.dev.yml` or `-f docker-compose.dev-hot.yml` after `docker compose`.
 
-[ Local Workstation Machine Architecture ]
-Developer Browser ---> Caddy Container (caddy:2-alpine, tls internal on :8443)
-                            │  (Simulates Cloud Edge / HTTPS locally on machine)
-                            ▼  Docker DNS :8080
-                      [astrea-sda-api] (or host.docker.internal:8080 in dev-hot)
-```
+## Local stacks
 
-1. **Production Containers Are Pure Application Containers**:
-   - `Dockerfile` compiles and packages **ONLY** the Rust binary (`astrea-sda-api`) on minimal Alpine.
-   - **Zero reverse proxy is baked into the production image**: No Caddy, no Nginx, and no supervisor processes.
-   - Designed to run behind standard cloud ingress controllers (AWS ALB / NLB, GCP Cloud Load Balancing, Cloudflare, Kubernetes Ingress-NGINX, Traefik, or Envoy).
+`make keys` creates `.keys/` and `.env`, and each command below runs it first. Compose refuses to start without the passwords in
+`.env`.
 
-2. **Caddy is Exclusively a Workstation / Developer Tool**:
-   - Caddy runs as an independent, official container (`caddy:2-alpine`) solely for local development and local staging on developer machines.
-   - It simulates the cloud load balancer locally, providing automatic TLS certificates (`tls internal`) without modifying `/etc/hosts` or installing custom cert tools.
-
----
-
-## 🛡️ Production vs. Development Separation Matrix
-
-| Feature | Production Container (`Dockerfile`) | Development Stack (`Dockerfile.dev`) | Local Prod Stack (`make prod-run`) |
+| | `make dev-hot` | `make dev` | `make prod-run` |
 | :--- | :--- | :--- | :--- |
-| **Image Contents** | Pure Rust binary (`astrea-sda-api`) | Rust compiler toolchain + `cargo-watch` | Pure Rust binary (`astrea-sda-api`) |
-| **Reverse Proxy Baked In** | ❌ **None** (pure 12-factor container) | ❌ **None** in container | ❌ **None** in container |
-| **TLS / Edge Gateway** | Cloud Load Balancer (ALB, GCP LB, Cloudflare) | Standalone Caddy container (`caddy:2-alpine`) | Standalone Caddy container (via `--profile local`) |
-| **Build Type** | Multi-stage release (`--release`) | Debug with `cargo-watch` hot reload | Multi-stage release (`--release`) |
-| **Test Verification** | Executes full `cargo test` in build stage | Interactive test execution | Verified during build |
-| **Container User** | Unprivileged `astrea:astrea` user | Developer user | Unprivileged `astrea:astrea` user |
-| **Dev Keys / `.keys/`** | ❌ **Excluded** (Injected via secrets or env) | ✅ Mounted from `.keys/` | ✅ Mounted from `.keys/` for local run |
-| **Source Code** | ❌ **Not mounted** in final runtime image | ✅ Host directory mounted | ❌ **Not mounted** (uses compiled binary) |
-| **Base Image** | Minimal `alpine:3.20` | `rust:1.80-alpine` dev toolchain | Minimal `alpine:3.20` |
+| Compose file | `docker-compose.dev-hot.yml` | `docker-compose.dev.yml` | `docker-compose.yml` |
+| API | On the host, `cargo watch` | Container, `cargo watch` (`Dockerfile.dev`) | Release image |
+| Mode | development | development | production |
+| Direct address | `http://localhost:8080` | `http://localhost:8880` | `http://localhost:8880` |
+| PostgreSQL | `127.0.0.1:5432` | `127.0.0.1:5433` | Not published |
+| Redis | `127.0.0.1:6379` | `127.0.0.1:6380` | Not published |
 
----
+All three put Caddy in front, at `https://sda.localtest.me:8443` and `http://localhost:8888`
+([caddy/README.md](caddy/README.md)). Containers publish their ports on `127.0.0.1` only. On Linux, `make dev-hot` makes the API
+itself listen on every interface, because Caddy reaches it over the Docker bridge; use a firewall on untrusted networks.
 
-## ⚙️ Environment Configuration
-
-Set these environment variables in `.env`, Kubernetes manifests, or cloud container services:
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `POSTGRES_URI` | `postgres://astrea:astreadbpass@postgres:5432/astrea_sda` | PostgreSQL connection string using Docker DNS |
-| `REDIS_URL` | `redis://redis:6379` | Redis L2 cache connection string using Docker DNS |
-| `HOST` | `0.0.0.0` | Container bind address |
-| `PORT` | `8080` | Container HTTP port |
-| `ENABLE_DISCOVERY_PIPELINE` | `true` | Background CelesTrak TLE sync worker |
-| `RSA_PRIVATE_KEY` | *(none)* | PEM string of RSA 2048 private key (for RS256 token signing) |
-| `RSA_PUBLIC_KEY` | *(none)* | PEM string of RSA 2048 public key (for RS256 token verification) |
-| `RSA_PRIVATE_KEY_FILE` | `.keys/rsa_private.pem` | Path to RSA private key PEM file |
-| `RSA_PUBLIC_KEY_FILE` | `.keys/rsa_public.pem` | Path to RSA public key PEM file |
-
----
-
-## 🧹 Cleaning Up Docker Resources
+In `docker-compose.yml` Caddy belongs to the profile `local`, which `make prod-run` enables.
 
 ```bash
-# Stop all running containers across dev, dev-hot, and prod
-make stop
+make logs     # follow the logs of make prod-run
+make stop     # stop all stacks, keep the data
+make clean    # also delete target/
 
-# Stop containers and clean target cache
-make clean
-
-# Stop containers and delete named volumes
-docker compose down -v
+# Delete the data as well
+docker compose --profile local down -v
 docker compose -f docker-compose.dev.yml down -v
 docker compose -f docker-compose.dev-hot.yml down -v
 ```
