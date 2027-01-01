@@ -15,6 +15,8 @@ REDIS_URL="redis://:$(env_value ASTREA_REDIS_PASSWORD)@127.0.0.1:6379"
 export POSTGRES_URI REDIS_URL
 export PORT=8080
 export ENABLE_DISCOVERY_PIPELINE=true
+# Caddy appends one X-Forwarded-For hop. The loopback API port can still be called directly.
+export RATE_LIMIT_TRUSTED_PROXY_HOPS=1
 
 # Caddy reaches the host through host.docker.internal. Docker Desktop forwards that to loopback; on
 # Linux it is the bridge address, so there the API has to listen on every interface.

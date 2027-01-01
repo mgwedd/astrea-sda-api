@@ -225,13 +225,15 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - run: npm install --global fern-api@5.143.1
-      - run: fern check --warnings
+          cache: npm
+          cache-dependency-path: ci/tools/package-lock.json
+      - run: npm ci --prefix ci/tools
+      - run: ci/tools/node_modules/.bin/fern check --warnings
       - name: Generate and package
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          fern generate --local ${VERSION:+--version "$VERSION"}
+          ci/tools/node_modules/.bin/fern generate --local ${VERSION:+--version "$VERSION"}
           mkdir dist
           for language in typescript python go java rust; do
             tar -czf "dist/astrea-sda-api-sdk-$language.tar.gz" -C "sdks/$language" .
@@ -283,7 +285,15 @@ jobs:
           persist-credentials: false
       # Railway builds the Dockerfile again from this commit, tests included.
       - if: env.RAILWAY_TOKEN != ''
-        run: npx --yes @railway/cli@5.91.2 up --service astrea-sda-api --ci
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ci/tools/package-lock.json
+      - if: env.RAILWAY_TOKEN != ''
+        run: npm ci --prefix ci/tools
+      - if: env.RAILWAY_TOKEN != ''
+        run: ci/tools/node_modules/.bin/railway up --service astrea-sda-api --ci
 
   deploy-docs:
     name: Publish the API documentation

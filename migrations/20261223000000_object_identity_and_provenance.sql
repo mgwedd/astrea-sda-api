@@ -6,7 +6,11 @@
 --
 -- Earlier versions keyed satellites by name, truncated catalogue numbers to five digits and
 -- stored the ingest time as the history epoch. Existing rows are re-derived from their TLE lines;
--- rows that cannot be attributed to an object are moved to element_set_quarantine, not dropped.
+-- rows that cannot be proven to name their own object are moved to element_set_quarantine, not
+-- dropped. The next feed sync brings quarantined objects back under their real numbers.
+
+-- Earlier versions kept passwords in this column as they were typed. '!' matches no password.
+UPDATE users SET password_hash = '!' WHERE password_hash NOT LIKE '$argon2%';
 
 -- Previously created only by the application at startup, never by a migration.
 CREATE TABLE IF NOT EXISTS pipeline_sync_history (
@@ -29,6 +33,16 @@ CREATE TABLE element_set_quarantine (
 );
 ALTER TABLE element_set_quarantine ENABLE ROW LEVEL SECURITY;
 
+-- Client assertions (RFC 7523) already exchanged for a token, until they expire.
+CREATE TABLE used_assertions (
+    client_id TEXT NOT NULL,
+    jti TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (client_id, jti)
+);
+CREATE INDEX used_assertions_expires_at ON used_assertions (expires_at);
+ALTER TABLE used_assertions ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE satellites
     ADD COLUMN norad_cat_id INTEGER,
     ADD COLUMN tle_epoch TIMESTAMPTZ,
@@ -40,7 +54,7 @@ ALTER TABLE tle_history
     ADD COLUMN source TEXT,
     ADD COLUMN fetched_at TIMESTAMPTZ;
 
--- Catalogue number and epoch of a stored pair, or no row if it cannot be attributed to an object.
+-- Catalogue number and epoch of a stored pair, or no row if they are unusable or unproven.
 CREATE FUNCTION astrea_legacy_identity(line_one TEXT, line_two TEXT)
 RETURNS TABLE (norad INTEGER, epoch TIMESTAMPTZ) LANGUAGE sql STABLE AS $$
     WITH fields AS (
@@ -65,9 +79,16 @@ RETURNS TABLE (norad INTEGER, epoch TIMESTAMPTZ) LANGUAGE sql STABLE AS $$
       AND p.norad = p.norad_two
       AND p.day_units >= 100000000
       AND p.day_units < 36700000000
-      -- Numbers below 25000 were all assigned before 1998. One with a 2000s launch designator is
-      -- a six-digit number that was truncated, and names a different, real object.
-      AND NOT (p.norad < 25000 AND COALESCE(p.launch_yy, 57) < 57)
+      -- The stored number may be the last five digits of a longer one, which names a different,
+      -- real object. A pair is kept only if that is ruled out:
+      -- * numbers below 10000 can come from 100000-109999, in use since July 2026 for objects
+      --   launched in any year (110000 and up are not issued yet);
+      -- * numbers from 70000 can only come from analyst objects (270000 and up);
+      -- * analyst objects have no launch designator;
+      -- * no object is launched after it was numbered: 24999 was issued in 1997, 39999 in 2014.
+      AND p.norad BETWEEN 10000 AND 69999
+      AND CASE WHEN p.launch_yy < 57 THEN 2000 ELSE 1900 END + p.launch_yy
+          <= CASE WHEN p.norad < 25000 THEN 1997 WHEN p.norad < 40000 THEN 2014 ELSE 2056 END
 $$;
 
 UPDATE satellites s
@@ -92,7 +113,7 @@ ORDER BY norad_cat_id, tle_epoch DESC, last_modified_date DESC, id;
 INSERT INTO element_set_quarantine
     (origin_table, satellite_id, name, line_one, line_two, recorded_at, reason)
 SELECT 'tle_history', h.satellite_id, s.name, h.line_one, h.line_two, h.created_at,
-       CASE WHEN h.norad_cat_id IS NULL THEN 'no usable catalogue number or epoch'
+       CASE WHEN h.norad_cat_id IS NULL THEN 'catalogue number or epoch unusable or unproven'
             ELSE 'object is not in the catalogue' END
 FROM tle_history h JOIN satellites s ON s.id = h.satellite_id
 WHERE NOT EXISTS (SELECT 1 FROM astrea_kept k WHERE k.norad_cat_id = h.norad_cat_id);
@@ -112,7 +133,7 @@ DELETE FROM tle_history h USING (
 INSERT INTO element_set_quarantine
     (origin_table, satellite_id, name, line_one, line_two, recorded_at, reason)
 SELECT 'satellites', s.id, s.name, s.line_one, s.line_two, s.last_modified_date,
-       CASE WHEN s.norad_cat_id IS NULL THEN 'no usable catalogue number or epoch'
+       CASE WHEN s.norad_cat_id IS NULL THEN 'catalogue number or epoch unusable or unproven'
             ELSE 'duplicate catalogue number' END
 FROM satellites s WHERE NOT EXISTS (SELECT 1 FROM astrea_kept k WHERE k.id = s.id);
 

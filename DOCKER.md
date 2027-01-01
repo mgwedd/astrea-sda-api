@@ -74,8 +74,15 @@ docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privile
 - [ ] The orchestrator uses `/health` for liveness and `/ready` for readiness. With `/ready` as a liveness check, a database
       outage would restart every instance.
 - [ ] The stop timeout is longer than `SHUTDOWN_GRACE_SECS` (25 seconds).
-- [ ] With more than one instance, `REDIS_URL` is set. Without it, every instance counts rate limits on its own. Login lockouts
-      are counted per instance in any case.
+- [ ] With more than one instance, `REDIS_URL` is set. Without it, every instance counts rate limits on its own. Login lockouts stay
+      in each process either way: ten failures from one client address lock that pair for 15 minutes, and thirty failures across
+      addresses add a two-second delay. An assertion is spent once in Postgres, or in Redis when that is the configured store, and
+      in the process only when neither is.
+- [ ] Behind one proxy that appends `X-Forwarded-For` (workstation Caddy does), set `RATE_LIMIT_TRUSTED_PROXY_HOPS=1`. The compose
+      files and `scripts/docker-dev-hot.sh` do. The API is also published on `127.0.0.1`. A client that connects there directly can
+      set `X-Forwarded-For`. That is accepted because the port is loopback-only.
+- [ ] Redis runs with `--maxmemory 256mb --maxmemory-policy noeviction`, so a full instance refuses new keys instead of evicting
+      assertion or rate-limit keys.
 - [ ] CPU limits leave room for `MAX_EXPRESS_CORES` + `MAX_HEAVY_CORES` threads.
 - [ ] Database backups exist and a restore has been tried.
 - [ ] Logs are collected. Audit records (logins, lockouts, signups, token exchanges, rejected tokens) use the log target
@@ -96,23 +103,29 @@ CI deploys from `main` after all checks, if the repository secret `RAILWAY_TOKEN
 connected as well, enable its "Wait for CI" option, or it deploys commits before they are checked. Railway builds the image again
 from the tested commit; it does not deploy the image CI tested.
 
+Drain the old version before the migration runs. The migration adds `NOT NULL` columns (`norad_cat_id`, `tle_epoch`, `tle_source`,
+`tle_fetched_at`). An old binary's inserts fail once those columns exist, including while it is still serving. `/ready` turning
+green on the new version does not order that.
+
 ### Supabase
 
 With `SUPABASE_URL` and `SUPABASE_ANON_KEY`, accounts come from Supabase Auth and data from its REST interface.
 
 - The API cannot apply migrations this way. Apply `migrations/` yourself, for example with the Supabase CLI.
 - An administrator sets a user's role in `app_metadata.role`. Values in `user_metadata`, which users can change, are ignored.
-- Row-level security applies to the anon key, and the policies in `migrations/` let it read but not write. Creating, changing and
-  synchronising satellites need `SUPABASE_SERVICE_ROLE_KEY`, which bypasses those policies; the API checks roles itself.
+- Row-level security applies to the anon key, and the policies in `migrations/` let it read `satellites` and `tle_history` but not
+  write. That read does not pass through the API, so it skips the API token check. Creating, changing and synchronising satellites
+  need `SUPABASE_SERVICE_ROLE_KEY`, which bypasses those policies; the API checks roles itself.
 
 ## Upgrading to the hardened version
 
 These changes need action when you upgrade from v0.11.0 or earlier:
 
 1. **Mode.** Unset `ASTREA_ENV` now means production. Provide storage and signing keys, or the API does not start.
-2. **Passwords.** Accounts whose passwords were stored as plain text can no longer log in, and there is no reset endpoint. Set
-   `BOOTSTRAP_ADMIN_*` to regain an administrator; other users need a new password hash or a new account. Treat the old
-   passwords as exposed.
+2. **Passwords.** The migration replaces a password that is not an argon2id hash with `!`. A backup taken after that migration does
+   not contain the old secret. A backup, or a replica restored from one, taken before it still does; treat those passwords as
+   exposed. Accounts left with `!` cannot log in, and there is no reset endpoint. Set `BOOTSTRAP_ADMIN_*` to regain an
+   administrator; other users need a new password hash or a new account.
 3. **Tokens.** Tokens without `iss`, `aud` and `nbf` are rejected. Users log in again.
 4. **Machine clients.** Register every client with its own key in `M2M_CLIENTS_FILE`. Assertions signed with the API's key no longer
    work.

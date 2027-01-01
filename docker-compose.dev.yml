@@ -43,7 +43,7 @@ services:
       - /tmp
     environment:
       REDIS_PASSWORD: "${ASTREA_REDIS_PASSWORD:?run ./scripts/setup-keys.sh to create .env}"
-    command: ["sh", "-c", 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
     ports:
       - "127.0.0.1:6380:6379"
     volumes:
@@ -75,6 +75,7 @@ services:
       POSTGRES_URI: "postgres://astrea:${ASTREA_DB_PASSWORD:?run ./scripts/setup-keys.sh to create .env}@postgres:5432/astrea_sda"
       REDIS_URL: "redis://:${ASTREA_REDIS_PASSWORD:?run ./scripts/setup-keys.sh to create .env}@redis:6379"
       ENABLE_DISCOVERY_PIPELINE: "true"
+      RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
       RUST_LOG: "info,astrea_sda_api=debug"
     volumes:
       - .:/app

@@ -42,7 +42,7 @@ services:
       - /tmp
     environment:
       REDIS_PASSWORD: "${ASTREA_REDIS_PASSWORD:?run ./scripts/setup-keys.sh to create .env}"
-    command: ["sh", "-c", 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
     volumes:
       - redis_data:/data
     networks:
@@ -83,6 +83,7 @@ services:
       BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:?run ./scripts/setup-keys.sh to create .env}"
       BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:?run ./scripts/setup-keys.sh to create .env}"
       ENABLE_DISCOVERY_PIPELINE: "${ENABLE_DISCOVERY_PIPELINE:-true}"
+      RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
     volumes:
       - ./.keys:/run/astrea-keys:ro
     networks:

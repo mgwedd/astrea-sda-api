@@ -5,9 +5,10 @@ use crate::auth::lockout::Lockout;
 use crate::auth::provider::{
     AuthProvider, BootstrapAdmin, MemoryAuthProvider, PostgresAuthProvider, SupabaseAuthProvider,
 };
+use crate::auth::replay::ReplayStore;
 use crate::auth::settings::AuthSettings;
 use crate::auth::{handlers, keys, password};
-use crate::config::Environment;
+use crate::config::{supabase_pair, Environment};
 use crate::services::ratelimit::{middleware::rate_limit_layer, RateLimits};
 use axum::http::{header::CACHE_CONTROL, HeaderValue};
 use axum::middleware::from_fn_with_state;
@@ -22,6 +23,7 @@ pub struct AuthState {
     pub settings: AuthSettings,
     pub clients: Arc<ClientRegistry>,
     pub(crate) lockout: Arc<Lockout>,
+    pub(crate) replay: Arc<ReplayStore>,
 }
 
 impl AuthState {
@@ -35,6 +37,7 @@ impl AuthState {
             settings,
             clients: Arc::new(clients),
             lockout: Arc::new(Lockout::new()),
+            replay: Arc::new(ReplayStore::memory()),
         }
     }
 
@@ -62,7 +65,7 @@ impl AuthState {
             );
         }
 
-        let supabase = set("SUPABASE_URL").zip(set("SUPABASE_ANON_KEY"));
+        let supabase = supabase_pair(&lookup)?;
         let postgres = set("POSTGRES_URI").or_else(|| set("DATABASE_URL"));
         if bootstrap.is_some() && (supabase.is_some() || postgres.is_none()) {
             tracing::warn!("BOOTSTRAP_ADMIN_* only applies to PostgreSQL accounts; ignored");
@@ -89,7 +92,17 @@ impl AuthState {
             machine_clients = clients.len(),
             "authentication configured"
         );
-        Ok(Self::new(provider, settings, clients))
+        let mut state = Self::new(provider, settings, clients);
+        // The database outlives Redis. Redis covers Supabase and development, which have no
+        // `used_assertions` table this process can write. Neither means this process only.
+        state.replay = Arc::new(if let Some(pool) = state.provider.assertion_pool() {
+            ReplayStore::postgres(pool)
+        } else if let Some(url) = set("REDIS_URL") {
+            ReplayStore::redis(&url)?
+        } else {
+            ReplayStore::memory()
+        });
+        Ok(state)
     }
 
     /// Built-in accounts, open signup, no machine clients: for tests and local tooling. Panics
@@ -148,13 +161,19 @@ mod tests {
     async fn production_without_an_account_backend_is_an_error() {
         let e = error(Environment::Production, &[]).await;
         assert!(e.starts_with("no account backend"), "{e}");
-        // Half of the Supabase pair is not a backend.
-        let e = error(
-            Environment::Production,
-            &[("SUPABASE_URL", "https://x.supabase.co")],
-        )
-        .await;
-        assert!(e.starts_with("no account backend"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn half_of_the_supabase_pair_is_an_error_even_with_another_backend() {
+        for (set, missing) in [
+            ("SUPABASE_URL", "SUPABASE_ANON_KEY"),
+            ("SUPABASE_ANON_KEY", "SUPABASE_URL"),
+        ] {
+            for environment in [Environment::Production, Environment::Development] {
+                let e = error(environment, &[(set, "https://x"), ("POSTGRES_URI", "x")]).await;
+                assert_eq!(e, format!("{set} is set without {missing}"));
+            }
+        }
     }
 
     #[tokio::test]

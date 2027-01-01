@@ -6,6 +6,7 @@ pub mod handlers;
 pub mod http;
 pub mod models;
 pub mod pagination;
+mod redis_link;
 pub mod repository;
 pub mod services;
 pub mod viewer;
@@ -177,6 +178,7 @@ pub fn build_router(
     config: &ServerConfig,
 ) -> Result<Router, String> {
     let cert_policy = auth::client_cert_policy_layer(&auth_state.settings);
+    let accounts = Some(auth_state.provider.clone());
     let auth_routes = auth::router_with_limits(auth_state, &limits);
 
     let api_routes = Router::new()
@@ -276,7 +278,7 @@ pub fn build_router(
             get(|| async { Redirect::temporary("/swagger-ui/") }),
         )
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        .merge(http::probes(repo))
+        .merge(http::probes_with_accounts(repo, accounts))
         .merge(viewer::router(
             std::env::var("VIEWER_ASSETS_DIR")
                 .ok()

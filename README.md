@@ -145,7 +145,7 @@ every request.
 ```
 
 The client signs an assertion with its own RSA key: `iss` and `sub` are its client id, `aud` is `astrea-sda-api`, `jti` is
-new for every request, and `exp` is at most 300 seconds after `iat`. It exchanges the assertion for an access token:
+new for every request, and `exp` is at most 300 seconds after `iat`. The same assertion is accepted once. It exchanges the assertion for an access token:
 
 ```bash
 curl -s -X POST "$API/v1/auth/token" -H "Content-Type: application/json" -d '{
@@ -216,7 +216,7 @@ opposites.
 | `RATE_LIMIT_REFILL_RATE` | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SECS` | Tokens per second for `TOKEN_BUCKET` |
 | `RATE_LIMIT_AUTH_MAX` | `10` | Requests per window to login, signup and token exchange |
 | `RATE_LIMIT_AUTH_WINDOW_SECS` | `60` | Length of that window |
-| `RATE_LIMIT_TRUSTED_PROXY_HOPS` | `0` | Number of your own proxies in front of the API. `0` ignores `X-Forwarded-For` |
+| `RATE_LIMIT_TRUSTED_PROXY_HOPS` | `0` | Proxies of yours in front of the API. `0` ignores `X-Forwarded-For`. The compose files and `make dev-hot` set `1`, because Caddy appends one address. A direct caller of the loopback API port can still set the header |
 | `RATE_LIMIT_REDIS_TIMEOUT_MS` | `250` | Wait for Redis before falling back to limits per process |
 | `RATE_LIMIT_PREFIX` | `rl:` | Prefix of the Redis keys |
 

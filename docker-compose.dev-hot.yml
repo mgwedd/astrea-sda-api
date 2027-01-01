@@ -43,7 +43,7 @@ services:
       - /tmp
     environment:
       REDIS_PASSWORD: "${ASTREA_REDIS_PASSWORD:?run ./scripts/setup-keys.sh to create .env}"
-    command: ["sh", "-c", 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
     ports:
       - "127.0.0.1:6379:6379"
     volumes:

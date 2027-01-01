@@ -172,9 +172,28 @@ field values. SGP4 itself is only checked to 0.05° near epoch.
 1. Whether self-registration should exist at all in production (this branch turns it off by default).
 2. Who the machine-to-machine clients are and how their public keys are registered (SEC-4).
 3. Which proxy terminates mTLS in production and from which addresses its header is trusted (SEC-5).
-4. Existing plaintext password rows cannot be migrated: those accounts need a reset (SEC-3).
+4. The migration replaces a password that is not an argon2id hash with `!` (SEC-3). A backup taken afterwards does not keep the old
+   secret. A backup or replica from before it still does, and those accounts cannot log in until an operator sets a new hash.
 5. Maximum TLE age a state may be served from (PHY-4).
 
 ## 7. Status
 
-Filled in as work lands on this branch; anything not listed is open.
+Closed on this branch: catalogue numbers that could be a truncated 9-digit id are quarantined (1); the listener caps connections and
+stops a slow header read (3); the catalogue cache is process-local and computed results are keyed by content revision (4, 8, 13, 27);
+an assertion is spent once in Postgres or Redis, and only in memory when neither is configured (5); password hashes that are not
+argon2id become `!` (6); catalogue and account pools time out, and database outages are 503 (7); sync time reads are errors, not a
+missing timestamp (9); ten failures from one client address lock that pair, and many addresses only slow the account (10, 11);
+a sync answers per group, holds the group lock, and skips freshness for a directory feed (14, 15, 32); compute quota and a full
+lane send `Retry-After` (19); non-JSON errors become `ErrorResponse`, and 401 carries `WWW-Authenticate` (20); each request is
+logged at info with status and latency (21); feed and Supabase errors omit the URL (23, 24); a wrong Supabase password is not a
+store outage (25); password hashing waits at most two seconds for a permit (26); batch upserts are one statement (28); `/ready`
+checks storage and the account store, and reuses the answer for a second (33); an unknown role and a half-set Supabase pair fail
+startup (35); Redis refuses eviction and workstation stacks trust one proxy hop (36); browsers can read the rate-limit and request-id
+headers (37); `x-request-id` must be a short token (39); a `clientId` cannot be an email address (40); CI installs Fern and the
+Railway CLI from a lockfile (41). `NOT NULL` columns during a rolling deploy, and anon-key reads that skip the API, are documented
+(29, 34). HSTS is one year and does not cover subdomains (38).
+
+Left open on purpose: compute starvation (2) and the maneuver and anomaly reactor (12) are outside this change. CI builds and
+smoke-tests the image locally; Railway rebuilds from the Dockerfile because no registry is configured (16). Signup returns a token
+only for a new address, and it is off in production by default (22). There is no metrics stack and no version endpoint (21). TLE
+history is kept, because deleting it would change maneuver and anomaly results (30).

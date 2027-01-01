@@ -4,6 +4,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::Argon2;
 use rand::RngCore;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -74,11 +75,15 @@ pub(crate) async fn verify(password: &str, stored: Option<String>) -> Result<boo
     run(move || verify_blocking(&password, stored.as_deref())).await
 }
 
+/// Longest a login or signup waits for a hashing permit. Past this the caller is told to retry,
+/// instead of queueing behind a flood with no bound.
+const HASH_WAIT: Duration = Duration::from_secs(2);
+
 async fn run<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    let permit = HASH_PERMITS
-        .acquire()
-        .await
-        .map_err(|e| format!("password worker: {e}"))?;
+    let permit = match tokio::time::timeout(HASH_WAIT, HASH_PERMITS.acquire()).await {
+        Ok(permit) => permit.map_err(|e| format!("password worker: {e}"))?,
+        Err(_) => return Err("unavailable: password hashing is busy".into()),
+    };
     tokio::task::spawn_blocking(move || {
         // Held by the work itself, not by the request, which may be cancelled first.
         let _permit = permit;

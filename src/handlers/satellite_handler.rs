@@ -151,7 +151,7 @@ pub struct PipelineGroupSyncDetail {
     pub synced_count: usize,
     /// Number of feed records refused by validation; the reasons are in the server log
     pub rejected_count: usize,
-    /// Freshness status: 'synced' (fetched from CelesTrak) or 'fresh' (skipped because records are within maxAgeHours)
+    /// `synced` (fetched), `fresh` (within maxAgeHours), `busy` (another sync holds the group) or `failed`
     pub status: String,
     /// UTC timestamp when this group was last synchronized from CelesTrak
     pub last_synced_at: Option<DateTime<Utc>>,
@@ -390,6 +390,24 @@ pub async fn delete_satellite(
     Ok(StatusCode::NO_CONTENT)
 }
 
+enum SyncFailure {
+    Storage,
+    Upstream,
+    Internal,
+}
+
+/// Feed failures are the discovery service. `storage:` is the catalogue. Anything else is this process.
+fn classify_sync_failure(detail: &str) -> SyncFailure {
+    let detail = detail.to_ascii_lowercase();
+    if detail.starts_with("storage:") {
+        SyncFailure::Storage
+    } else if detail.starts_with("feed ") {
+        SyncFailure::Upstream
+    } else {
+        SyncFailure::Internal
+    }
+}
+
 /// Trigger CelesTrak Pipeline Sync
 ///
 /// Triggers automated CelesTrak discovery pipeline synchronization for a specific satellite group. Protected by JWT auth (requires 'admin' role).
@@ -403,7 +421,9 @@ pub async fn delete_satellite(
         (status = 400, description = "Bad Request - Invalid or unknown satellite group", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 403, description = "Forbidden - Insufficient role permissions", body = ErrorResponse),
-        (status = 500, description = "Pipeline sync execution failed", body = ErrorResponse)
+        (status = 500, description = "Pipeline sync execution failed", body = ErrorResponse),
+        (status = 502, description = "Every requested group failed at the discovery feed", body = ErrorResponse),
+        (status = 503, description = "Catalogue storage failed and no group was synchronised", body = ErrorResponse)
     ),
     security(("bearer_auth" = [])),
     tag = "Pipelines"
@@ -433,27 +453,66 @@ pub async fn trigger_pipeline_sync(
     let mut total_synced = 0usize;
     let mut freshly_synced_count = 0usize;
     let mut skipped_fresh_count = 0usize;
+    let mut busy_count = 0usize;
+    let mut failed_storage = 0usize;
+    let mut failed_upstream = 0usize;
+    let mut failed_internal = 0usize;
+    let mut failure_log = Vec::new();
 
     for group in requested_groups {
-        let res = DiscoveryPipeline::sync_group_with_freshness(&repo, group, max_age_hours, force)
-            .await
-            .map_err(AppError::InternalServerError)?;
-
-        total_synced += res.synced_count;
-        if res.status == "synced" {
-            freshly_synced_count += 1;
-        } else {
-            skipped_fresh_count += 1;
+        let group_name = group.as_str().to_string();
+        match DiscoveryPipeline::sync_group_with_freshness(&repo, group, max_age_hours, force).await
+        {
+            Ok(res) => {
+                total_synced += res.synced_count;
+                match res.status.as_str() {
+                    "synced" => freshly_synced_count += 1,
+                    "busy" => busy_count += 1,
+                    _ => skipped_fresh_count += 1,
+                }
+                group_details.push(PipelineGroupSyncDetail {
+                    group: res.group,
+                    synced_count: res.synced_count,
+                    rejected_count: res.rejected_count,
+                    status: res.status,
+                    last_synced_at: res.last_synced_at,
+                    age_hours: res.age_hours,
+                });
+            }
+            Err(detail) => {
+                tracing::error!(group = %group_name, %detail, "pipeline group sync failed");
+                let kind = classify_sync_failure(&detail);
+                match kind {
+                    SyncFailure::Storage => failed_storage += 1,
+                    SyncFailure::Upstream => failed_upstream += 1,
+                    SyncFailure::Internal => failed_internal += 1,
+                }
+                failure_log.push(format!("{group_name}: {detail}"));
+                group_details.push(PipelineGroupSyncDetail {
+                    group: group_name,
+                    synced_count: 0,
+                    rejected_count: 0,
+                    status: "failed".to_string(),
+                    last_synced_at: None,
+                    age_hours: None,
+                });
+            }
         }
+    }
 
-        group_details.push(PipelineGroupSyncDetail {
-            group: res.group,
-            synced_count: res.synced_count,
-            rejected_count: res.rejected_count,
-            status: res.status,
-            last_synced_at: res.last_synced_at,
-            age_hours: res.age_hours,
-        });
+    let succeeded = freshly_synced_count + skipped_fresh_count;
+    if succeeded == 0 && (failed_storage + failed_upstream + failed_internal) > 0 {
+        let detail = failure_log.join("; ");
+        if failed_storage > 0 {
+            tracing::error!(%detail, "pipeline sync stopped on catalogue storage");
+            return Err(AppError::ServiceUnavailable(
+                "Catalogue storage is unavailable".to_string(),
+            ));
+        }
+        if failed_upstream > 0 && failed_internal == 0 {
+            return Err(AppError::BadGateway(detail));
+        }
+        return Err(AppError::InternalServerError(detail));
     }
 
     let group_label = if raw_input.trim().is_empty() {
@@ -467,7 +526,18 @@ pub async fn trigger_pipeline_sync(
         .map(|s| s.to_string())
         .collect();
 
-    let message = if skipped_fresh_count > 0 && freshly_synced_count == 0 {
+    let failed_count = failed_storage + failed_upstream + failed_internal;
+    let message = if failed_count > 0 && freshly_synced_count == 0 && skipped_fresh_count == 0 {
+        format!(
+            "{busy_count} groups are already being synchronised; {failed_count} groups failed. See the server log."
+        )
+    } else if failed_count > 0 {
+        format!(
+            "Synced {total_synced} satellites across {freshly_synced_count} groups; {skipped_fresh_count} were already fresh, {busy_count} were busy, and {failed_count} failed."
+        )
+    } else if busy_count > 0 && freshly_synced_count == 0 && skipped_fresh_count == 0 {
+        format!("Another sync already holds every requested group ({group_label}).")
+    } else if skipped_fresh_count > 0 && freshly_synced_count == 0 {
         format!(
             "All requested groups ({}) are up-to-date (within {:.1}h max age limit). CelesTrak requests were skipped to prevent spam. Pass ?force=true to override.",
             group_label, max_age_hours

@@ -3,7 +3,7 @@
 //! - `state`: `AuthState`, assembled at startup, and the `/v1/auth` router.
 //! - `settings`: signup, certificate-header and token-lifetime settings.
 //! - `provider`: account stores (`MemoryAuthProvider`, `PostgresAuthProvider`, `SupabaseAuthProvider`).
-//! - `password`, `lockout`: argon2id hashing and the per-account login lockout.
+//! - `password`, `lockout`, `replay`: argon2id hashing, login lockout and single-use assertions.
 //! - `keys`, `jwt`: signing keys and RS256 access tokens.
 //! - `claims`: token claims, the role and scope check, and the Axum extractor.
 //! - `clients`: registered machine clients and RFC 7523 assertions.
@@ -21,6 +21,7 @@ mod lockout;
 pub mod mtls;
 mod password;
 pub mod provider;
+mod replay;
 pub mod settings;
 pub mod state;
 

@@ -23,17 +23,21 @@ all of them.
 
 **Authorization.** A request needs the role and the scope for its action. Signup always creates a viewer.
 
-**Passwords.** They are stored as argon2id hashes. Ten failed logins lock an account for 15 minutes. The count is kept in each API
-process.
+**Passwords.** They are stored as argon2id hashes. Ten failed logins from one client address lock that pair for 15 minutes. Thirty
+failures across addresses slow that account by two seconds; the right password still works. The count is kept in each API process,
+keyed by the account and the client address. A correct login clears that pair and the account-wide count, not other addresses.
 
-**Machine clients.** Only clients registered by the operator can exchange an assertion for a token. Each one signs with its own key,
-and an assertion works once.
+**Machine clients.** Only clients registered by the operator can exchange an assertion for a token. Each one signs with its own key.
+An assertion is spent once in Postgres when that is the account store, otherwise in Redis when `REDIS_URL` is set, and in the API
+process only when neither is configured. If that shared store is configured and unreachable, token exchange fails rather than
+accepting the assertion again.
 
 **Certificate-bound tokens.** The API relies on the TLS-terminating proxy to report the client certificate, and only when
 `MTLS_TRUSTED_CERT_HEADER=true`. If callers can reach the API without passing that proxy, they can forge the header.
 
 **Load.** Requests are rate-limited per client, with a stricter limit for login, signup and token exchange. Computations are limited by
-size, by thread pool and per user. Requests have a time and a size limit.
+size, by thread pool and per user. Requests have a time and a size limit. The listener stops reading request headers after 10 seconds
+and accepts at most 256 connections. Completed requests are logged at info with the status and the latency.
 
 **Browsers.** Cross-origin calls are refused unless `CORS_ALLOWED_ORIGINS` allows the origin. The viewer keeps its token in memory only.
 Its content security policy allows `wasm-unsafe-eval` for CesiumJS, but not `unsafe-eval` ([docs/VIEWER.md](docs/VIEWER.md)).

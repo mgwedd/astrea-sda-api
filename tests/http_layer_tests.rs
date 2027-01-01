@@ -174,7 +174,7 @@ async fn every_response_carries_the_security_headers() {
         assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
         assert_eq!(
             reply.header("strict-transport-security"),
-            Some("max-age=31536000; includeSubDomains")
+            Some("max-age=31536000")
         );
         let csp = reply
             .header("content-security-policy")
@@ -213,6 +213,51 @@ async fn request_id_is_echoed_or_generated() {
     );
     assert!(Uuid::parse_str(&first).is_ok(), "{first}");
     assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn a_request_id_that_is_not_a_token_is_replaced() {
+    let app = create_router(SatelliteRepository::new(None).await);
+
+    for supplied in ["trace 1234", &"a".repeat(65), "id/fold"] {
+        let request = Request::get("/health")
+            .header("x-request-id", supplied)
+            .body(Body::empty())
+            .unwrap();
+        let id = send(&app, request)
+            .await
+            .header("x-request-id")
+            .unwrap()
+            .to_string();
+        assert!(Uuid::parse_str(&id).is_ok(), "{supplied:?} -> {id}");
+        assert_ne!(id, supplied);
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_login_body_is_json() {
+    let app = create_router(SatelliteRepository::new(None).await);
+    let request = Request::post("/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("not-json"))
+        .unwrap();
+    let reply = send(&app, request).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let content_type = reply.header("content-type").unwrap_or("");
+    assert!(content_type.contains("json"), "{content_type}");
+    assert_eq!(reply.json()["status"], 400);
+    assert!(reply.json()["error"].is_string());
+}
+
+#[tokio::test]
+async fn a_missing_token_names_the_challenge() {
+    let app = create_router(SatelliteRepository::new(None).await);
+    let reply = send(&app, get_request("/v1/satellites")).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.header("www-authenticate"),
+        Some("Bearer realm=\"astrea-sda-api\"")
+    );
 }
 
 // ── Errors ──────────────────────────────────────────────────────────────────

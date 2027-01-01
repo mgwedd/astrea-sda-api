@@ -484,7 +484,7 @@ async fn fetch_http(
             }
         }))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     let mut attempt = 1;
     loop {
@@ -517,8 +517,10 @@ async fn fetch_once(
         .send()
         .await
         .map_err(|e| {
-            let message = format!("Feed request failed: {e}");
-            if e.is_redirect() {
+            // `Display` for a reqwest error includes the URL, which can carry a feed token.
+            let redirected = e.is_redirect();
+            let message = format!("Feed request failed: {}", e.without_url());
+            if redirected {
                 FetchError::Permanent(message)
             } else {
                 FetchError::Transient(message)
@@ -680,27 +682,57 @@ impl DiscoveryPipeline {
         force: bool,
     ) -> Result<GroupSyncResult, String> {
         let group_str = group.as_str();
-        let last_synced = repo.get_pipeline_last_sync(group_str).await;
+        let last_synced = repo.get_pipeline_last_sync(group_str).await.map_err(|e| {
+            format!("storage: Cannot read the sync time for group {group_str}: {e}")
+        })?;
 
-        if let Some(last_sync) = last_synced {
-            let elapsed_secs = (Utc::now() - last_sync).num_seconds().max(0) as f64;
-            let age_hours = elapsed_secs / 3600.0;
+        // A directory feed is this machine's files. Freshness exists to avoid hammering a remote
+        // catalogue, so a local file is always read.
+        if !matches!(feed, FeedSource::Directory(_)) {
+            if let Some(last_sync) = last_synced {
+                let elapsed_secs = (Utc::now() - last_sync).num_seconds().max(0) as f64;
+                let age_hours = elapsed_secs / 3600.0;
 
-            if !force && max_age_hours > 0.0 && age_hours < max_age_hours {
-                info!(
-                    "Group '{}' is up to date (synced {:.2}h ago, max age: {:.1}h). Skipping feed request to avoid spamming.",
-                    group_str, age_hours, max_age_hours
-                );
+                if !force && max_age_hours > 0.0 && age_hours < max_age_hours {
+                    info!(
+                        "Group '{}' is up to date (synced {:.2}h ago, max age: {:.1}h). Skipping feed request to avoid spamming.",
+                        group_str, age_hours, max_age_hours
+                    );
+                    return Ok(GroupSyncResult {
+                        group: group_str.to_string(),
+                        synced_count: 0,
+                        rejected_count: 0,
+                        status: "fresh".to_string(),
+                        last_synced_at: Some(last_sync),
+                        age_hours: Some(age_hours),
+                    });
+                }
+            }
+        }
+
+        // After the freshness decision: the lock is held across the download, and a connection
+        // left idle in that transaction is not covered by statement_timeout.
+        let _guard = match repo.provider.lock_group(group_str).await {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                info!("Group '{group_str}' is already being synchronised");
+                let age_hours = last_synced
+                    .map(|last_sync| (Utc::now() - last_sync).num_seconds().max(0) as f64 / 3600.0);
                 return Ok(GroupSyncResult {
                     group: group_str.to_string(),
                     synced_count: 0,
                     rejected_count: 0,
-                    status: "fresh".to_string(),
-                    last_synced_at: Some(last_sync),
-                    age_hours: Some(age_hours),
+                    status: "busy".to_string(),
+                    last_synced_at: last_synced,
+                    age_hours,
                 });
             }
-        }
+            Err(e) => {
+                return Err(format!(
+                    "storage: Cannot lock group {group_str} for synchronisation: {e}"
+                ))
+            }
+        };
 
         info!(
             "Fetching discovery feed for group '{}' (force={}, max_age_hours={:.1})...",
@@ -728,12 +760,14 @@ impl DiscoveryPipeline {
         let outcome = repo
             .batch_upsert_satellites(parsed.accepted, &provenance, 500)
             .await
-            .map_err(|e| format!("Batch upsert failed for group {}: {}", group_str, e))?;
+            .map_err(|e| format!("storage: Batch upsert failed for group {group_str}: {e}"))?;
 
         repo.record_pipeline_sync(group_str, outcome.changed())
             .await
             .map_err(|e| {
-                format!("Group {group_str} was stored, but its sync time was not recorded: {e}")
+                format!(
+                    "storage: Group {group_str} was stored, but its sync time was not recorded: {e}"
+                )
             })?;
 
         info!(
@@ -765,7 +799,8 @@ impl DiscoveryPipeline {
         Ok(res.synced_count)
     }
 
-    /// Starts a background worker on a dedicated low-priority OS thread with an isolated Tokio runtime
+    /// Starts a background worker on a dedicated thread with its own current-thread Tokio runtime.
+    /// The thread keeps the process's normal scheduling priority.
     pub fn start_background_sync(
         repo: SatelliteRepository,
         settings: SyncSettings,

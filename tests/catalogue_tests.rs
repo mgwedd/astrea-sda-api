@@ -58,8 +58,11 @@ async fn upsert(repo: &SatelliteRepository, records: Vec<NamedElementSet>) -> Up
 
 async fn find(repo: &SatelliteRepository, norad: u32) -> Satellite {
     let all = repo.list_satellites().await.unwrap();
-    let mut matching = all.into_iter().filter(|s| s.norad_cat_id == norad);
-    let satellite = matching.next().expect("object is not in the catalogue");
+    let mut matching = all.iter().filter(|s| s.norad_cat_id == norad);
+    let satellite = matching
+        .next()
+        .expect("object is not in the catalogue")
+        .clone();
     assert!(matching.next().is_none(), "object {norad} is stored twice");
     satellite
 }
