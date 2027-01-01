@@ -74,9 +74,8 @@ locals {
 
   helm_values = {
     caCertificates = coalesce(var.rds_ca_bundle, one(data.http.rds_ca[*].response_body))
-    # ALB appends the client address. The chart default RATE_LIMIT_TRUSTED_PROXY_HOPS=0 ignores
-    # X-Forwarded-For. Set it to the number of appending proxies (ALB, then the ingress) to
-    # rate-limit each client. The retired RATE_LIMIT_TRUST_FORWARDED_FOR stops the process.
+    # The ALB appends the client address to X-Forwarded-For. A proxy of yours in front of it adds one.
+    config       = { RATE_LIMIT_TRUSTED_PROXY_HOPS = "1" }
     nodeSelector = merge({ "kubernetes.io/arch" = "amd64" }, var.fips_nodes ? { "karpenter.sh/nodepool" = "${var.name}-fips" } : {})
 
     ingress = {

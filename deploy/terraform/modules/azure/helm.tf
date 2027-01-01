@@ -13,9 +13,8 @@ locals {
       deployment = yamlencode({
         spec = { template = { spec = { securityContext = { seccompProfile = { type = "RuntimeDefault" } } } } }
       })
-      # Local keeps the client's address at the gateway. The API still rate-limits by the gateway
-      # pod, because it does not trust an appended X-Forwarded-For. Audit events have no client
-      # address. The health probe settings Azure adds only fit the other mode, so they are removed.
+      # Local keeps the client's address, which the gateway appends to X-Forwarded-For. The health
+      # probe settings Azure adds only fit the other mode, so they are removed.
       service = yamlencode({
         metadata = {
           annotations = {
@@ -32,6 +31,8 @@ locals {
 
   helm_values = merge(
     {
+      # The Gateway's proxy appends the client address to X-Forwarded-For.
+      config       = { RATE_LIMIT_TRUSTED_PROXY_HOPS = "1" }
       nodeSelector = { "kubernetes.io/arch" = "amd64" }
 
       gateway = {

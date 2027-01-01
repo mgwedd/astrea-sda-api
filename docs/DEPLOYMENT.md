@@ -22,7 +22,7 @@ cloud account, cluster or host yet. Rehearse in a test environment.
 
 | Target | Tools | You provide |
 | --- | --- | --- |
-| Clouds | Terraform 1.11+, Docker, the cloud's CLI (Azure: also `kubelogin`) | Account with admin rights, DNS name, certificate |
+| Clouds | Terraform 1.12+, Docker, the cloud's CLI (Azure: also `kubelogin`) | Account with admin rights, DNS name, certificate |
 | Existing cluster | Helm 3 or 4, `kubectl`, Kubernetes 1.30+ | PostgreSQL 16, Redis, image registry, ingress controller or gateway |
 | RKE2, k3s | Docker 28+ on a connected machine | Linux hosts with systemd, DNS name, certificate |
 | Compose | Docker Desktop, or Docker Engine with Compose | 2 cores and 4 GB free |

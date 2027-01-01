@@ -61,8 +61,8 @@ with a single client address. The Compose Caddyfile does that, so its stack sets
 Cloud, Azure and Traefik append; count each of them. A count that is too high lets a caller choose
 the rate-limit key. Audit events include the client address used for the limit.
 
-`externalTrafficPolicy: Local` makes the proxy see the client as its TCP peer. The API pod still
-sees the proxy, unless the header rule above is met. Audit events do not include the client address.
+`externalTrafficPolicy: Local` makes the proxy see the client as its TCP peer. Without
+it the address that the proxy appends is a node's.
 
 ## Behaviour to know
 

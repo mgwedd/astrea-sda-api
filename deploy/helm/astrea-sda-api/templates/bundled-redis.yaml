@@ -30,6 +30,11 @@ spec:
     metadata:
       labels:
         {{- include "astrea.labels" $scope | nindent 8 }}
+      {{- with .Values.secrets.revision }}
+      # Redis reads its password when it starts, so it restarts together with the API.
+      annotations:
+        astrea/secret-revision: {{ . | quote }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false

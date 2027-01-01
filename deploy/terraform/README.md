@@ -19,7 +19,7 @@ run in a test account and read the plan.
 
 ## Run
 
-Needs Terraform 1.11 or later, the cloud's CLI signed in, and for Azure `kubelogin`.
+Needs Terraform 1.12 or later, the cloud's CLI signed in, and for Azure `kubelogin`.
 
 ```sh
 cd deploy/terraform/envs/aws                      # or gcp, azure
@@ -101,6 +101,8 @@ Same roots, other variables.
 - The Gateway API and the Key Vault encryption of Secrets are set through `azapi`, because `azurerm`
   has no arguments for them. Check after upgrading `azurerm` that an unrelated change to the cluster
   leaves both settings alone.
+- The management lock also refuses the deletion of a node pool, which Terraform does when the VM size or
+  another fixed property changes. Lift it for that work, as described above.
 - Virtual network flow logs stop when the log storage's key changes, so that key is not rotated
   automatically. To rotate it, turn the flow log off and on again.
 - `EncryptionAtHost` has to be registered in the subscription before `host_encryption = true`.

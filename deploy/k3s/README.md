@@ -84,11 +84,16 @@ The bundled PostgreSQL lives on one node's disk. For a service that survives the
 PostgreSQL and Redis outside the cluster, with their own replication, and add:
 
 ```sh
-./install-app.sh --hostname astrea.example.internal --values /root/ha.yaml
+./install-app.sh --hostname astrea.example.internal \
+  --tls-cert fullchain.pem --tls-key key.pem --admin-email admin@example.internal \
+  --database-url-file /root/database-url --redis-url-file /root/redis-url --values /root/ha.yaml
 ```
 
+Each URL file holds one line, for example `postgres://astrea:PASSWORD@db.example.internal:5432/astrea_sda?sslmode=verify-full&sslrootcert=/etc/astrea/ca/ca.pem`.
+That path holds what `caCertificates` in the values gives. Delete the files afterwards: the URLs are in the Secret.
+
 ```yaml
-# /root/ha.yaml; the Secret also needs database-url and redis-url
+# /root/ha.yaml
 replicaCount: 3
 postgres: {mode: external}
 redis: {mode: external}
@@ -103,7 +108,8 @@ Clients must reach a node that runs Traefik; put a load balancer or a virtual ad
   The service reads them every six hours, or when an administrator triggers a sync.
 - **Upgrade:** back up, make a new bundle with a new image tag, run `install-node.sh` on each node with
   the same arguments (servers first, one at a time), then `install-app.sh`. Go up one Kubernetes minor
-  version at a time.
+  version at a time. Files given with `--values` are kept in the Secret `astrea-values` and used again when
+  the option is absent. To go back to the defaults, delete that Secret first.
 - **Back up:** PostgreSQL as in `docs/DEPLOYMENT.md`; the cluster with `k3s etcd-snapshot save` or
   `rke2 etcd-snapshot save`, together with the server token.
 - **Audit logs** of the Kubernetes API: `/var/lib/rancher/<distro>/server/logs/audit.log`, kept for 30

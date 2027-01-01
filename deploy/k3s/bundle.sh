@@ -95,7 +95,7 @@ cp -R "$here/../helm/astrea-sda-api" "$out/chart"
 cp -R "$here/files" "$out/files"
 cp "$here/install-node.sh" "$here/install-app.sh" "$out/"
 mkdir "$out/feeds"
-[ -z "$feeds" ] || cp "$feeds"/*.* "$out/feeds/"
+[ -z "$feeds" ] || find "$feeds" -maxdepth 1 -type f -name '*.*' -exec cp {} "$out/feeds/" \;
 printf 'DISTRO=%s\nARCH=%s\nIMAGE_TAG=%s\n' "$distro" "$arch" "$tag" > "$out/bundle.env"
 
 # shellcheck disable=SC2094  # find skips the file being written
