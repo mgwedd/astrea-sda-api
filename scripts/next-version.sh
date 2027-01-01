@@ -26,7 +26,7 @@ if [ -z "$request" ]; then
   elif grep -Eq '^feat(\([^)]*\))?:' <<< "$subjects"; then
     request=minor
   elif grep -Eq '^(fix|perf)(\([^)]*\))?:' <<< "$subjects"; then
-    request=patch
+    request="patch"
   else
     echo "version="
     exit 0
