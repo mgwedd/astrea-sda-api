@@ -1,0 +1,84 @@
+{{- $np := .Values.networkPolicy -}}
+{{- if $np.enabled }}
+{{- $full := include "astrea.fullname" . -}}
+{{- $release := printf "{app.kubernetes.io/name: %s, app.kubernetes.io/instance: %s}" (include "astrea.name" .) .Release.Name -}}
+# API and sync pods: only the listed traffic, in both directions.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "astrea.labels" (dict "root" . "component" "api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{ $release }}
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [api, pipeline]}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{port: http, protocol: TCP}]
+      from:
+        # `helm test`
+        - podSelector:
+            matchLabels: {{ $release }}
+            matchExpressions:
+              - {key: app.kubernetes.io/component, operator: In, values: [test]}
+        {{- with $np.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  egress:
+    - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+      {{- with $np.dns.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- range $store := list "postgres" "redis" }}
+    {{- $mode := (index $.Values $store).mode }}
+    {{- if eq $mode "bundled" }}
+    - ports: [{port: {{ $store }}, protocol: TCP}]
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "astrea.selectorLabels" (dict "root" $ "component" $store) | nindent 14 }}
+    {{- else if eq $mode "external" }}
+    - ports: [{port: {{ (index $np $store).port }}, protocol: TCP}]
+      {{- with (index $np $store).to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- if $np.feed.enabled }}
+    - ports: [{port: {{ $np.feed.port }}, protocol: TCP}]
+      {{- with $np.feed.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with $np.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- range $store := list "postgres" "redis" }}
+{{- if eq (index $.Values $store).mode "bundled" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-{{ $store }}
+  labels:
+    {{- include "astrea.labels" (dict "root" $ "component" $store) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "astrea.selectorLabels" (dict "root" $ "component" $store) | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{port: {{ $store }}, protocol: TCP}]
+      from:
+        - podSelector:
+            matchLabels: {{ $release }}
+            matchExpressions:
+              - {key: app.kubernetes.io/component, operator: In, values: [api, pipeline]}
+{{- end }}
+{{- end }}
+{{- end }}

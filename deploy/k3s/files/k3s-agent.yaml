@@ -1,0 +1,3 @@
+protect-kernel-defaults: true
+kubelet-arg:
+  - streaming-connection-idle-timeout=5m

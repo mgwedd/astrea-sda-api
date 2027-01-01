@@ -1,0 +1,12 @@
+# With the default (Cluster) every request seems to come from a node's address. Local keeps the
+# client's, on condition that clients connect to a node that runs Traefik.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      spec:
+        externalTrafficPolicy: Local

@@ -25,6 +25,8 @@ make build IMAGE=registry.example.com/sda:1.2.3
 The API expects a load balancer or ingress that terminates TLS and forwards plain HTTP to port 8080.
 `docker-compose.yml` is for a workstation; do not deploy it.
 
+Install files for AWS, Google Cloud, Azure, an existing cluster, k3s, RKE2, Compose, and systemd are in [`deploy/`](deploy/). Start with [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). The production image stays one unprivileged process. Terminate TLS on the load balancer or on a separate proxy. Do not put Caddy, Nginx, or any other proxy in that image.
+
 A minimal start with keys mounted as secrets:
 
 ```bash
@@ -175,3 +177,17 @@ docker compose --profile local down -v
 docker compose -f docker-compose.dev.yml down -v
 docker compose -f docker-compose.dev-hot.yml down -v
 ```
+
+## Production versus development
+
+| Feature | Production container (`Dockerfile`) | Development stack (`Dockerfile.dev`) | Local production stack (`make prod-run`) |
+| :--- | :--- | :--- | :--- |
+| Image contents | Rust binary `astrea-sda-api` | Rust toolchain and `cargo-watch` | Rust binary `astrea-sda-api` |
+| Reverse proxy in the image | None | None | None |
+| TLS / edge | Cloud load balancer or ingress | Standalone Caddy container | Standalone Caddy container (`--profile local`) |
+| Build | Multi-stage release | Debug, with `cargo-watch` | Multi-stage release |
+| Tests | `cargo test` during the image build | Run by the developer | Verified during the image build |
+| User | Unprivileged uid 10001 | Developer user | Unprivileged uid 10001 |
+| `.keys/` | Not in the image; mount secrets | Mounted from the host | Mounted from the host for the local run |
+| Source | Not mounted | Host directory mounted | Not mounted |
+| Base image | Alpine, pinned by digest | Rust toolchain image | Alpine, pinned by digest |

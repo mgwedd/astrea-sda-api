@@ -1,0 +1,11 @@
+# Copy to backend.tf (ignored by git), then run `terraform init`.
+# Keeps the state in a Secret of the same cluster. Encrypt Secrets at rest there (k3s and RKE2:
+# --secrets-encryption). Any other backend works too.
+terraform {
+  backend "kubernetes" {
+    secret_suffix  = "astrea"
+    namespace      = "terraform-state"
+    config_path    = "~/.kube/config"
+    config_context = "REPLACE"
+  }
+}

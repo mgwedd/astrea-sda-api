@@ -1,0 +1,55 @@
+# Astrea SDA API without containers. Needs systemd 250 or later (RHEL 9, Debian 12, Ubuntu 24.04).
+# README.md has the install steps.
+[Unit]
+Description=Astrea SDA API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/astrea-sda-api
+Restart=always
+RestartSec=5
+# Longer than SHUTDOWN_GRACE_SECS (25).
+TimeoutStopSec=35
+
+# Read by systemd as root, so the file can stay root:root 0600.
+EnvironmentFile=/etc/astrea/astrea.env
+# Copies readable only by this service; %d is their directory.
+LoadCredential=rsa-private.pem:/etc/astrea/rsa-private.pem
+LoadCredential=rsa-public.pem:/etc/astrea/rsa-public.pem
+Environment=RSA_PRIVATE_KEY_FILE=%d/rsa-private.pem
+Environment=RSA_PUBLIC_KEY_FILE=%d/rsa-public.pem
+
+# Implies a temporary user, ProtectSystem=strict, PrivateTmp, NoNewPrivileges and RestrictSUIDSGID.
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ProtectHome=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# MAX_EXPRESS_CORES + MAX_HEAVY_CORES + 1.
+CPUQuota=500%
+MemoryMax=1G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

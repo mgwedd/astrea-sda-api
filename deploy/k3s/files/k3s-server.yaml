@@ -1,0 +1,16 @@
+# From the k3s CIS hardening guide. Pod security is enforced per namespace (files/namespace.yaml).
+write-kubeconfig-mode: "0600"
+secrets-encryption: true
+protect-kernel-defaults: true
+kube-apiserver-arg:
+  - audit-policy-file=/etc/rancher/k3s/audit-policy.yaml
+  - audit-log-path=/var/lib/rancher/k3s/server/logs/audit.log
+  - audit-log-maxage=30
+  - audit-log-maxbackup=10
+  - audit-log-maxsize=100
+  - service-account-extend-token-expiration=false
+  - tls-min-version=VersionTLS12
+kube-controller-manager-arg:
+  - terminated-pod-gc-threshold=100
+kubelet-arg:
+  - streaming-connection-idle-timeout=5m

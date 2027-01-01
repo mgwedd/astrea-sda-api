@@ -1,0 +1,108 @@
+{{- if eq .Values.postgres.mode "bundled" }}
+{{- $full := include "astrea.fullname" . -}}
+{{- $scope := dict "root" . "component" "postgres" -}}
+{{- $b := .Values.postgres.bundled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-postgres
+  labels:
+    {{- include "astrea.labels" $scope | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "astrea.selectorLabels" $scope | nindent 4 }}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}-postgres
+  labels:
+    {{- include "astrea.labels" $scope | nindent 4 }}
+spec:
+  serviceName: {{ $full }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "astrea.selectorLabels" $scope | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "astrea.labels" $scope | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Kubernetes sends SIGTERM ("smart" shutdown, waits for clients); the image's stop signal is
+      # SIGINT, which preStop sends instead so that connected API pods do not hold it up.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: {{ include "astrea.image" (dict "image" $b.image "tag" "") }}
+          imagePullPolicy: {{ $b.image.pullPolicy }}
+          securityContext:
+            {{- include "astrea.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - {name: POSTGRES_USER, value: astrea}
+            - {name: POSTGRES_DB, value: astrea_sda}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - {name: POSTGRES_INITDB_ARGS, value: "--auth-host=scram-sha-256 --auth-local=scram-sha-256 --data-checksums"}
+            # Read only when the volume is first initialised. README.md covers changing it later.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.existingSecret }}, key: {{ $b.passwordKey }}}
+          lifecycle:
+            preStop:
+              exec:
+                command: [sh, -c, 'pg_ctl stop -m fast -w -t 50']
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, astrea, -d, astrea_sda]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml $b.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with $b.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $b.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  # The claim survives `helm uninstall`.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $b.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $b.storage.size }}
+{{- end }}

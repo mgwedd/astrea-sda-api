@@ -1,0 +1,24 @@
+kube_context = "REPLACE"
+
+image = {
+  registry = "registry.example.internal"
+  digest   = "REPLACE with sha256:..."
+}
+
+helm_values = [<<-YAML
+  # Leave RATE_LIMIT_TRUST_FORWARDED_FOR false unless the ingress replaces X-Forwarded-For.
+  ingress:
+    enabled: true
+    className: traefik
+    hosts: [astrea.example.internal]
+    tls:
+      - hosts: [astrea.example.internal]
+        secretName: astrea-tls
+  networkPolicy:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels: {kubernetes.io/metadata.name: kube-system}
+        podSelector:
+          matchLabels: {app.kubernetes.io/name: traefik}
+YAML
+]

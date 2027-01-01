@@ -1,0 +1,9 @@
+subscription_id = "REPLACE"
+location        = "westeurope"
+hostname        = "astrea.example.com"
+
+# Where Terraform and administrators connect from. Leave empty for private endpoints only.
+operator_cidrs = ["192.0.2.10/32"]
+
+bootstrap_admin_email = "admin@example.com"
+image_digest          = "REPLACE with sha256:... after the push"

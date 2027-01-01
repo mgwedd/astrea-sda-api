@@ -61,3 +61,11 @@ the RustSec advisory database, a licence list and the allowed sources. [`deny.to
 the reason. Images and releases are not signed, and no SBOM is published.
 
 This repository contains no external audit report or security certification, and claims none.
+
+### Rate limiting and compute shielding
+
+Heavy astrodynamics compute endpoints are protected by static complexity evaluation (an O(1) gatekeeper), global concurrency semaphores, and per-user identity quotas (`DashMap<String, Arc<Semaphore>>`).
+
+### Deployment and compliance
+
+Production install files are in [`deploy/`](deploy/). [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) records what those files configure and which FedRAMP and DoD controls they do not meet. Nothing in that note is an authorization. Token signing in this build uses `ring`, not a FIPS-validated module.

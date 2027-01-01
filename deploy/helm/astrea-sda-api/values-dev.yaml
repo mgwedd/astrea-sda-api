@@ -1,0 +1,22 @@
+# Local Kubernetes (kind, Docker Desktop, minikube): one pod, no dependencies, data in memory.
+# Development mode creates demo accounts and throwaway signing keys. Never expose it.
+replicaCount: 1
+config:
+  ASTREA_ENV: development
+  RUST_LOG: debug
+  MAX_EXPRESS_CORES: "1"
+  AUTH_ALLOW_SIGNUP: null
+secrets:
+  existingSecret: ""
+postgres:
+  mode: none
+redis:
+  mode: none
+discovery:
+  # Set to "inline" to fetch the catalogue from CelesTrak.
+  mode: disabled
+networkPolicy:
+  enabled: false
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {cpu: "3", memory: 1Gi}

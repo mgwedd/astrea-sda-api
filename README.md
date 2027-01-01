@@ -7,7 +7,7 @@ sets can be synchronised from CelesTrak.
 [API reference](https://mgwedd.github.io/astrea-sda-api/) ·
 [OpenAPI document](https://mgwedd.github.io/astrea-sda-api/openapi.json) ·
 [Formulas and tolerances](ASTRODYNAMICS_FORMULAS.md) ·
-[Deployment](DOCKER.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Deployment](docs/DEPLOYMENT.md) · [Containers](DOCKER.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 Results come from public two-line element sets and SGP4. They carry the errors of both and are not a substitute for
 operational conjunction or re-entry warnings.
@@ -260,6 +260,138 @@ make sdk-python    # one language: sdk-ts, sdk-python, sdk-go, sdk-java, sdk-rus
 
 The generated code is not committed and has no tests in this repository.
 
+The examples below show the shape of a machine-client call: exchange an RFC 7523 assertion at `POST /v1/auth/token`, then call the API. Method names follow the Fern client for that language. `make sdk` writes the clients into `sdks/`; they are not committed.
+
+#### TypeScript / Node.js
+
+```typescript
+import { AstreaSdaApiClient } from "./sdks/typescript";
+
+// 1. Fetch dynamic token via PK JWTCA
+const { token } = await fetch("https://sda.localtest.me:8443/v1/auth/token", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    grantType: "client_credentials",
+    clientAssertionType: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+    clientAssertion: process.env.ASTREA_CLIENT_ASSERTION // Signed RS256 assertion
+  })
+}).then(res => res.json());
+
+// 2. Initialize SDK client & 3. First call
+const client = new AstreaSdaApiClient({ environment: "https://sda.localtest.me:8443", token });
+const satellites = await client.satellites.listSatellites({ limit: 5 });
+```
+
+#### Python
+
+```python
+import os, requests
+from sdks.python import AstreaSdaApiClient
+
+# 1. Fetch dynamic token via PK JWTCA
+res = requests.post("https://sda.localtest.me:8443/v1/auth/token", json={
+    "grantType": "client_credentials",
+    "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+    "clientAssertion": os.environ["ASTREA_CLIENT_ASSERTION"]
+}).json()
+
+# 2. Initialize SDK client & 3. First call
+client = AstreaSdaApiClient(base_url="https://sda.localtest.me:8443", token=res["token"])
+satellites = client.satellites.list_satellites(limit=5)
+```
+
+#### Go
+
+```go
+package main
+
+import (
+    "bytes"
+    "context"
+    "encoding/json"
+    "net/http"
+    "os"
+    "sdks/go/client"
+)
+
+func main() {
+    // 1. Fetch dynamic token via PK JWTCA
+    payload, _ := json.Marshal(map[string]string{
+        "grantType":           "client_credentials",
+        "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        "clientAssertion":     os.Getenv("ASTREA_CLIENT_ASSERTION"),
+    })
+    resp, _ := http.Post("https://sda.localtest.me:8443/v1/auth/token", "application/json", bytes.NewBuffer(payload))
+    var auth struct{ Token string `json:"token"` }
+    json.NewDecoder(resp.Body).Decode(&auth)
+
+    // 2. Initialize SDK client & 3. First call
+    sdk := client.NewClient(client.WithBaseURL("https://sda.localtest.me:8443"), client.WithToken(auth.Token))
+    limit := 5
+    satellites, _ := sdk.Satellites.ListSatellites(context.Background(), &client.ListSatellitesRequest{Limit: &limit})
+}
+```
+
+#### Java
+
+```java
+import com.astrea.sda.AstreaSdaApiClient;
+import java.net.URI;
+import java.net.http.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        // 1. Fetch dynamic token via PK JWTCA
+        String body = """
+            {"grantType":"client_credentials","clientAssertionType":"urn:ietf:params:oauth:client-assertion-type:jwt-bearer","clientAssertion":"%s"}
+            """.formatted(System.getenv("ASTREA_CLIENT_ASSERTION"));
+
+        HttpClient http = HttpClient.newHttpClient();
+        HttpRequest req = HttpRequest.newBuilder().uri(URI.create("https://sda.localtest.me:8443/v1/auth/token"))
+            .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        String token = new ObjectMapper().readTree(http.send(req, HttpResponse.BodyHandlers.ofString()).body()).get("token").asText();
+
+        // 2. Initialize SDK client & 3. First call
+        AstreaSdaApiClient client = AstreaSdaApiClient.builder().url("https://sda.localtest.me:8443").token(token).build();
+        var satellites = client.satellites().listSatellites();
+    }
+}
+```
+
+#### Rust
+
+```rust
+use astrea_sda_api_sdk::AstreaSdaApiClient;
+use serde_json::Value;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Fetch dynamic token via PK JWTCA
+    let auth: Value = reqwest::Client::new()
+        .post("https://sda.localtest.me:8443/v1/auth/token")
+        .json(&serde_json::json!({
+            "grantType": "client_credentials",
+            "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "clientAssertion": std::env::var("ASTREA_CLIENT_ASSERTION")?
+        }))
+        .send().await?.json().await?;
+
+    // 2. Initialize SDK client & 3. First call
+    let client = AstreaSdaApiClient::builder()
+        .base_url("https://sda.localtest.me:8443")
+        .bearer_token(auth["token"].as_str().ok_or("missing token")?)
+        .build()?;
+    let satellites = client.satellites().list_satellites().limit(5).send().await?;
+    Ok(())
+}
+```
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) is the pull-request process. Also see [DOCKER.md](DOCKER.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [AGENTS.md](AGENTS.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
+
 ## License
 
-Dual-licensed under [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Dual-licensed under [Apache License 2.0](LICENSE-APACHE) ([http://www.apache.org/licenses/LICENSE-2.0](http://www.apache.org/licenses/LICENSE-2.0)) or [MIT](LICENSE-MIT) ([http://opensource.org/licenses/MIT](http://opensource.org/licenses/MIT)), at your option.

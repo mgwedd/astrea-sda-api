@@ -1,0 +1,164 @@
+# Astrea SDA API on one host: TLS proxy, API, PostgreSQL, Redis. Production mode.
+# Run ./setup.sh (Windows: ./setup.ps1) first. Settings are in .env, credentials in secrets/.
+name: astrea
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  # Docker's own default never deletes logs. Audit events are among them: ship them elsewhere.
+  logging:
+    driver: json-file
+    options: {max-size: 20m, max-file: "5"}
+
+services:
+  proxy:
+    <<: *hardening
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    # The caddy binary carries this file capability and does not start without it.
+    cap_add: [NET_BIND_SERVICE]
+    cpus: 0.5
+    mem_limit: 256m
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTPS_PORT:-443}:443"
+    environment:
+      ASTREA_HOSTNAME: "${ASTREA_HOSTNAME:?run setup.sh or setup.ps1 to create .env}"
+      PROXY_TLS: "${PROXY_TLS:-internal}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./secrets/tls:/certs:ro
+      - proxy-data:/data
+      - proxy-config:/config
+    networks: [edge]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "443"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  api:
+    <<: *hardening
+    image: "${ASTREA_IMAGE:-astrea-sda-api:0.1.0}"
+    build:
+      context: ../..
+    user: "10001:10001"
+    cpus: "${API_CPUS:-2}"
+    mem_limit: "${API_MEMORY:-1g}"
+    tmpfs: [/tmp]
+    # Longer than SHUTDOWN_GRACE_SECS (25).
+    stop_grace_period: 35s
+    env_file: .env
+    # Wins over .env: these belong to the layout of this stack.
+    environment:
+      ASTREA_ENV: production
+      HOST: 0.0.0.0
+      PORT: "8080"
+      RSA_PRIVATE_KEY_FILE: /run/secrets/rsa_private
+      RSA_PUBLIC_KEY_FILE: /run/secrets/rsa_public
+      # Caddy replaces X-Forwarded-For (see Caddyfile) and is the only publisher of port 8080.
+      RATE_LIMIT_TRUST_FORWARDED_FOR: "true"
+    # The service reads these three from the environment only. Setting them here keeps them out of
+    # .env and `docker inspect`.
+    command:
+      - sh
+      - -ec
+      - |
+        POSTGRES_URI="postgres://astrea:$$(cat /run/secrets/postgres_password)@postgres:5432/astrea_sda"
+        REDIS_URL="redis://:$$(cat /run/secrets/redis_password)@redis:6379/0"
+        export POSTGRES_URI REDIS_URL
+        if [ -n "$${BOOTSTRAP_ADMIN_EMAIL:-}" ]; then
+          BOOTSTRAP_ADMIN_PASSWORD="$$(cat /run/secrets/admin_password)"
+          export BOOTSTRAP_ADMIN_PASSWORD
+        fi
+        exec /app/astrea-sda-api
+    secrets: [rsa_private, rsa_public, postgres_password, redis_password, admin_password]
+    volumes:
+      - ./feeds:/feeds:ro
+    networks: [edge, data]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  postgres:
+    <<: *hardening
+    image: postgres:16.16-alpine3.24@sha256:42914b05f8e415ea80eb523e0e969468b03c9275dbe9de3fe7d465d2b0f3b7c9
+    user: postgres
+    cpus: 1
+    mem_limit: 1g
+    shm_size: 128m
+    stop_grace_period: 60s
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql:mode=1777
+    environment:
+      POSTGRES_USER: astrea
+      POSTGRES_DB: astrea_sda
+      # Read only when the volume is first created.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "astrea", "-d", "astrea_sda"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  redis:
+    <<: *hardening
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: redis
+    cpus: 0.5
+    mem_limit: 384m
+    tmpfs:
+      - /tmp:mode=1777
+      # Cache and counters only, so nothing is persisted.
+      - /data:mode=1777
+    # Through a file, so the password does not appear in the process list.
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$(cat /run/secrets/redis_password)" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --save '' --appendonly no \
+          --maxmemory 256mb --maxmemory-policy allkeys-lru
+    secrets: [redis_password]
+    networks: [data]
+    healthcheck:
+      # redis-cli exits 0 even when the server answers NOAUTH, so the reply is checked.
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  edge:
+  # PostgreSQL and Redis have no route out of this network.
+  data:
+    internal: true
+
+volumes:
+  postgres-data:
+  proxy-data:
+  proxy-config:
+
+secrets:
+  rsa_private: {file: ./secrets/rsa_private.pem}
+  rsa_public: {file: ./secrets/rsa_public.pem}
+  postgres_password: {file: ./secrets/postgres_password}
+  redis_password: {file: ./secrets/redis_password}
+  admin_password: {file: ./secrets/admin_password}

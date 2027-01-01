@@ -15,7 +15,7 @@ CARGO_DENY_VERSION := 0.22.3
 
 .PHONY: help build prod prod-run dev dev-hot install install-dev keys hooks check fmt lint test \
 	test-watch bench-views deny jwt qa qa-all smoke ui openapi openapi-update sdk sdk-ts sdk-python sdk-go sdk-java \
-	sdk-rust logs urls stop clean
+	sdk-rust logs urls stop clean deploy-check
 
 help: ## List the targets
 	@awk 'BEGIN {FS = ":.*## "} \
@@ -48,7 +48,7 @@ dev: ## Everything in Docker, with reload
 prod-run: ## Release image in production mode on this machine, with PostgreSQL, Redis and Caddy
 	@./scripts/docker-prod.sh
 
-ui: ## API on the host with in-memory storage, Swagger UI on http://localhost:8080
+ui: ## API on the host with in-memory storage and Swagger UI at http://localhost:8080
 	@./scripts/dev-ui.sh
 
 urls: ## Print the local addresses
@@ -105,6 +105,10 @@ deny: ## Check dependencies for advisories, licences and sources (deny.toml)
 
 bench-views: ## Measure the compute cost of the views
 	cargo test --test view_benchmarks_tests --release --offline -- --ignored --nocapture
+
+deploy-check: ## Lint the Helm chart and check Terraform formatting
+	helm lint deploy/helm/astrea-sda-api
+	terraform fmt -check -recursive deploy/terraform
 
 ##@ Test a running API
 
