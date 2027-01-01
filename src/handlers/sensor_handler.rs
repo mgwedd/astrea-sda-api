@@ -10,6 +10,7 @@ use crate::models::{
     SensorDefinition, SensorScheduleRequest, SensorScheduleResponse, SingleSensorPassesRequest,
 };
 use crate::repository::SatelliteRepository;
+use crate::services::ephemeris::offset_secs;
 use crate::services::sensor::{find_sensor_passes, schedule_sensor_network};
 
 const PASS_DAY_COST_MS: u64 = 3;
@@ -179,21 +180,21 @@ pub async fn evaluate_sensor_passes_handler(
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
 
     let sensor = req.sensor;
-    let passes = engine
+    let outcome = engine
         .run(est_cost_ms, user_id, role, move |cancel| {
             find_sensor_passes(&satellite, &sensor, start_time, duration_days, &cancel)
         })
         .await??;
 
-    let end_time =
-        start_time + chrono::Duration::milliseconds((duration_days * 86_400_000.0) as i64);
-    let total_passes = passes.len();
+    let end_time = offset_secs(start_time, duration_days * 86_400.0)?;
 
     Ok(Json(SensorScheduleResponse {
         start: start_time,
         end: end_time,
-        total_passes,
-        passes,
+        is_complete: outcome.is_complete,
+        searched_until: outcome.searched_until,
+        total_passes: outcome.passes.len(),
+        passes: outcome.passes,
         handovers: Vec::new(),
         skipped: Vec::new(),
     }))

@@ -42,12 +42,15 @@ pub(crate) fn positive(name: &str, value: f64) -> Result<f64, AppError> {
     }
 }
 
-/// A requested time, or now if omitted.
+/// A requested time, or the current UTC second if omitted. Sub-second digits are dropped so a
+/// cache key and the computation that stored it name the same instant.
 pub(crate) fn timestamp(
     name: &str,
     value: Option<DateTime<Utc>>,
 ) -> Result<DateTime<Utc>, AppError> {
-    let time = value.unwrap_or_else(Utc::now);
+    let time = value.unwrap_or_else(|| {
+        DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap_or_else(Utc::now)
+    });
     in_range(&format!("{name} year"), time.year(), YEARS)?;
     Ok(time)
 }
@@ -102,10 +105,6 @@ impl Observer {
                 -500.0..=100_000.0,
             )?,
         })
-    }
-
-    pub fn alt_km(&self) -> f64 {
-        self.alt_m / 1000.0
     }
 
     pub fn cache_key(&self) -> String {

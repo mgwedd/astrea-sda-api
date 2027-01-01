@@ -157,12 +157,16 @@ fn a07_look_angles_pure_geometry_azimuth_convention() {
 
 #[test]
 fn a08_observer_altitude_is_metres_per_api_docs() {
-    // API docs: `alt` is metres. 100 m vs 0 m must change range by < 0.2 km, not ~100 km.
+    // API docs: `alt` is metres. Skyfield range at this geometry changes by 0.039 km
+    // between 0 m and 100 m. Treating 100 as kilometres would move it by tens of kilometres.
     let lat = SUB_LAT + 8.0;
-    let r0 = find_next_visible_pass(&atlas(), lat, SUB_LON, 0.0, t0(), -90.0, 1).unwrap();
-    let r1 = find_next_visible_pass(&atlas(), lat, SUB_LON, 100.0, t0(), -90.0, 1).unwrap();
+    let r0 = calculate_look_angles(&atlas(), lat, SUB_LON, 0.0, t0()).unwrap();
+    let r1 = calculate_look_angles(&atlas(), lat, SUB_LON, 100.0, t0()).unwrap();
     let dr = (r1.range_km - r0.range_km).abs();
-    assert!(dr < 0.2, "100 m observer altitude moved range by {dr} km");
+    assert!(
+        (0.01..0.2).contains(&dr),
+        "100 m observer altitude moved range by {dr} km"
+    );
 }
 
 #[test]
@@ -235,7 +239,15 @@ fn a15_conjunction_not_missed_by_coarse_sampling() {
     // epoch + 2 s. Start 30 s before epoch so the 1-minute grid straddles the TCA.
     let start = Utc.with_ymd_and_hms(2021, 8, 27, 11, 59, 30).unwrap();
     let (a, b) = crossing_pair();
-    let res = find_conjunctions(&[a, b], start, 5.0, 1).unwrap();
+    let res = find_conjunctions(
+        &[a, b],
+        start,
+        5.0,
+        1,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(
         res.conjunctions_found, 1,
         "1.58 km miss not reported at 5 km threshold"
@@ -267,24 +279,52 @@ fn a16_czml_time_tags_match_trajectory_timestamps() {
     }
 }
 
-// Skyfield find_events, observer (35, -120), 2021-08-27: rises above 10 deg at
-// 16:11:57.168 (peak 52.802 deg at 16:16:36.852).
+// Skyfield, observer (35, -120). The geometric rise above 10 deg at 2021-08-27 16:11:57.164
+// has the Sun at +32 deg, so it is not a visible pass. The next sunlit pass with the observer
+// in nautical twilight or darker rises at 2021-08-28 12:34:11.922.
 #[test]
 fn a17_next_pass_aos_matches_skyfield() {
-    let r = find_next_visible_pass(&atlas(), 35.0, -120.0, 0.0, t0(), 10.0, 1440).unwrap();
-    let aos = Utc.with_ymd_and_hms(2021, 8, 27, 16, 11, 57).unwrap() + Duration::milliseconds(168);
+    let r = find_next_visible_pass(
+        &atlas(),
+        (35.0, -120.0, 0.0),
+        t0(),
+        10.0,
+        1440,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let aos = Utc.with_ymd_and_hms(2021, 8, 28, 12, 34, 11).unwrap() + Duration::milliseconds(922);
     let err = (r.pass_time - aos).num_milliseconds().abs();
-    assert!(err < 2000, "AOS {} vs {aos} ({err} ms)", r.pass_time);
+    assert!(err < 500, "AOS {} vs {aos} ({err} ms)", r.pass_time);
+    assert!(r.best_visible_time >= r.pass_time);
 }
 
-// Same pass with a 52.7 deg threshold is above it for only 13.6 s (16:16:30.176 - 16:16:43.749).
-// A 60 s grid without peak refinement steps straight over it.
+// The same geometric pass is above 52.7 deg for only 13.6 s (Skyfield 16:16:30.174 to
+// 16:16:43.749). A 60 s grid without peak refinement steps straight over it. It is in
+// daylight, so the optical search correctly does not return it.
 #[test]
 fn a18_next_pass_finds_pass_shorter_than_sample_step() {
-    let r = find_next_visible_pass(&atlas(), 35.0, -120.0, 0.0, t0(), 52.7, 1440).unwrap();
-    let aos = Utc.with_ymd_and_hms(2021, 8, 27, 16, 16, 30).unwrap() + Duration::milliseconds(176);
-    let err = (r.pass_time - aos).num_milliseconds().abs();
-    assert!(err < 2000, "AOS {} vs {aos} ({err} ms)", r.pass_time);
+    let schedule = find_pass_schedule(
+        &atlas(),
+        35.0,
+        -120.0,
+        0.0,
+        t0(),
+        52.7,
+        1,
+        false,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(schedule.passes.len(), 1, "{:?}", schedule.passes);
+    let aos = Utc.with_ymd_and_hms(2021, 8, 27, 16, 16, 30).unwrap() + Duration::milliseconds(174);
+    let err = (schedule.passes[0].aos_time - aos).num_milliseconds().abs();
+    assert!(
+        err < 500,
+        "AOS {} vs {aos} ({err} ms)",
+        schedule.passes[0].aos_time
+    );
+    assert!(!schedule.passes[0].is_visible);
 }
 
 #[test]
@@ -321,6 +361,14 @@ fn a20_same_catalogue_object_is_not_a_conjunction() {
     let (a, _) = crossing_pair();
     let mut dup = a.clone();
     dup.id = Uuid::new_v4();
-    let res = find_conjunctions(&[a, dup], t0(), 10.0, 1).unwrap();
+    let res = find_conjunctions(
+        &[a, dup],
+        t0(),
+        10.0,
+        1,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(res.conjunctions_found, 0);
 }

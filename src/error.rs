@@ -127,7 +127,7 @@ impl IntoResponses for ComputeErrors {
             ("429", "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes"),
             ("500", "Internal error; the message carries a correlation id"),
             ("503", "No compute slot freed within the queue wait; retry shortly"),
-            ("504", "Computation exceeded the 30 s limit"),
+            ("504", "Computation exceeded the 25 s limit"),
         ]));
         responses
     }

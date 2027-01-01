@@ -18,6 +18,7 @@ use sgp4::Elements;
 use std::cell::{Cell, RefCell};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub struct LookAngles {
     pub azimuth: f64,
     pub elevation: f64,
@@ -288,13 +289,13 @@ pub fn find_overhead_satellite(
 /// such pass; when the orbit cannot be propagated to the end of the search, that failure instead.
 pub fn find_next_visible_pass(
     satellite: &Satellite,
-    lat: f64,
-    lon: f64,
-    alt_m: f64,
+    observer: (f64, f64, f64),
     start_time: DateTime<Utc>,
     elevation_threshold_deg: f64,
     search_duration_minutes: i64,
+    cancel: &CancellationToken,
 ) -> Result<NextVisiblePassResponse, AppError> {
+    let (lat, lon, alt_m) = observer;
     let ephem = Ephemeris::from_satellite(satellite)?;
     let look = |t| calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, t);
     let elevation = |t| look(t).map(|l| l.elevation);
@@ -303,16 +304,15 @@ pub fn find_next_visible_pass(
         .and_then(|d| offset_time(start_time, d))?;
 
     let search = find_windows(
-        |t| Ok(elevation(t)? - elevation_threshold_deg),
+        &|t| Ok(elevation(t)? - elevation_threshold_deg),
         start_time,
         end,
         WINDOW_STEP,
-        &CancellationToken::new(),
+        cancel,
     )?;
     for (aos, los) in search.windows {
         let peak = grid_max(elevation, aos, los, WINDOW_STEP)?;
-        if let Some(best) =
-            best_visible_instant(&ephem, lat, lon, alt_m / 1000.0, aos, peak, los)?
+        if let Some(best) = best_visible_instant(&ephem, lat, lon, alt_m / 1000.0, aos, peak, los)?
         {
             let rise = look(aos)?;
             return Ok(NextVisiblePassResponse {
@@ -684,7 +684,6 @@ struct OpticalState {
     lighting: LightingState,
     sun_elevation_deg: f64,
     look: LookAngles,
-    sat_eci: [f64; 3],
 }
 
 impl OpticalState {
@@ -842,7 +841,7 @@ pub(crate) fn grid_max(
 /// The search stops at the first sample that SGP4 cannot produce (`WindowSearch::cut`); it is an
 /// error only when that is the first sample.
 pub(crate) fn find_windows(
-    margin: impl Fn(DateTime<Utc>) -> Result<f64, AppError>,
+    margin: &impl Fn(DateTime<Utc>) -> Result<f64, AppError>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     step: chrono::Duration,
@@ -1520,69 +1519,79 @@ pub fn calculate_doppler_shift(
     })
 }
 
-/// Computes low-precision geocentric Moon position vector [X, Y, Z] in ECI (km).
+/// Geocentric Moon position [X, Y, Z] in ECI (km), mean equinox of date.
 ///
-/// Keeps only the leading term of each coordinate; evection, variation and the annual equation are
-/// neglected, so the ecliptic longitude can be wrong by about 2 degrees (spec 4.2). That is several
-/// lunar diameters: do not use it to decide whether something crosses the lunar disc.
+/// Ecliptic coordinates are the Meeus truncated ELP-2000/82 series (about 10 arcseconds; nutation
+/// omitted). They are rotated by the same low-precision mean obliquity used for the Sun.
 pub fn calculate_lunar_position_eci(time: DateTime<Utc>) -> [f64; 3] {
-    let d = julian_date_tt(time) - 2451545.0;
-
-    // Mean longitude of the Moon in degrees
-    let l_prime = (218.316 + 13.176396 * d) % 360.0;
-    // Mean anomaly of the Moon in degrees
-    let m_prime = (134.963 + 13.064993 * d) % 360.0;
-    // Argument of latitude of the Moon in degrees
-    let f = (93.272 + 13.229350 * d) % 360.0;
-
-    let m_prime_rad = m_prime.to_radians();
-    let f_rad = f.to_radians();
-
-    // Ecliptic longitude & latitude in radians
-    let lambda = (l_prime + 6.289 * m_prime_rad.sin()).to_radians();
-    let beta = (5.128 * f_rad.sin()).to_radians();
-    // Distance in km
-    let r_km = 385_001.0 - 20_905.0 * m_prime_rad.cos();
-
-    let eps_rad = mean_obliquity_rad(d);
-
+    let jd = julian_date_tt(time);
+    let (lambda_deg, beta_deg, r_km) = crate::services::lunar::ecliptic(jd);
+    let (lambda, beta) = (lambda_deg.to_radians(), beta_deg.to_radians());
+    let eps_rad = mean_obliquity_rad(jd - 2451545.0);
     let x = r_km * beta.cos() * lambda.cos();
     let y = r_km * (beta.cos() * lambda.sin() * eps_rad.cos() - beta.sin() * eps_rad.sin());
     let z = r_km * (beta.cos() * lambda.sin() * eps_rad.sin() + beta.sin() * eps_rad.cos());
-
     [x, y, z]
+}
+
+#[cfg(test)]
+mod lunar_frame {
+    use super::{calculate_lunar_position_eci, julian_date_tt, mean_obliquity_rad};
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn eci_is_the_series_rotated_by_the_sun_obliquity() {
+        let t = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
+        let jd = julian_date_tt(t);
+        let (lambda_deg, beta_deg, r_km) = crate::services::lunar::ecliptic(jd);
+        let (lambda, beta) = (lambda_deg.to_radians(), beta_deg.to_radians());
+        let eps = mean_obliquity_rad(jd - 2_451_545.0);
+        let expected = [
+            r_km * beta.cos() * lambda.cos(),
+            r_km * (beta.cos() * lambda.sin() * eps.cos() - beta.sin() * eps.sin()),
+            r_km * (beta.cos() * lambda.sin() * eps.sin() + beta.sin() * eps.cos()),
+        ];
+        let got = calculate_lunar_position_eci(t);
+        for (a, b) in got.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-6, "{got:?} {expected:?}");
+        }
+    }
 }
 
 /// Reported with every lunar transit prediction (spec 4.2).
 const LUNAR_LIMITATION: &str =
-    "The lunar position keeps only the leading periodic term and can be \
-wrong by about 2 degrees, several times the 0.26 degree disc radius. Listed events are candidates \
-only, and real transits can be missing; confirm with a full lunar ephemeris.";
+    "Lunar coordinates are the Meeus truncated ELP-2000/82 series (about 10 arcseconds \
+in longitude, nutation omitted). Disc crossings are reported; confirm event times with a full \
+ephemeris when the miss is within a few arcminutes of the limb.";
 
 /// Satellites passing within `max_angular_separation_deg` of the Sun's or Moon's centre while both
 /// are above the observer's horizon, over a multi-day window. Closest approaches between the
-/// one-minute samples are refined, so second-long transits are found.
+/// one-minute samples are refined, so second-long transits are found. Sun and Moon directions are
+/// computed once on that minute grid and reused for every satellite.
 #[allow(clippy::too_many_arguments)]
 pub fn find_transits(
     target: TransitTarget,
     satellites: &[Satellite],
     lat: f64,
     lon: f64,
-    alt_km: f64,
+    alt_m: f64,
     start_time: DateTime<Utc>,
     duration_days: usize,
     max_angular_separation_deg: f64,
+    cancel: &CancellationToken,
 ) -> Result<TransitPredictionResponse, AppError> {
-    let minutes = i64::try_from(duration_days)
-        .ok()
-        .and_then(|d| d.checked_mul(1440))
-        .filter(|m| *m <= 366 * 1440)
-        .ok_or_else(|| AppError::BadRequest("forecast window is too long".to_string()))?;
+    if !(1..=366).contains(&duration_days) {
+        return Err(AppError::BadRequest(
+            "forecast window is too long".to_string(),
+        ));
+    }
+    let end = offset_time(start_time, chrono::Duration::days(duration_days as i64))?;
+    let alt_km = alt_m / 1000.0;
     let target_radius_km = match target {
         TransitTarget::Sun => 696_340.0,
         TransitTarget::Moon => 1737.4,
     };
-    let target_look = |t: DateTime<Utc>| {
+    let target_direction = |t: DateTime<Utc>| {
         let eci = match target {
             TransitTarget::Sun => calculate_sun_position_eci(t),
             TransitTarget::Moon => calculate_lunar_position_eci(t),
@@ -1590,45 +1599,62 @@ pub fn find_transits(
         let gmst = calculate_local_sidereal_time(t, 0.0);
         ecf_to_look_angles(lat, lon, alt_km, eci_to_ecf(eci, gmst))
     };
-    // Request faults, rejected before any satellite is blamed for them
-    offset_time(start_time, chrono::Duration::minutes(minutes))?;
-    target_look(start_time)?;
     if !max_angular_separation_deg.is_finite() {
         return Err(AppError::BadRequest(
             "maximum angular separation must be a finite number".to_string(),
         ));
     }
+    target_direction(start_time)?;
+
+    let mut grid_times = Vec::new();
+    let mut grid_looks = Vec::new();
+    let mut t = start_time;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        grid_times.push(t);
+        grid_looks.push(target_direction(t)?);
+        if t >= end {
+            break;
+        }
+        t = offset_time(t, chrono::Duration::minutes(1))?.min(end);
+    }
 
     type Screened = (Vec<TransitMatch>, usize);
     let screen = |sat: &Satellite| -> Result<Screened, AppError> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let ephem = Ephemeris::from_satellite(sat)?;
-        let separation = |t: DateTime<Utc>, target: &LookAngles| {
-            let look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_km * 1000.0, t)?;
+        let separation = |t: DateTime<Utc>, target_look: &LookAngles| {
+            let look = calculate_look_angles_from_ephemeris(&ephem, lat, lon, alt_m, t)?;
             let unit = |l: &LookAngles| {
                 let (az, el) = (l.azimuth.to_radians(), l.elevation.to_radians());
                 [el.cos() * az.sin(), el.cos() * az.cos(), el.sin()]
             };
-            let sep = dot(unit(&look), unit(target)).clamp(-1.0, 1.0).acos();
+            let sep = dot(unit(&look), unit(target_look)).clamp(-1.0, 1.0).acos();
             Ok::<_, AppError>((sep.to_degrees(), look.elevation))
         };
+        let look_at = |t: DateTime<Utc>| match grid_times.binary_search(&t) {
+            Ok(i) => Ok(grid_looks[i].clone()),
+            Err(_) => target_direction(t),
+        };
 
-        // Failed instants count as far out of view. Grid instants are whole minutes from the
-        // start; refinement also evaluates others, which must not be counted twice.
         let (evaluated, dropped) = (Cell::new(0usize), Cell::new(0usize));
         let first_error = RefCell::new(None);
         let margin = |t: DateTime<Utc>| {
-            let target = target_look(t)?;
-            // Well below the horizon there is nothing to find: skip the propagation
-            if target.elevation < -1.0 {
-                return Ok(target.elevation);
+            let target_look = look_at(t)?;
+            if target_look.elevation < -1.0 {
+                return Ok(target_look.elevation);
             }
-            let on_grid = (t - start_time).num_milliseconds() % 60_000 == 0;
-            match separation(t, &target) {
+            let on_grid = grid_times.binary_search(&t).is_ok();
+            match separation(t, &target_look) {
                 Ok((sep, elevation)) => {
                     evaluated.set(evaluated.get() + usize::from(on_grid));
                     Ok((max_angular_separation_deg - sep)
                         .min(elevation)
-                        .min(target.elevation))
+                        .min(target_look.elevation))
                 }
                 Err(e) => {
                     dropped.set(dropped.get() + usize::from(on_grid));
@@ -1637,16 +1663,22 @@ pub fn find_transits(
                 }
             }
         };
-        let windows = find_windows(margin, start_time, minutes, &CancellationToken::new())?;
+        let search = find_windows(
+            &margin,
+            start_time,
+            end,
+            chrono::Duration::minutes(1),
+            cancel,
+        )?;
         if let (0, Some(e)) = (evaluated.get(), first_error.take()) {
             return Err(e);
         }
 
-        let mut matches = Vec::with_capacity(windows.len());
-        for (from, to) in windows {
-            let closeness = |t| separation(t, &target_look(t)?).map(|(sep, _)| -sep);
+        let mut matches = Vec::with_capacity(search.windows.len());
+        for (from, to) in search.windows {
+            let closeness = |t| separation(t, &look_at(t)?).map(|(sep, _)| -sep);
             let centre = grid_max(closeness, from, to, chrono::Duration::minutes(1))?;
-            let look = target_look(centre)?;
+            let look = look_at(centre)?;
             let (sep, _) = separation(centre, &look)?;
             let disc_radius = (target_radius_km / look.range_km)
                 .min(1.0)
@@ -1662,10 +1694,7 @@ pub fn find_transits(
                 min_angular_separation_deg: (sep * 1000.0).round() / 1000.0,
                 target_elevation_deg: (look.elevation * 100.0).round() / 100.0,
                 target_angular_radius_deg: (disc_radius * 10_000.0).round() / 10_000.0,
-                crosses_disc: match target {
-                    TransitTarget::Sun => Some(sep <= disc_radius),
-                    TransitTarget::Moon => None,
-                },
+                crosses_disc: Some(sep <= disc_radius),
             });
         }
         Ok((matches, dropped.get()))
@@ -1724,7 +1753,7 @@ pub fn find_pass_schedule(
     let round2 = |x: f64| (x * 100.0).round() / 100.0;
 
     let search = find_windows(
-        |t| elev(t).map(|e| e - threshold),
+        &|t| elev(t).map(|e| e - threshold),
         start_time,
         end,
         WINDOW_STEP,
@@ -1973,9 +2002,22 @@ pub struct OsculatingElements {
     pub mean_anomaly_deg: f64,
 }
 
-pub fn osculating_elements(pos_eci: [f64; 3], vel_eci: [f64; 3]) -> OsculatingElements {
-    let mu = 398_600.441_8; // Earth gravitational parameter km^3 / s^2
+/// WGS-84 gravitational parameter, km³/s². Used for user-supplied Cartesian and equinoctial
+/// transforms. States that come from SGP4 use [`wgs72_mu_km3_s2`] instead.
+const WGS84_MU_KM3_S2: f64 = 398_600.441_8;
 
+/// Gravitational parameter implied by the SGP4 WGS-72 constants `ke` and `ae`, km³/s².
+/// `ke` is in rad/min, so μ = ke² · ae³ / 3600.
+pub fn wgs72_mu_km3_s2() -> f64 {
+    let g = &sgp4::WGS72;
+    g.ke * g.ke * g.ae.powi(3) / 3600.0
+}
+
+pub fn osculating_elements(pos_eci: [f64; 3], vel_eci: [f64; 3]) -> OsculatingElements {
+    osculating_elements_mu(pos_eci, vel_eci, WGS84_MU_KM3_S2)
+}
+
+fn osculating_elements_mu(pos_eci: [f64; 3], vel_eci: [f64; 3], mu: f64) -> OsculatingElements {
     let r = (pos_eci[0] * pos_eci[0] + pos_eci[1] * pos_eci[1] + pos_eci[2] * pos_eci[2]).sqrt();
     let v = (vel_eci[0] * vel_eci[0] + vel_eci[1] * vel_eci[1] + vel_eci[2] * vel_eci[2]).sqrt();
 
@@ -2097,7 +2139,7 @@ pub fn calculate_satellite_state(
 
     let (latitude_deg, longitude_deg, altitude_km) = ecf_to_geodetic(pos_ecef);
 
-    let mu = 398_600.441_8; // Earth gravitational parameter km^3 / s^2
+    let mu = wgs72_mu_km3_s2();
     let OsculatingElements {
         semi_major_axis_km,
         eccentricity,
@@ -2106,7 +2148,7 @@ pub fn calculate_satellite_state(
         arg_of_perigee_deg,
         true_anomaly_deg,
         mean_anomaly_deg,
-    } = osculating_elements(pos_eci, vel_eci);
+    } = osculating_elements_mu(pos_eci, vel_eci, mu);
 
     let orbital_period_minutes =
         (2.0 * std::f64::consts::PI * (semi_major_axis_km.powi(3) / mu).sqrt()) / 60.0;
@@ -2214,9 +2256,13 @@ pub fn scan_decay_watch(
     satellites: &[Satellite],
     max_perigee_km: f64,
     limit: usize,
+    cancel: &CancellationToken,
 ) -> Result<DecayWatchResponse, AppError> {
     if !max_perigee_km.is_finite() {
         return Err(AppError::BadRequest("max perigee must be finite".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled());
     }
     let risks: Vec<Result<SatelliteDecayRiskResponse, AppError>> =
         satellites.par_iter().map(calculate_decay_risk).collect();
@@ -2813,24 +2859,19 @@ pub fn transform_coordinate_frame(
         let pos_sez = ecf_to_sez(pos_ecef, lat, lon, alt_km);
         let range =
             (pos_sez[0] * pos_sez[0] + pos_sez[1] * pos_sez[1] + pos_sez[2] * pos_sez[2]).sqrt();
-        let el = if range > 1e-6 {
-            (pos_sez[2] / range).clamp(-1.0, 1.0).asin().to_degrees()
-        } else {
-            0.0
-        };
+        if range <= 1e-6 {
+            return Err(AppError::BadRequest(
+                "look angles are undefined: the position is at the observer".to_string(),
+            ));
+        }
+        let el = (pos_sez[2] / range).clamp(-1.0, 1.0).asin().to_degrees();
         let mut az = pos_sez[1].atan2(-pos_sez[0]).to_degrees();
         if az < 0.0 {
             az += 360.0;
         }
-        let range_rate = vel_ecef.and_then(|v| {
-            if range > 1e-6 {
-                let v_sez = ecf_to_sez_velocity(v, lat, lon);
-                Some(
-                    (pos_sez[0] * v_sez[0] + pos_sez[1] * v_sez[1] + pos_sez[2] * v_sez[2]) / range,
-                )
-            } else {
-                None
-            }
+        let range_rate = vel_ecef.map(|v| {
+            let v_sez = ecf_to_sez_velocity(v, lat, lon);
+            (pos_sez[0] * v_sez[0] + pos_sez[1] * v_sez[1] + pos_sez[2] * v_sez[2]) / range
         });
         Some(LookAnglesDetail {
             azimuth_deg: (az * 10000.0).round() / 10000.0,

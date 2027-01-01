@@ -2,7 +2,7 @@ use astrea_sda_api::{
     models::{Satellite, Tle},
     services::astrodynamics,
 };
-use chrono::{TimeZone, Utc};
+use chrono::{Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 fn sample_iss_satellite() -> Satellite {
@@ -52,12 +52,23 @@ fn test_doppler_shift_calculation_approaching_and_receding() {
         "Corrected frequency mismatch"
     );
 
-    // Speed of light check: delta_f = -f0 * (range_rate / c)
-    let c_kms = 299_792.458;
-    let expected_doppler = -center_freq_hz * (res.range_rate_kms / c_kms);
+    // Range rate is the central difference of look-angle range, not the Doppler formula.
+    let range_km = |secs: i64| {
+        astrodynamics::calculate_look_angles(
+            &sat,
+            lat,
+            lon,
+            alt_km,
+            epoch + Duration::seconds(secs),
+        )
+        .unwrap()
+        .range_km
+    };
+    let numeric_rate = (range_km(1) - range_km(-1)) / 2.0;
     assert!(
-        (res.doppler_shift_hz - expected_doppler).abs() < 1e-3,
-        "Doppler shift physics mismatch"
+        (res.range_rate_kms - numeric_rate).abs() < 5e-3,
+        "range rate {} vs finite difference {numeric_rate}",
+        res.range_rate_kms
     );
 
     // Check signal direction classification

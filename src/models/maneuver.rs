@@ -29,10 +29,11 @@ pub enum AnomalyStatus {
 pub struct DetectedManeuver {
     pub window_start: DateTime<Utc>,
     pub window_end: DateTime<Utc>,
-    /// Observed mean semi-major axis minus the value predicted by the earlier TLE's
-    /// mean-motion derivatives, in km
+    /// Observed Brouwer mean semi-major axis minus the value predicted by the median of the
+    /// earlier da/dt samples, in km. Present only once three earlier rates exist.
     pub semi_major_axis_residual_km: f64,
-    /// Observed mean inclination change, in degrees
+    /// Observed mean inclination minus the value predicted by the median of the earlier di/dt
+    /// samples, in degrees.
     pub inclination_change_deg: f64,
     pub maneuver_type: ManeuverType,
 }
@@ -45,6 +46,22 @@ pub struct ManeuversResponse {
     pub tle_epochs_analyzed: usize,
     pub total_maneuvers_detected: usize,
     pub maneuvers: Vec<DetectedManeuver>,
+    /// Windows that meet a threshold before three earlier element rates exist, so drag cannot
+    /// yet be separated from a burn. They are not counted in `totalManeuversDetected`. The
+    /// changes are raw element differences, not detrended residuals.
+    pub undetermined_windows: Vec<UndeterminedWindow>,
+}
+
+/// A threshold crossing that cannot be classified until a drift baseline exists.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UndeterminedWindow {
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
+    /// Observed change in Brouwer mean semi-major axis, km
+    pub semi_major_axis_change_km: f64,
+    /// Observed change in mean inclination, degrees
+    pub inclination_change_deg: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]

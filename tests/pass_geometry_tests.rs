@@ -88,7 +88,9 @@ fn passes_shorter_than_the_grid_are_found() {
 
         let mut s = sensor(lat, lon);
         s.min_elevation_deg = Some(threshold);
-        let got = find_sensor_passes(&sat, &s, epoch(), 1.0, &live()).unwrap();
+        let got = find_sensor_passes(&sat, &s, epoch(), 1.0, &live())
+            .unwrap()
+            .passes;
         assert_eq!(got.len(), expected, "sensor, threshold {threshold}");
     }
     assert!(short > 0);
@@ -118,7 +120,6 @@ fn visibility_covers_the_whole_pass_not_only_its_peak() {
         if let Some(t) = p.best_visible_time {
             assert!(observable(t) && t >= p.aos_time && t <= p.los_time);
         }
-        assert_eq!(p.is_visible, p.visual_magnitude.is_some());
         missed_by_peak_check += usize::from(p.is_visible && !observable(p.tca_time));
     }
     assert!(missed_by_peak_check > 0);
@@ -149,7 +150,9 @@ fn near_zenith_azimuth_rate_peak_is_resolved_and_infeasible() {
     let mut s = sensor(below.lat + 0.02, below.lon);
     s.max_azimuth_rate_deg_s = Some(20.0);
 
-    let passes = find_sensor_passes(&sat, &s, epoch(), 0.1, &live()).unwrap();
+    let passes = find_sensor_passes(&sat, &s, epoch(), 0.1, &live())
+        .unwrap()
+        .passes;
     let p = passes
         .iter()
         .find(|p| p.aos_time < t0 && p.los_time > t0)
@@ -195,7 +198,6 @@ fn pass(sensor: u128, aos_s: i64, los_s: i64) -> ScheduledSensorPass {
         is_mount_feasible: true,
         is_optical_visible: false,
         best_visible_time: None,
-        visual_magnitude: None,
         los_time: t(los_s),
         los_azimuth_deg: 0.0,
         los_elevation_deg: 0.0,
@@ -250,12 +252,61 @@ fn non_finite_inputs_and_unrepresentable_times_are_errors() {
 
     let end = DateTime::<Utc>::MAX_UTC;
     assert!(find_sensor_passes(&leo(), &sensor(0.0, 0.0), end, 1.0, &live()).is_err());
-    assert!(find_next_visible_pass(&leo(), 0.0, 0.0, 0.0, end, 5.0, 60).is_err());
-    assert!(find_next_visible_pass(&leo(), 0.0, 0.0, 0.0, epoch(), 5.0, i64::MAX).is_err());
+    assert!(find_next_visible_pass(
+        &leo(),
+        (0.0, 0.0, 0.0),
+        end,
+        5.0,
+        60,
+        &CancellationToken::new()
+    )
+    .is_err());
+    assert!(find_next_visible_pass(
+        &leo(),
+        (0.0, 0.0, 0.0),
+        epoch(),
+        5.0,
+        i64::MAX,
+        &CancellationToken::new()
+    )
+    .is_err());
     let sun = TransitTarget::Sun;
-    assert!(find_transits(sun, &[leo()], 0.0, 0.0, 0.0, end, 1, 0.5).is_err());
-    assert!(find_transits(sun, &[leo()], f64::NAN, 0.0, 0.0, epoch(), 1, 0.5).is_err());
-    assert!(find_transits(sun, &[leo()], 0.0, 0.0, 0.0, epoch(), 1, f64::NAN).is_err());
+    assert!(find_transits(
+        sun,
+        &[leo()],
+        0.0,
+        0.0,
+        0.0,
+        end,
+        1,
+        0.5,
+        &CancellationToken::new()
+    )
+    .is_err());
+    assert!(find_transits(
+        sun,
+        &[leo()],
+        f64::NAN,
+        0.0,
+        0.0,
+        epoch(),
+        1,
+        0.5,
+        &CancellationToken::new()
+    )
+    .is_err());
+    assert!(find_transits(
+        sun,
+        &[leo()],
+        0.0,
+        0.0,
+        0.0,
+        epoch(),
+        1,
+        f64::NAN,
+        &CancellationToken::new()
+    )
+    .is_err());
 }
 
 #[test]
@@ -359,7 +410,18 @@ fn solar_transit_between_samples_is_found() {
             continue;
         }
         let sun_target = TransitTarget::Sun;
-        let res = find_transits(sun_target, &[leo()], lat, lon, 0.0, epoch(), 1, 0.5).unwrap();
+        let res = find_transits(
+            sun_target,
+            &[leo()],
+            lat,
+            lon,
+            0.0,
+            epoch(),
+            1,
+            0.5,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         let hit = res
             .results
             .iter()
@@ -378,7 +440,19 @@ fn solar_transit_between_samples_is_found() {
 #[test]
 fn transits_report_what_was_not_screened_and_the_lunar_limitation() {
     let sats = [leo(), unparseable()];
-    let run = |target, start| find_transits(target, &sats, 40.0, -75.0, 0.0, start, 1, 0.5);
+    let run = |target, start| {
+        find_transits(
+            target,
+            &sats,
+            40.0,
+            -75.0,
+            0.0,
+            start,
+            1,
+            0.5,
+            &CancellationToken::new(),
+        )
+    };
     let sun = run(TransitTarget::Sun, epoch()).unwrap();
     assert_eq!(sun.skipped.len(), 1);
     assert_eq!(sun.skipped[0].satellite_id, unparseable().id);
@@ -392,7 +466,7 @@ fn transits_report_what_was_not_screened_and_the_lunar_limitation() {
 
     let moon = run(TransitTarget::Moon, epoch()).unwrap();
     assert!(moon.accuracy_limitation.is_some());
-    assert!(moon.results.iter().all(|r| r.crosses_disc.is_none()));
+    assert!(moon.results.iter().all(|r| r.crosses_disc.is_some()));
 }
 
 #[test]

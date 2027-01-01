@@ -33,7 +33,7 @@ This document provides the formal mathematical foundations, coordinate frame tra
 5. [Ground Station Pass Scheduling & Numerical Methods](#5-ground-station-pass-scheduling--numerical-methods)
    - [5.1 Horizon Threshold Root Finding (Bisection Method)](#51-horizon-threshold-root-finding-bisection-method)
    - [5.2 Peak Elevation Refinement (Golden-Section Search)](#52-peak-elevation-refinement-golden-section-search)
-   - [5.3 Optical Visual Magnitude Approximation](#53-optical-visual-magnitude-approximation)
+   - [5.3 Visual Magnitude](#53-visual-magnitude)
 6. [Relative Motion & Rendezvous Proximity Operations (RPO)](#6-relative-motion--rendezvous-proximity-operations-rpo)
    - [6.1 Hill / Local-Vertical Local-Horizontal (LVLH) Basis Vectors](#61-hill--local-vertical-local-horizontal-lvlh-basis-vectors)
    - [6.2 Transport Theorem & Apparent Rotating Velocity](#62-transport-theorem--apparent-rotating-velocity)
@@ -543,37 +543,35 @@ The Sun's position vector in ECI (mean equator and equinox of date $\approx$ TEM
    $$
 
 ### 4.2 Lunar Ephemeris (ECI)
-The Moon's position vector in ECI (mean equator and equinox of date $\approx$ TEME) is determined via a truncated Meeus lunar expansion (Chapter 47 reduced to its leading term in each coordinate), with $d = d_{\text{TT}}$ (§2.1) and the obliquity $\epsilon$ of §4.1 step 5:
-1. Fundamental arguments:
-   $$
-   L' = (218.316^\circ + 13.176396^\circ \cdot d) \pmod{360^\circ} \quad (\text{Mean Longitude})
-   $$
-   $$
-   M' = (134.963^\circ + 13.064993^\circ \cdot d) \pmod{360^\circ} \quad (\text{Mean Anomaly})
-   $$
-   $$
-   F = (93.272^\circ + 13.229350^\circ \cdot d) \pmod{360^\circ} \quad (\text{Argument of Latitude})
-   $$
-2. Geocentric distance and ecliptic coordinates:
-   $$
-   \lambda_{☾} = L' + 6.289^\circ \sin M'
-   $$
-   $$
-   \beta_{☾} = 5.128^\circ \sin F
-   $$
-   $$
-   R_{☾} = 385\,001.0 - 20\,905.0 \cos M' \quad (\text{km})
-   $$
-3. ECI transformation:
-   $$
-   \vec{r}_{☾} = \begin{bmatrix}
-   R_{☾} \cos\beta_{☾} \cos\lambda_{☾} \\
-   R_{☾} (\cos\beta_{☾} \sin\lambda_{☾} \cos\epsilon - \sin\beta_{☾} \sin\epsilon) \\
-   R_{☾} (\cos\beta_{☾} \sin\lambda_{☾} \sin\epsilon + \sin\beta_{☾} \cos\epsilon)
-   \end{bmatrix}
-   $$
+The Moon's geocentric position is the truncated ELP-2000/82 series in Meeus, *Astronomical Algorithms*, Chapter 47 (Tables 47.A and 47.B, 60 terms each, plus the published additive terms). Nutation is omitted. The time argument is Julian centuries of Terrestrial Time from J2000:
 
-**Accuracy.** Only the equation-of-centre term is kept. The largest neglected terms (Meeus Table 47.A/47.B) are the evection ($1.274^\circ$ in longitude, $\approx 3\,700\text{ km}$ in distance), the variation ($0.658^\circ$, $\approx 3\,000\text{ km}$), the $2M'$ term ($0.213^\circ$) and the annual equation ($0.186^\circ$), so the longitude error can reach $\sim 2^\circ$ and the distance error several thousand km. The Moon's angular diameter is $\approx 0.5^\circ$, so the model cannot decide whether a satellite crosses the lunar disc. Lunar transit responses say so in `accuracyLimitation` and omit `crossesDisc`; use a full lunar theory or JPL ephemeris for event-grade timing.
+$$
+T = (JD_{\text{TT}} - 2451545.0) / 36525
+$$
+
+$JD_{\text{TT}}$ is §2.1. The fundamental arguments $L'$, $D$, $M$, $M'$, $F$ and the additive angles $A_1$, $A_2$, $A_3$ are the Chapter 47 polynomials in $T$. Each periodic term is scaled by $E^{|M|}$, where $M$ is that term's solar-anomaly coefficient and
+
+$$
+E = 1 - 0.002516\,T - 0.0000074\,T^2
+$$
+
+Longitude and distance coefficients are summed from Table 47.A; latitude from Table 47.B. With the sums in the published units ($10^{-6}$ degrees and metres):
+
+$$
+\lambda_{☾} = L' + \Sigma L / 10^6, \qquad \beta_{☾} = \Sigma B / 10^6, \qquad R_{☾} = 385\,000.56 + \Sigma R / 1000 \quad (\text{km})
+$$
+
+The ecliptic vector is rotated into the mean equator of date with the same low-precision obliquity as the Sun (§4.1 step 5), evaluated at $d = JD_{\text{TT}} - 2451545$:
+
+$$
+\vec{r}_{☾} = \begin{bmatrix}
+R_{☾} \cos\beta_{☾} \cos\lambda_{☾} \\
+R_{☾} (\cos\beta_{☾} \sin\lambda_{☾} \cos\epsilon - \sin\beta_{☾} \sin\epsilon) \\
+R_{☾} (\cos\beta_{☾} \sin\lambda_{☾} \sin\epsilon + \sin\beta_{☾} \cos\epsilon)
+\end{bmatrix}
+$$
+
+**Accuracy.** Meeus states that this truncation is about 10 arcseconds in longitude. Nutation, smaller ELP terms and the difference between the mean equator of date and TEME are not applied. `tests` in `src/services/lunar.rs` reproduce Meeus Example 47.a (JD 2448724.5 TT) to $10^{-4}$ degrees and 0.2 km. Lunar transit responses still carry `accuracyLimitation`: disc crossings are reported, and a miss within a few arcminutes of the limb should be confirmed with a full ephemeris.
 
 ### 4.3 Dual-Cone Solar Shadow Geometry (Umbra & Penumbra)
 To determine whether a satellite is in Earth's shadow without spherical cylinder simplifications:
@@ -621,7 +619,7 @@ $$
 \text{is\_visibly\_observable} \iff (\text{LightingState} \ne \mathbf{Umbra}) \land (El_{\odot} \le -6.0^\circ) \land (El_{\text{sat}} > 0.0^\circ)
 $$
 
-A pass is visible if this holds at its elevation peak or at any instant of a grid of at most $10\text{ s}$ over the pass (span / 1440 for passes over 4 h). `bestVisibleTime` is the highest such instant and the visual magnitude (§5.3) is evaluated there. A failure to compute the geometry is an error, not "not visible".
+A pass is visible if this holds at its elevation peak or at any instant of a grid of at most $10\text{ s}$ over the pass (span / 1440 for passes over 4 h). `bestVisibleTime` is the highest such instant. Visual magnitude is not computed. A failure to compute the geometry is an error, not "not visible".
 
 ### 4.5 Solar & Lunar Satellite Transits
 For an observer looking along unit vector $\hat{u}_{\text{target}}$ towards the center of the Sun or Moon, and along unit vector $\hat{u}_{\text{sat}}$ towards the satellite:
@@ -642,7 +640,7 @@ A transit event occurs when $\Delta\theta \le \theta_{\text{threshold}}$ while b
 
 *Implementation:* the transit margin $\min(\theta_{\text{threshold}} - \Delta\theta,\; El_{\text{sat}},\; El_{\text{target}})$ is searched for windows as in §5.1. Closest approaches between the one-minute samples are refined, so transits lasting about a second are found. Start and end are the edges of the window (to $0.1\text{ s}$); the centre minimises $\Delta\theta$ over the window (to $10\text{ ms}$). Duration is end minus start, i.e. time within the *requested separation*, not in front of the disc. A window touching the start or end of the forecast is clipped to it.
 
-The disc's angular radius is $\arcsin(R_{\text{target}} / \rho_{\text{target}})$ from the topocentric distance, with $R_{\odot} = 696\,340\text{ km}$ and $R_{☾} = 1737.4\text{ km}$; for the Sun, `crossesDisc` is $\Delta\theta_{\min} \le$ that radius. Satellites that could not be screened are listed in `skipped`, and one-minute samples that SGP4 could not produce are counted in `droppedSamples`.
+The disc's angular radius is $\arcsin(R_{\text{target}} / \rho_{\text{target}})$ from the topocentric distance, with $R_{\odot} = 696\,340\text{ km}$ and $R_{☾} = 1737.4\text{ km}$. For both the Sun and the Moon, `crossesDisc` is $\Delta\theta_{\min} \le$ that radius. The observer height is `alt` in metres. Sun and Moon directions are computed once on the minute grid and reused for every satellite. Satellites that could not be screened are listed in `skipped`, and one-minute samples that SGP4 could not produce are counted in `droppedSamples`. Lunar responses also set `accuracyLimitation` (§4.2).
 
 ---
 
@@ -663,7 +661,7 @@ $$
 
 taking the inside end as the Acquisition ($t_{\text{AOS}}$) or Loss of Signal ($t_{\text{LOS}}$).
 
-**Windows shorter than the grid.** Where a negative sample is not lower than its neighbours, the maximum of $g$ between those neighbours is refined (§5.2). If it is $\ge 0$ the window around it is reported. This finds windows of any length provided $g$ has a single maximum between the two neighbours, which holds for elevation because orbital periods are far longer than 2 min. A gap shorter than the grid inside a window is not detected. Passes in progress at the start or end of the search are clipped to it.
+**Windows shorter than the grid.** Where a negative sample is not lower than its neighbours, the maximum of $g$ between those neighbours is refined (§5.2). If it is $\ge 0$ the window around it is reported. This finds windows of any length provided $g$ has a single maximum between the two neighbours, which holds for elevation because orbital periods are far longer than 2 min. A gap shorter than the grid inside a window is not split, except when a sensor horizon mask is present: each coarse window is then searched again at 5 s so a mask ridge can open a gap. Passes in progress at the start or end of the search are clipped to it. The first sample that cannot be evaluated is an error; a later failure ends the search there (`isComplete` false, `searchedUntil` that instant). A completed sensor search has `searchedUntil` equal to the end, which is `start + durationDays × 86400` seconds rounded to the microsecond (`durationDays` in $[0.1, 14]$).
 
 ### 5.2 Peak Elevation Refinement (Golden-Section Search)
 The best sample of a 60 s grid over $[t_{\text{AOS}}, t_{\text{LOS}}]$ is refined within its neighbouring samples (long GEO and HEO passes can have several maxima, so the whole pass is not assumed unimodal). The Golden-Section Search operates on interval $[a, b]$ with ratio $\tau$:
@@ -680,28 +678,10 @@ Since $\tau > 0.5$, $m_1 < m_2$.
 - If $El(m_1) > El(m_2)$, then $b \leftarrow m_2$.
 - Else, $a \leftarrow m_1$.
 
-Convergence terminates when $(b - a) \le 10\text{ ms}$, giving the time of maximum elevation ($El_{\text{max}}$). Pass schedules report it as `tcaTime`; it can differ slightly from the time of minimum range. `next-visible` stops its peak search at $1\text{ s}$ and its AOS at $1\text{ s}$, and checks line of sight only, not illumination.
+Convergence terminates when $(b - a) \le 10\text{ ms}$, giving the time of maximum elevation ($El_{\text{max}}$). Pass schedules report it as `tcaTime`; it can differ slightly from the time of minimum range. Window edges, including acquisition of signal, are bisected until the bracket is $100\text{ ms}$. `next-visible` returns the next pass on which the satellite is optically observable (§4.4), not merely above the elevation threshold. Elevation, azimuth and range on that response are at acquisition of signal; `bestVisibleTime` is the highest observable instant. The HTTP object uses the same names and leaves every pass field null when the next 24 hours contain no such pass.
 
-### 5.3 Optical Visual Magnitude Approximation
-When a satellite is visibly observable at slant range $\rho_{\text{km}}$ and solar phase angle $\gamma$, the satellite is modeled as a diffuse (Lambertian) sphere:
-
-$$
-m_v \approx M_0 + 5 \log_{10}\left( \max\left( \frac{\rho}{1000\text{ km}}, 0.1 \right) \right) - 2.5 \log_{10}\left( \max\left(\Phi(\gamma), \Phi_{\min}\right) \right)
-$$
-
-$$
-\Phi(\gamma) = \frac{\sin\gamma + (\pi - \gamma)\cos\gamma}{\pi}, \qquad \Phi(0) = 1, \;\; \Phi(\tfrac{\pi}{2}) = \tfrac{1}{\pi}, \;\; \Phi(\pi) = 0
-$$
-
-with $\Phi_{\min} = 10^{-3}$ preventing divergence for fully backlit geometry ($\gamma \to \pi$).
-
-**Phase angle** $\gamma$ is the Sun–satellite–observer angle at the satellite, with all vectors in the same frame (TEME) at the same epoch ($\vec{r}_{\text{obs,ECI}} = \mathbf{R}_z(\theta)^T \vec{r}_{\text{obs,ECEF}}$, $\vec{r}_\odot$ from §4.1):
-
-$$
-\cos\gamma = \frac{(\vec{r}_{\odot} - \vec{r}_{\text{sat}}) \cdot (\vec{r}_{\text{obs}} - \vec{r}_{\text{sat}})}{\|\vec{r}_{\odot} - \vec{r}_{\text{sat}}\| \; \|\vec{r}_{\text{obs}} - \vec{r}_{\text{sat}}\|}, \quad \gamma = \arccos(\text{clamp}(\cos\gamma, -1.0, 1.0))
-$$
-
-$M_0 = 2.5$ is the magnitude at $\rho = 1000\text{ km}$ and **zero phase** ($\gamma = 0$). A catalog value quoted at the common $90^\circ$-phase convention converts as $M_0(0^\circ) = M_0(90^\circ) - 1.24$. Real satellites are partly specular and attitude dependent, and **$M_0$ is the same assumed value for every object**: no size, albedo or catalogued standard magnitude is available. The result therefore describes the geometry, and can be wrong by many magnitudes for an object unlike the assumed one.
+### 5.3 Visual Magnitude
+Visual magnitude is not computed. Pass, next-visible and sensor responses do not include it. A fixed standard magnitude is not assumed, because a TLE does not carry size, albedo or a catalogued magnitude, and a single $M_0$ would describe the geometry of an object the catalogue does not identify. Optical visibility is the geometric condition in §4.4.
 
 ---
 
@@ -871,12 +851,12 @@ $$
 where $R(\phi_{gc})$ is the WGS-84 geocentric radius (§3.1) at the geocentric latitude of the apsides, $\sin\phi_{gc} = \pm\sin i \sin\omega$ (the perigee and apogee share one radius because $R$ is even in $\phi_{gc}$). Using the equatorial $R_E$ instead overstates altitude by up to $21\text{ km}$ for a polar perigee.
 
 ### 7.6 Non-Singular Angles for Circular & Equatorial Orbits
-For $e < 10^{-6}$ there is no perigee, so $\omega$ and $\nu$ are individually undefined; for $n < 10^{-8}$ ($i \approx 0^\circ$ or $180^\circ$) there is no ascending node, so $\Omega$ is undefined. Merely setting the undefined angle to $0^\circ$ discards the satellite's position along the orbit. The defined combined angle is computed instead, and folded into the nearest classical angle so that position remains recoverable:
+For $e < 10^{-6}$ there is no perigee, so $\omega$ and $\nu$ are individually undefined; for $n/h < 10^{-8}$ ($i \approx 0^\circ$ or $180^\circ$) there is no ascending node, so $\Omega$ is undefined. Merely setting the undefined angle to $0^\circ$ discards the satellite's position along the orbit. The defined combined angle is computed instead, and folded into the nearest classical angle so that position remains recoverable:
 
 | Case | Undefined | Defined angle | Reported as |
 |---|---|---|---|
-| Circular, inclined ($e < 10^{-6}$, $n \ge 10^{-8}$) | $\omega, \nu$ | Argument of latitude $u = \omega + \nu$ | $\omega = 0$, $\nu = u$ |
-| Elliptical, equatorial ($e \ge 10^{-6}$, $n < 10^{-8}$) | $\Omega$ | Longitude of periapsis $\varpi = \Omega + \omega$ | $\Omega = 0$, $\omega = \varpi$ |
+| Circular, inclined ($e < 10^{-6}$, $n/h \ge 10^{-8}$) | $\omega, \nu$ | Argument of latitude $u = \omega + \nu$ | $\omega = 0$, $\nu = u$ |
+| Elliptical, equatorial ($e \ge 10^{-6}$, $n/h < 10^{-8}$) | $\Omega$ | Longitude of periapsis $\varpi = \Omega + \omega$ | $\Omega = 0$, $\omega = \varpi$ |
 | Circular, equatorial | $\Omega, \omega, \nu$ | True longitude $l = \Omega + \omega + \nu$ | $\Omega = 0$, $\omega = 0$, $\nu = l$ |
 
 $$
@@ -904,6 +884,8 @@ $$
 $$
 \dot{\rho} = \frac{\vec{\rho} \cdot \vec{v}_{\text{sat, ECEF}}}{\rho}
 $$
+
+The observer height is the query parameter `alt`, in metres above the WGS-84 ellipsoid. A range of $10^{-6}\text{ km}$ or less (the satellite at the observer, or a frame transform whose look angles are requested there) returns HTTP 400: azimuth, elevation and range rate are undefined.
 
 ### 8.2 Electromagnetic Doppler Equation (Classical & Relativistic)
 *(Implementation: the classical form is the default; the relativistic form is selected with the `relativistic=true` query parameter.)*
@@ -964,7 +946,7 @@ $$
 where $H$ is the atmospheric density scale height ($H \sim 5\text{--}8\text{ km}$ at 150–300 km). The TLE-derived form $L \approx H n / (2\dot{n} a)$ is withdrawn: $\dot{n}$ is a fit artifact (§11.1) and the correct relation from $n^2 a^3 = \mu_\oplus$ is $\dot{a} = -\tfrac{2}{3} a \dot{n}/n$.
 
 ### 9.4 Perigee-Altitude Risk Regimes
-The decay risk score $S_{\text{risk}} \in [0, 100]$ and the regime are ordinal rankings of perigee altitude $h_p = a(1 - e) - R_E$ (no $B^*$ dependence). They are not lifetime predictions, and neither the status text nor any field states a lifetime (`orbitalLifetimeDaysEstimate` is omitted), because a TLE alone contains no physical ballistic coefficient (§9.2). A non-finite $h_p$ is an error.
+The decay risk score $S_{\text{risk}} \in [0, 100]$ and the regime are ordinal rankings of perigee altitude $h_p = a(1 - e) - R(\phi_{gc})$ (§7.5), not the equatorial $R_E$ (no $B^*$ dependence). They are not lifetime predictions, and neither the status text nor any field states a lifetime (`orbitalLifetimeDaysEstimate` is omitted), because a TLE alone contains no physical ballistic coefficient (§9.2). A non-finite $h_p$ is an error.
 
 The score is linear between these knots and constant outside them, so it is continuous and never decreases as perigee drops:
 
@@ -999,7 +981,9 @@ $$
 \dot{d}(t_{\text{TCA}}) = 0 \iff f(t) = \Delta\vec{r} \cdot \Delta\vec{v} = 0
 $$
 
-**Bracketing.** $f$ is evaluated on a 60 s grid. A change from $f < 0$ (closing) to $f \ge 0$ (opening) brackets one minimum; two minima of the same pair less than 60 s apart could be merged. If the pair is already opening at the start, or still closing at the end, of the interval, that endpoint is reported when it is within the threshold.
+**Bracketing.** $f$ is evaluated on a 60 s grid. A change from $f < 0$ (closing) to $f \ge 0$ (opening) brackets one minimum; two minima of the same pair less than 60 s apart could be merged. If the pair is already opening at the start, or still closing at the end, of the interval, that endpoint is reported when it is within the threshold and `isBoundary` is true. An interior minimum has `isBoundary` false.
+
+**Limit.** The search counts every minimum and returns the closest `limit` of them (`limit` defaults to 100 and is at most 1000). `isTruncated` is true when more minima were found than returned. `isComplete` is false when `skipped` or `droppedSamples` is non-empty.
 
 **Refinement.** Neglecting relative acceleration, $f'(t) \approx \|\Delta\vec{v}\|^2$, giving the iteration
 
@@ -1089,7 +1073,7 @@ $$
 P_c \approx \exp\left( -\frac{d^2}{2\sigma^2} \right) \left[ 1 - \exp\left( -\frac{R_{\text{hbr}}^2}{2\sigma^2} \right) \right] \;\approx\; \frac{R_{\text{hbr}}^2}{2\sigma^2} \exp\left( -\frac{d^2}{2\sigma^2} \right)
 $$
 
-**Implementation.** `POST /v1/conjunctions/collision-probability` takes the principal-axis $1\sigma$ values `sigma1M`, `sigma2M` (required, $>0$) and optionally `missAngleDeg`, the angle of the miss vector from the $\sigma_1$ axis (default $0$), so $m_1 = d\cos\alpha$, $m_2 = d\sin\alpha$. $P_c$ is always computed with the erf quadrature (substitution $u_1 = R_{\text{hbr}}\sin t$, composite Simpson). The range is limited to $\pm 10\sigma_1$ around the density's largest value on the disk, $\operatorname{clamp}(m_1, \pm R_{\text{hbr}})$, and split there and where the chord half-width $w(u_1)$ equals $|m_2|$ and $|m_2| \pm 8\sigma_2$, with 1000 panels per piece, so a covariance much thinner than the disk is resolved. The erf difference is evaluated with $\operatorname{erfc}$ to avoid cancellation. Verified to $10^{-8}$ relative against $1 - e^{-R^2/2\sigma^2}$ for $\sigma / R$ from $10^{-5}$ to $10^{2}$, and to $10^{-7}$ against the noncentral $\chi^2$ (Rician) series.
+**Implementation.** `POST /v1/conjunctions/collision-probability` takes the principal-axis $1\sigma$ values `sigma1M` and `sigma2M` (required, $>0$). `sigma1M` must be greater than or equal to `sigma2M`. `missAngleDeg`, the angle of the miss vector from the $\sigma_1$ axis, is required when the two sigmas differ; when they are equal it defaults to $0$, so $m_1 = d\cos\alpha$, $m_2 = d\sin\alpha$. `hardBodyRadiusM` still defaults to 10 m. $P_c$ is always computed with the erf quadrature (substitution $u_1 = R_{\text{hbr}}\sin t$, composite Simpson). The range is limited to $\pm 10\sigma_1$ around the density's largest value on the disk, $\operatorname{clamp}(m_1, \pm R_{\text{hbr}})$, and split there and where the chord half-width $w(u_1)$ equals $|m_2|$ and $|m_2| \pm 8\sigma_2$, with 1000 panels per piece, so a covariance much thinner than the disk is resolved. The erf difference is evaluated with $\operatorname{erfc}$ to avoid cancellation. Verified to $10^{-8}$ relative against $1 - e^{-R^2/2\sigma^2}$ for $\sigma / R$ from $10^{-5}$ to $10^{2}$, and to $10^{-7}$ against the noncentral $\chi^2$ (Rician) series.
 
 **Validity.** A miss distance that is negative or not finite, a non-finite angle, a $\sigma_i$, $R_{\text{hbr}}$ or relative speed that is not finite and positive, or a non-finite result is an error. The integral assumes rectilinear relative motion while the objects cross the covariance ellipsoid. `shortEncounterValid` is false when the half-crossing time $3\sigma_{\max}/v_{\text{rel}}$ exceeds 75 s: differential gravity bends the path by about $\tfrac{3}{2}(n t)^2$ of the separation, i.e. $1\%$ at 75 s in LEO. Conjunction screening (§10.1) reports no $P_c$ because TLEs carry no covariance.
 
@@ -1125,7 +1109,7 @@ $$
 \dot{a}_k = \frac{a''_k - a''_{k-1}}{t_k - t_{k-1}}, \qquad \dot{a}_{\text{base}} = \operatorname{median}\left( \dot{a}_{k-W}, \dots, \dot{a}_{k-1} \right)
 $$
 
-over a trailing window of $W = 5$ samples ($\dot{a}_{\text{base}} = 0$ if fewer than 3 samples). The median is robust to an isolated maneuver, so flagged windows are not excluded explicitly; a steady decay shorter than 4 epochs into the history is therefore not yet absorbed into the baseline. The predicted value is $a_{\text{pred}} = a''_{k-1} + \dot{a}_{\text{base}} (t_k - t_{k-1})$.
+over a trailing window of $W = 5$ samples. Fewer than 3 prior rates leaves the residual unset (`None`): there is no zero baseline. The same median is applied to inclination rate. The median is robust to an isolated maneuver, so flagged windows are not excluded explicitly; a steady decay shorter than 4 epochs into the history is therefore not yet absorbed into the baseline. The predicted value, once the baseline exists, is $a_{\text{pred}} = a''_{k-1} + \dot{a}_{\text{base}} (t_k - t_{k-1})$.
 
 ### 11.2 Semi-Major Axis Residuals & Maneuver Classification
 **Mean semi-major axis from Kozai mean motion.** The TLE mean motion $n_o$ (rad/min) is a Kozai mean motion with the periodic $J_2$ perturbation removed. Pure Kepler ($a = (\mu_\oplus/n^2)^{1/3}$) is wrong by $\approx 0\text{--}10\text{ km}$ for LEO (it vanishes near $i \approx 54.7^\circ$ where $3\cos^2 i = 1$ and is largest near $0^\circ$/$90^\circ$) (and the error is inclination- and eccentricity-dependent, so it does not cancel between TLEs). The mean semi-major axis $a''_0$ is recovered with the SGP4 initialization (Spacetrack Report #3), using the **WGS-72** constants of §1 ($k_2 = \tfrac{1}{2}J_2$, lengths in Earth radii), with inclination $i_o$ and eccentricity $e_o$ from the same TLE:
@@ -1142,17 +1126,15 @@ $$
 n''_0 = \frac{n_o}{1 + \delta_0}, \qquad a''_0 = \frac{a_0}{1 - \delta_0}, \qquad a''(n) \equiv a''_0 \cdot R_{E,\text{WGS-72}}\ (\text{km})
 $$
 
-The residual and inclination change are then:
+Once three prior rates exist, the residuals are:
 
 $$
-\Delta a_{\text{residual}} = a''(n_{\text{obs}}) - a_{\text{pred}}
+\Delta a_{\text{residual}} = a''(n_{\text{obs}}) - a_{\text{pred}}, \qquad \Delta i_{\text{residual}} = \Delta i_{\text{raw}} - \dot{i}_{\text{base}}\,\Delta t
 $$
 
-$$
-\Delta i = i_{\text{obs}} - i_{\text{prev}}
-$$
+Before that baseline exists both residuals are absent. A window whose raw $|\Delta a|$ or $|\Delta i|$ already exceeds its threshold is listed in `undeterminedWindows` with those raw changes. It is not a maneuver and is not counted in `totalManeuversDetected`.
 
-**Maneuver Classification**:
+**Maneuver Classification** (detrended residuals only):
 - $|\Delta a| \ge \Delta a_{\text{min}}$ and $|\Delta i| \ge \Delta i_{\text{min}} \implies$ **Combined**
 - $|\Delta a| \ge \Delta a_{\text{min}}$ and $\Delta a > 0 \implies$ **SemiMajorAxisIncrease** (Orbit Raise)
 - $|\Delta a| \ge \Delta a_{\text{min}}$ and $\Delta a < 0 \implies$ **SemiMajorAxisDecrease** (Orbit Lower)
@@ -1179,7 +1161,7 @@ An anomaly is flagged when both the robust $z$-score exceeds the statistical sig
 
 ## 12. Element Representations & Coordinate Frame Transforms (`/v1/satellites/transforms/*`)
 
-Implemented in `cartesian_to_keplerian`, `keplerian_to_cartesian`, `keplerian_to_equinoctial`, `equinoctial_to_keplerian`, `solve_kepler_equation`, `transform_orbital_elements`, and `transform_coordinate_frame` in `src/services/astrodynamics.rs`. `GET /v1/satellites/{id}/state` uses the same `cartesian_to_keplerian` routine as Section 7. All elements are osculating, in the TEME/ECI frame, with $\mu_\oplus = 398600.4418\ \text{km}^3/\text{s}^2$.
+Implemented in `cartesian_to_keplerian`, `keplerian_to_cartesian`, `keplerian_to_equinoctial`, `equinoctial_to_keplerian`, `solve_kepler_equation`, `transform_orbital_elements`, and `transform_coordinate_frame` in `src/services/astrodynamics.rs`. Transform endpoints use $\mu_\oplus = 398600.4418\ \text{km}^3/\text{s}^2$ (WGS-84). `GET /v1/satellites/{id}/state` converts the SGP4 TEME state with the gravitational parameter implied by the SGP4 WGS-72 constants, $\mu = k_e^2 a_e^3 / 3600$ (km³/s²), and uses that same $\mu$ for the period. The two endpoints therefore do not report identical elements for the same Cartesian state. Equinoctial transforms stay on the WGS-84 value.
 
 ### 12.1 Keplerian to Cartesian (Perifocal Rotation)
 Semi-latus rectum and radius:
@@ -1199,7 +1181,7 @@ $$\vec{r}_{ECI} = r_{P}\hat{P} + r_{Q}\hat{Q}, \qquad \vec{v}_{ECI} = v_{P}\hat{
 Inputs are validated: $a > 0$ and $0 \le e < 1$ (bound elliptic orbits only). Hyperbolic and parabolic cases return HTTP 400.
 
 ### 12.2 Cartesian to Keplerian (Singular Cases)
-`cartesian_to_keplerian` is the same routine as Section 7 (`osculating_elements`), including the non-singular angle folding of §7.6: relative equatorial test $n/h < 10^{-8}$, circular test $e < 10^{-6}$, and the retrograde flip of $\varpi$ and $l$. The state endpoint and the transform endpoints therefore report identical angles for the same state. Perigee and apogee altitudes use the WGS-84 radius at the apsis latitude (§7.5), not the equatorial $R_E$.
+`cartesian_to_keplerian` is the WGS-84-$\mu$ routine of Section 7 (`osculating_elements`), including the non-singular angle folding of §7.6: relative equatorial test $n/h < 10^{-8}$, circular test $e < 10^{-6}$, and the retrograde flip of $\varpi$ and $l$. The state endpoint uses the same angle folding but the WGS-72 $\mu$ of the section introduction, so $a$, $e$ and the anomalies differ from a transform of the same state. Plane angles from $\vec{h}$ do not depend on $\mu$. Perigee and apogee altitudes use the WGS-84 radius at the apsis latitude (§7.5), not the equatorial $R_E$.
 
 Angles in the degenerate cases are conventions, not physical quantities. Only the combined longitude is well defined, which is why Section 12.3 exists. A Keplerian request with $e < 10^{-6}$ or $i \approx 0^\circ$ therefore returns folded angles rather than echoing the input $\omega$, $\Omega$.
 
@@ -1216,7 +1198,7 @@ $$h = \tan^{I}\!\left(\frac{i}{2}\right)\cos\Omega, \qquad k = \tan^{I}\!\left(\
 
 $$L = \Omega\cdot I + \omega + \nu \pmod{2\pi}$$
 
-The retrograde factor is $I = +1$ for $0 \le i < 90^\circ$ and $I = -1$ for $90^\circ < i \le 180^\circ$ (the response reports it as `retrogradeFactor`). For $I = -1$, $\tan^{-1}(i/2) = \cot(i/2)$, and both $\Omega$ terms flip sign: $L = -\Omega + \omega + \nu$.
+The retrograde factor is $I = +1$ for $0 \le i \le 90^\circ$ and $I = -1$ for $90^\circ < i \le 180^\circ$ (exactly $90^\circ$ is prograde). An explicit `retrogradeFactor` of $-1$ forces $I = -1$; any other supplied value forces $I = +1$. The response reports it as `retrogradeFactor`. For $I = -1$, $\tan^{-1}(i/2) = \cot(i/2)$, and both $\Omega$ terms flip sign: $L = -\Omega + \omega + \nu$.
 
 The mean longitude is $\lambda = I\Omega + \omega + M$ (same sign convention as $L$).
 
@@ -1282,7 +1264,7 @@ Presentation encoding of the ECEF states from Section 2.3; no new physics. Imple
 - **Frame:** every `position` sets `referenceFrame: "FIXED"` explicitly. Samples are the Section 2.3 ECEF vectors converted to metres: $[t_i,\ 1000\,x_i,\ 1000\,y_i,\ 1000\,z_i]$, with $t_i$ in seconds from the property's `epoch` (the first sample).
 - **Interpolation:** every `position` sets `interpolationAlgorithm: "LAGRANGE"`, `interpolationDegree: 5`. Cesium's default is `LINEAR`, degree 1.
 - **Clock:** the `document` packet carries a `clock` spanning the sampled interval.
-- **Passes:** `/passes?format=czml` re-propagates each pass over $[t_{AOS}, t_{LOS}]$ at 30 s and appends the exact LOS instant, giving one entity per pass. The step is widened to span / 1998 for passes longer than 16.65 h (GEO, HEO), so a pass never exceeds 2000 samples; a 14-day pass uses 606 s, which only objects slow enough to stay in view that long require.
+- **Passes:** `/passes?format=czml` re-propagates each pass over $[t_{AOS}, t_{LOS}]$ at 30 s and appends the exact LOS instant, giving one entity per pass. The step is widened to span / 1998 for passes longer than 16.65 h (GEO, HEO), so a pass never exceeds 2000 samples; a 14-day pass uses 606 s, which only objects slow enough to stay in view that long require. A scene passes layer also places the observer in the FIXED frame and draws each line of sight as a polyline that references the observer and the pass, so the line ends on the satellite as the clock moves.
 
 ### 13.2 Why not the default
 Interpolation error against 1 s samples of the same ephemeris (interior samples, max position error; measured once, throwaway test, one real LEO TLE (e = 0.058) and one synthetic Molniya-like TLE, 2 h window):
@@ -1305,7 +1287,7 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
 ### 13.4 Composable Scenes (`POST /v1/scenes`)
 - **Multi-layer composition**: Aggregates heterogeneous layers (`groundtrack`, `passes`, `conjunction`, `illumination`, `relativeMotion`) into a single composed CZML document with a synchronized document `clock` interval spanning the full duration $[t_{start}, t_{end}]$.
 - **Layer Caps**: $\le 20$ layers per scene, duration $\le 24.0$ h, step $\le 120$ s, $\le 2000$ samples per track. Exceeding any cap returns HTTP 400 Bad Request before compute allocation.
-- **Compute Isolation**: Execution runs via `AstreaComputeEngine::run` on Rayon express/heavy pools with per-user concurrency quotas (`COMPUTE_JOB_QUOTA_BY_ROLE`) and bounded 5 s queue timeouts.
+- **Compute Isolation**: Execution runs via `AstreaComputeEngine::run` on Rayon express/heavy pools. A job waits up to 30 s for a lane slot and then up to 25 s to finish. An estimate above 20 s is refused (HTTP 422) before it is queued. Cancelling the request, or the 25 s limit elapsing, cancels the job's token; the lane slot is held until the job returns, so a cancelled job does not keep the reactor busy and does not leave the slot occupied after the work stops. Each user may hold every slot of a lane but one (at least one on a single-slot lane), so one user cannot fill a lane. Role quotas still cap a user's jobs across both lanes. The heavy pool's size is the configured core count.
 - **Output Formats**: Default returns `SceneResponse` JSON containing `{ czml, droppedSamples, layerCount, start, end }`. Supplying query parameter `?format=czml` returns the raw CZML array with `Content-Type: application/vnd.cesium+json`.
 
 ### 13.5 Advanced SDA Scene Layers & CZML Primitives (Phase 4 of #65)
@@ -1318,7 +1300,7 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
   - `cylinder(length_km, top_radius_km, bottom_radius_km, rgba)`: 3D cylinder/cone volume for sensor FOV coverage geometry.
 - **Conjunction Layer (`conjunction`)**:
   - Pairwise screening (§10.1) between primary and secondary satellites over $[t_{start}, t_{end}]$, one encounter set per local minimum.
-  - A status packet, never the word "safe", replaces or accompanies the geometry: "No conjunction within $x$ km predicted from TLEs" only when screening was complete; "Incomplete screening" when any sample failed (also counted in `droppedSamples`); "Not screened" when both ids are the same catalogue object. A satellite that cannot be screened at all is an error.
+  - A status packet names the outcome and always includes "This is a screening result from public elements, not a clearance." The geometry is "No conjunction within $x$ km predicted from TLEs" only when screening was complete; "Incomplete screening" when any sample failed (also counted in `droppedSamples`); "Not screened" when both ids are the same catalogue object. A satellite that cannot be screened at all is an error. An endpoint minimum is labelled as a window edge, not as TCA. `format=czml` also returns the drop count in the `X-Dropped-Samples` header.
   - At Time of Closest Approach (TCA):
     - Marker (`point` + `label`) at primary satellite position $\vec{r}_p(t_{TCA})$.
     - Miss distance link (`polyline`) directly connecting $\vec{r}_p(t_{TCA})$ and $\vec{r}_s(t_{TCA})$.
@@ -1328,13 +1310,12 @@ Hence the CZML step is capped at 120 s. `tests/czml_tests.rs` keeps a regression
     - Full Sunlight $\to$ Gold/Yellow `[255, 230, 0, 255]`
     - Penumbra $\to$ Orange `[255, 140, 0, 255]`
     - Umbra $\to$ Shadow Indigo `[70, 70, 180, 255]`
-  - Segmented into continuous interval tracks with independent availabilities and degree-5 Lagrange interpolation.
+  - Segmented into continuous interval tracks with independent availabilities and degree-5 Lagrange interpolation. Where the lighting state changes between samples, the boundary is bisected to about 1 s and both segments include that point, so the colours meet.
 - **Relative Motion Layer (`relativeMotion`)**:
-  - Evaluates Clohessy-Wiltshire / Hill's LVLH frame coordinates (Section 7) between primary and target satellites:
-    $$\vec{r}_{rel} = \Delta r \, \hat{e}_r + \Delta t \, \hat{e}_i + \Delta n \, \hat{e}_c$$
-  - Target orbit trajectory sampled and displayed in magenta (`[220, 50, 220, 255]`).
-  - Relative range vector link (`polyline`) connecting primary and target at epoch $t_{start}$.
-  - RTN readout marker (`point` + `label`) at target position detailing range $\rho$, radial $\Delta r$, in-track $\Delta t$, and cross-track $\Delta n$.
+  - Differences the two SGP4 states in the LVLH frame of §6. It does not integrate Clohessy-Wiltshire.
+    $$\vec{r}_{rel} = \Delta r \, \hat{e}_R + \Delta i \, \hat{e}_I + \Delta c \, \hat{e}_C$$
+  - Both trajectories are sampled. The range line is a polyline whose endpoints reference those entities, so it follows the clock. The marker rides the target entity. Its label is an interval string of range $\rho$, radial $\Delta r$, in-track $\Delta i$ and cross-track $\Delta c$ on each sample span, through the end of the layer.
+  - Dropped samples are those the two propagations could not produce. The relative-motion series is not counted again.
 
 ### 13.6 Viewer Distribution, Compare Mode & Deep Links (Phase 5 of #65)
 - **Compare Mode Architecture**:

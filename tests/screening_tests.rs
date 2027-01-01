@@ -70,7 +70,15 @@ fn assert_matches_brute_force(
     max_km: f64,
 ) -> usize {
     let want = brute_force(&a, &b, start, hours, max_km);
-    let res = find_conjunctions(&[a, b], start, max_km, hours).unwrap();
+    let res = find_conjunctions(
+        &[a, b],
+        start,
+        max_km,
+        hours,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(res.is_complete);
     let mut got: Vec<_> = res
         .results
@@ -101,7 +109,15 @@ fn head_on_passes_are_all_found_with_metre_accuracy() {
     let a = synthetic_sat(90001, [60.0, 100.0, 0.0001, 0.0, 0.0, 15.5]);
     let b = synthetic_sat(90002, [120.0, 280.0, 0.0001, 0.0, 90.0, 15.5]);
     let start = epoch() + Duration::seconds(17);
-    let res = find_conjunctions(&[a.clone(), b.clone()], start, 50.0, 3).unwrap();
+    let res = find_conjunctions(
+        &[a.clone(), b.clone()],
+        start,
+        50.0,
+        3,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(res.results[0].relative_velocity_kms > 15.0);
     assert!(assert_matches_brute_force(a, b, start, 3, 50.0) >= 3);
 }
@@ -140,14 +156,24 @@ fn iss_and_tiangong_match_brute_force() {
 fn separated_shells_are_complete_and_empty() {
     let leo = synthetic_sat(90001, [51.6, 0.0, 0.001, 0.0, 0.0, 15.5]);
     let geo = synthetic_sat(90002, [0.1, 0.0, 0.0001, 0.0, 0.0, 1.0027]);
-    let res = find_conjunctions(&[leo, geo], epoch(), 100.0, 72).unwrap();
+    let res = find_conjunctions(
+        &[leo, geo],
+        epoch(),
+        100.0,
+        72,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(res.is_complete && res.results.is_empty());
 }
 
 #[test]
 fn non_finite_threshold_is_an_error() {
     for bad in [f64::NAN, f64::INFINITY, -1.0] {
-        assert!(find_conjunctions(&[], epoch(), bad, 1).is_err());
+        assert!(
+            find_conjunctions(&[], epoch(), bad, 1, usize::MAX, &CancellationToken::new()).is_err()
+        );
     }
 }
 
@@ -166,7 +192,15 @@ fn sub_surface() -> Satellite {
 fn conjunction_search_lists_objects_it_could_not_screen() {
     let good = synthetic_sat(90001, [51.6, 0.0, 0.001, 0.0, 0.0, 15.5]);
     let bad = unparseable();
-    let res = find_conjunctions(&[good.clone(), bad.clone()], epoch(), 10.0, 1).unwrap();
+    let res = find_conjunctions(
+        &[good.clone(), bad.clone()],
+        epoch(),
+        10.0,
+        1,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(!res.is_complete);
     assert_eq!(res.skipped.len(), 1);
     assert_eq!(res.skipped[0].satellite_id, bad.id);
@@ -174,7 +208,15 @@ fn conjunction_search_lists_objects_it_could_not_screen() {
 
     // Beyond the TLE age limit nothing can be propagated.
     let late = epoch() + Duration::days(400);
-    let res = find_conjunctions(&[good], late, 10.0, 1).unwrap();
+    let res = find_conjunctions(
+        &[good],
+        late,
+        10.0,
+        1,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!((res.is_complete, res.skipped.len()), (false, 1));
 }
 
@@ -184,7 +226,15 @@ fn conjunction_search_counts_dropped_samples() {
     let a = synthetic_sat(90001, [51.6, 0.0, 0.001, 0.0, 0.0, 15.5]);
     let b = synthetic_sat(90002, [51.6, 0.0, 0.001, 0.0, 180.0, 15.5]);
     let start = epoch() + Duration::days(365) - Duration::minutes(30);
-    let res = find_conjunctions(&[a, b], start, 10.0, 1).unwrap();
+    let res = find_conjunctions(
+        &[a, b],
+        start,
+        10.0,
+        1,
+        usize::MAX,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(!res.is_complete && res.skipped.is_empty());
     assert_eq!(res.dropped_samples, 60);
 }
@@ -212,7 +262,7 @@ fn decay_watch_reports_skipped_and_counts_before_truncation() {
         .map(|i| synthetic_sat(90010 + i, [51.6, 0.0, 0.001, 0.0, 0.0, 16.2]))
         .collect();
     cat.push(unparseable());
-    let r = scan_decay_watch(&cat, 300.0, 2).unwrap();
+    let r = scan_decay_watch(&cat, 300.0, 2, &CancellationToken::new()).unwrap();
     assert_eq!(r.objects.len(), 2);
     assert_eq!(r.decaying_satellites_found, 5);
     assert_eq!((r.scanned_satellites_count, r.skipped.len()), (6, 1));
@@ -223,7 +273,7 @@ fn relative_motion_counts_dropped_samples() {
     let a = synthetic_sat(90001, [51.6, 0.0, 0.001, 0.0, 0.0, 15.5]);
     let b = synthetic_sat(90002, [51.6, 0.0, 0.001, 0.0, 1.0, 15.5]);
     let start = epoch() + Duration::days(365) - Duration::minutes(30);
-    let r = calculate_relative_motion(&a, &b, start, 60, 60).unwrap();
+    let r = calculate_relative_motion(&a, &b, start, 60, 60, &CancellationToken::new()).unwrap();
     assert_eq!(r.dropped_samples, 30);
     assert_eq!(r.trajectory.unwrap().len(), 31);
 }

@@ -134,14 +134,14 @@ async fn every_observer_route_rejects_bad_coordinates() {
     let id = api.add("ISS", LINE_1).await;
     let sat = format!("/v1/satellites/{id}");
     let mut uris = vec![];
-    for (lat, lon, alt_m, alt_km) in [
-        ("90.1", "0", "0", "0"),
-        ("NaN", "0", "0", "0"),
-        ("0", "-180.1", "0", "0"),
-        ("0", "inf", "0", "0"),
-        ("0", "0", "NaN", "NaN"),
-        ("0", "0", "100001", "100.1"),
-        ("0", "0", "-501", "-0.6"),
+    for (lat, lon, alt_m) in [
+        ("90.1", "0", "0"),
+        ("NaN", "0", "0"),
+        ("0", "-180.1", "0"),
+        ("0", "inf", "0"),
+        ("0", "0", "NaN"),
+        ("0", "0", "100001"),
+        ("0", "0", "-501"),
     ] {
         let at = format!("lat={lat}&lon={lon}");
         uris.extend([
@@ -149,7 +149,7 @@ async fn every_observer_route_rejects_bad_coordinates() {
             format!("{sat}/next-visible?{at}&alt={alt_m}"),
             format!("{sat}/passes?{at}&alt={alt_m}"),
             format!("{sat}/illumination?{at}&alt={alt_m}"),
-            format!("{sat}/doppler?{at}&center_freq_hz=1e9&alt_km={alt_km}"),
+            format!("{sat}/doppler?{at}&center_freq_hz=1e9&alt={alt_m}"),
             format!("/v1/transits/solar?{at}&alt={alt_m}"),
             format!("/v1/transits/lunar?{at}&alt={alt_m}"),
         ]);
@@ -218,7 +218,8 @@ async fn out_of_range_and_unknown_parameters_are_400_not_clamped_or_ignored() {
         // Unknown names and formats
         format!("/v1/transits/solar?{at}&duration_days=1"),
         format!("{sat}/passes?{at}&durationDays=1"),
-        format!("{sat}/doppler?{at}&center_freq_hz=1e9&alt=100"),
+        // `alt` is metres and 100 is in range. The retired name must not be accepted.
+        format!("{sat}/doppler?{at}&center_freq_hz=1e9&time={EPOCH}&alt_km=100"),
         format!("{sat}/groundtrack?format=kml"),
         format!("{sat}/passes?{at}&format=geojson"),
     ];
@@ -229,7 +230,7 @@ async fn out_of_range_and_unknown_parameters_are_400_not_clamped_or_ignored() {
 async fn conjunction_search_over_the_cost_limit_is_422_naming_the_limit() {
     let api = Api::new("viewer").await;
     // One catalogue entry per object, so every satellite needs its own number.
-    for i in 0..700 {
+    for i in 0..1600 {
         let number =
             |line: &str| with_checksum(&format!("{}{:05}{}", &line[..2], 40_000 + i, &line[7..]));
         let dto = CreateSatelliteDto {
@@ -242,7 +243,7 @@ async fn conjunction_search_over_the_cost_limit_is_422_naming_the_limit() {
     let (status, body) = api.get("/v1/conjunctions/search").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
-        body["error"].as_str().unwrap().contains("300,000ms"),
+        body["error"].as_str().unwrap().contains("20000ms"),
         "{body}"
     );
 }
@@ -266,13 +267,28 @@ async fn no_pass_and_nothing_overhead_are_200_with_nulls() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["satelliteId"], json!(id));
-    assert_eq!(body["passTime"], Value::Null);
+    for key in [
+        "passTime",
+        "bestVisibleTime",
+        "elevationDeg",
+        "azimuthDeg",
+        "rangeKm",
+    ] {
+        assert!(body[key].is_null(), "{key} in {body}");
+    }
 
+    // A 51.6 degree orbit does rise at latitude 40, but optical visibility depends on the
+    // date. This route always starts at the current time, so the assertion is the response
+    // shape: a pass and its best instant are present together or not at all.
     let (status, body) = api
         .get(&format!("/v1/satellites/{id}/next-visible?lat=40&lon=0"))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body["passTime"].is_string(), "{body}");
+    assert_eq!(
+        body["passTime"].is_null(),
+        body["bestVisibleTime"].is_null(),
+        "{body}"
+    );
 }
 
 fn scene(layer: Value) -> Value {
