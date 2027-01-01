@@ -71,6 +71,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: ./scripts/setup-keys.sh
       - run: docker compose -f docker-compose.dev-hot.yml up -d --wait postgres redis
+      - name: Catalogue and rate-limit tests against PostgreSQL and Redis
+        run: |
+          value() { sed -n "s/^$1=//p" .env; }
+          docker compose -f docker-compose.dev-hot.yml exec -T postgres createdb -U astrea scratch
+          ASTREA_TEST_POSTGRES_URL="postgres://astrea:$(value ASTREA_DB_PASSWORD)@127.0.0.1:5432/scratch" \
+            cargo test --locked --test catalogue_tests -- --ignored
+          REDIS_URL="redis://:$(value ASTREA_REDIS_PASSWORD)@127.0.0.1:6379" \
+            cargo test --locked --test ratelimit_tests -- --ignored
       - name: Run the QA suite
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -100,6 +108,36 @@ jobs:
           echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
       - run: cargo deny --locked check
 
+  deploy-files:
+    name: Helm chart, Terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Helm and Terraform
+        env:
+          TERRAFORM_VERSION: 1.12.2
+          TERRAFORM_SHA256: 1eaed12ca41fcfe094da3d76a7e9aa0639ad3409c43be0103ee9f5a1ff4b7437
+        run: |
+          . deploy/k3s/versions.env # the Helm release that the bundle ships
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o helm.tar.gz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          curl -sSfL -o terraform.zip "https://releases.hashicorp.com/terraform/$TERRAFORM_VERSION/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          printf '%s  %s\n' "$HELM_SHA256_amd64" helm.tar.gz "$TERRAFORM_SHA256" terraform.zip | sha256sum --check --strict
+          mkdir bin
+          tar xzf helm.tar.gz -C bin --strip-components 1 linux-amd64/helm
+          unzip -q terraform.zip terraform -d bin
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: make deploy-check
+      - name: Validate every Terraform root
+        run: |
+          for root in deploy/terraform/envs/*/; do
+            terraform -chdir="$root" init -backend=false -input=false
+            terraform -chdir="$root" validate
+          done
+
   operator-files:
     name: Scripts, compose files, gateway
     runs-on: ubuntu-latest
@@ -108,7 +146,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: shellcheck --severity=warning scripts/*.sh .githooks/*
+      - run: shellcheck --severity=warning scripts/*.sh .githooks/* deploy/*/*.sh
       - run: ./scripts/setup-keys.sh
       - name: Validate the compose files
         run: |
@@ -248,7 +286,7 @@ jobs:
 
   release:
     name: Tag and publish the release
-    needs: [test, end-to-end, dependencies, operator-files, image, version, sdks]
+    needs: [test, end-to-end, dependencies, deploy-files, operator-files, image, version, sdks]
     if: github.event_name != 'pull_request' && needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -268,7 +306,7 @@ jobs:
 
   deploy-railway:
     name: Deploy to Railway
-    needs: [test, end-to-end, dependencies, operator-files, image, version, sdks, release]
+    needs: [test, end-to-end, dependencies, deploy-files, operator-files, image, version, sdks, release]
     # `sdks` and `release` are skipped when there is nothing to release; that does not stop a deploy.
     if: ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest

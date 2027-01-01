@@ -108,6 +108,7 @@ bench-views: ## Measure the compute cost of the views
 
 deploy-check: ## Lint the Helm chart and check Terraform formatting
 	helm lint deploy/helm/astrea-sda-api
+	helm lint deploy/helm/astrea-sda-api -f deploy/helm/astrea-sda-api/values-airgap.yaml
 	terraform fmt -check -recursive deploy/terraform
 
 ##@ Test a running API
