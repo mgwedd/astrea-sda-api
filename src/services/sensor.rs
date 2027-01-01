@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use tokio_util::sync::CancellationToken;
@@ -154,6 +155,13 @@ pub fn topocentric_state_from_ephemeris(
 /// cannot express.
 const MAX_REPORTED_RATE_DEG_S: f64 = 1e6;
 
+/// Passes found for one satellite and one sensor, and how far the search got.
+pub struct SensorPassOutcome {
+    pub passes: Vec<ScheduledSensorPass>,
+    pub is_complete: bool,
+    pub searched_until: DateTime<Utc>,
+}
+
 /// Finds all tracking passes for a single satellite over a specific ground sensor,
 /// evaluating custom 360-degree horizon profiles, mount slewing rates, and optical constraints.
 pub fn find_sensor_passes(
@@ -162,14 +170,26 @@ pub fn find_sensor_passes(
     start_time: DateTime<Utc>,
     duration_days: f64,
     cancel: &CancellationToken,
-) -> Result<Vec<ScheduledSensorPass>, AppError> {
+) -> Result<SensorPassOutcome, AppError> {
+    let ephem = Ephemeris::from_satellite(satellite)?;
+    find_sensor_passes_with(&ephem, satellite, sensor, start_time, duration_days, cancel)
+}
+
+pub(crate) fn find_sensor_passes_with(
+    ephem: &Ephemeris,
+    satellite: &Satellite,
+    sensor: &SensorDefinition,
+    start_time: DateTime<Utc>,
+    duration_days: f64,
+    cancel: &CancellationToken,
+) -> Result<SensorPassOutcome, AppError> {
     if !duration_days.is_finite() {
         return Err(AppError::BadRequest(
             "duration must be a finite number of days".to_string(),
         ));
     }
     let days = duration_days.clamp(0.1, 14.0);
-    let total_minutes = (days * 24.0 * 60.0).ceil() as i64;
+    let end = offset_secs(start_time, days * 86_400.0)?;
     let alt_km = sensor.alt_m / 1000.0;
     let min_el = sensor.min_elevation_deg.unwrap_or(10.0).clamp(-10.0, 89.0);
     let mask = match sensor.horizon_mask.as_deref() {
@@ -177,11 +197,10 @@ pub fn find_sensor_passes(
         Some(points) => Some(HorizonMask::new(points)?),
     };
 
-    let ephem = Ephemeris::from_satellite(satellite)?;
     let sensor_id = sensor.id.unwrap_or_else(Uuid::new_v4);
 
     let state = |t: DateTime<Utc>| {
-        topocentric_state_from_ephemeris(&ephem, sensor.lat, sensor.lon, alt_km, t)
+        topocentric_state_from_ephemeris(ephem, sensor.lat, sensor.lon, alt_km, t)
     };
     // Visibility margin: elevation - max(min_elevation, horizon_mask(azimuth))
     let margin = |t: DateTime<Utc>| {
@@ -199,8 +218,24 @@ pub fn find_sensor_passes(
         )
     };
 
+    let coarse = find_windows(&margin, start_time, end, Duration::minutes(1), cancel)?;
+    let mut windows = Vec::new();
+    let mut cut = coarse.cut;
+    if mask.is_some() && cut.is_none() {
+        for (from, to) in coarse.windows {
+            let fine = find_windows(&margin, from, to, Duration::seconds(5), cancel)?;
+            windows.extend(fine.windows);
+            if let Some(found) = fine.cut {
+                cut = Some(found);
+                break;
+            }
+        }
+    } else {
+        windows = coarse.windows;
+    }
+
     let mut passes = Vec::new();
-    for (aos_time, los_time) in find_windows(margin, start_time, total_minutes, cancel)? {
+    for (aos_time, los_time) in windows {
         if cancel.is_cancelled() {
             return Err(crate::services::ephemeris::cancelled());
         }
@@ -225,7 +260,7 @@ pub fn find_sensor_passes(
             && within(peak_el_rate, sensor.max_elevation_rate_deg_s);
 
         let visible = best_visible_instant(
-            &ephem, sensor.lat, sensor.lon, alt_km, aos_time, tca_time, los_time,
+            ephem, sensor.lat, sensor.lon, alt_km, aos_time, tca_time, los_time,
         )?;
         if sensor.optical_only.unwrap_or(false) && visible.is_none() {
             continue;
@@ -252,8 +287,7 @@ pub fn find_sensor_passes(
             peak_elevation_rate_deg_s: reported_rate(peak_el_rate),
             is_mount_feasible,
             is_optical_visible: visible.is_some(),
-            best_visible_time: visible.map(|(t, _)| t),
-            visual_magnitude: visible.map(|(_, mag)| round(mag, 10.0)),
+            best_visible_time: visible,
             los_time,
             los_azimuth_deg: round(los_state.azimuth_deg, 100.0),
             los_elevation_deg: round(los_state.elevation_deg, 100.0),
@@ -261,7 +295,11 @@ pub fn find_sensor_passes(
         });
     }
 
-    Ok(passes)
+    Ok(SensorPassOutcome {
+        passes,
+        is_complete: cut.is_none(),
+        searched_until: cut.map_or(end, |(t, _)| t),
+    })
 }
 
 /// Longest tracking gap still reported as a handover.
@@ -304,10 +342,16 @@ pub fn find_handovers(passes: &[ScheduledSensorPass]) -> Vec<SensorHandover> {
                 overlapped = true;
                 record(a, seconds(a.los_time.min(b.los_time) - b.aos_time));
             }
-            if let (false, Some(a)) = (overlapped, earlier.iter().max_by_key(|a| a.los_time)) {
-                let gap = seconds(b.aos_time - a.los_time);
-                if gap <= MAX_HANDOVER_GAP_S {
-                    record(a, -gap);
+            if !overlapped {
+                let earlier_other = earlier
+                    .iter()
+                    .filter(|a| a.sensor_id != b.sensor_id)
+                    .max_by_key(|a| a.los_time);
+                if let Some(a) = earlier_other {
+                    let gap = seconds(b.aos_time - a.los_time);
+                    if (0.0..=MAX_HANDOVER_GAP_S).contains(&gap) {
+                        record(a, -gap);
+                    }
                 }
             }
         }
@@ -331,20 +375,64 @@ pub fn schedule_sensor_network(
         s.id.get_or_insert_with(Uuid::new_v4);
     }
 
+    let days = if duration_days.is_finite() {
+        duration_days.clamp(0.1, 14.0)
+    } else {
+        duration_days
+    };
+    let end_time = offset_secs(start_time, days * 86_400.0)?;
+
+    let screened: Vec<Result<SensorPassOutcome, AppError>> = satellites
+        .par_iter()
+        .map(|sat| {
+            if cancel.is_cancelled() {
+                return Err(crate::services::ephemeris::cancelled());
+            }
+            let ephem = Ephemeris::from_satellite(sat)?;
+            let mut passes = Vec::new();
+            let mut is_complete = true;
+            let mut searched_until = end_time;
+            for sensor in &normalized_sensors {
+                let outcome = find_sensor_passes_with(
+                    &ephem,
+                    sat,
+                    sensor,
+                    start_time,
+                    duration_days,
+                    cancel,
+                )?;
+                passes.extend(outcome.passes);
+                if !outcome.is_complete {
+                    is_complete = false;
+                    searched_until = searched_until.min(outcome.searched_until);
+                }
+            }
+            Ok(SensorPassOutcome {
+                passes,
+                is_complete,
+                searched_until,
+            })
+        })
+        .collect();
+
     let mut all_passes = Vec::new();
     let mut skipped_satellites = Vec::new();
     let mut first_error = None;
-    for sat in satellites {
-        let passes: Result<Vec<_>, AppError> = normalized_sensors
-            .iter()
-            .map(|sensor| find_sensor_passes(sat, sensor, start_time, duration_days, cancel))
-            .collect();
-        match passes {
-            Ok(p) => all_passes.extend(p.into_iter().flatten()),
-            // Only orbit failures belong to the satellite; anything else is the whole request's
+    let mut is_complete = true;
+    let mut searched_until = end_time;
+    for (sat, outcome) in satellites.iter().zip(screened) {
+        match outcome {
+            Ok(outcome) => {
+                all_passes.extend(outcome.passes);
+                if !outcome.is_complete {
+                    is_complete = false;
+                    searched_until = searched_until.min(outcome.searched_until);
+                }
+            }
             Err(e @ AppError::Sgp4Error(_)) => {
                 skipped_satellites.push(skipped(sat, &e));
                 first_error.get_or_insert(e);
+                is_complete = false;
             }
             Err(e) => return Err(e),
         }
@@ -353,16 +441,16 @@ pub fn schedule_sensor_network(
         return Err(e);
     }
 
-    // Sort all passes chronologically by AOS time and number them
     all_passes.sort_by_key(|a| a.aos_time);
     for (idx, p) in all_passes.iter_mut().enumerate() {
         p.pass_id = idx + 1;
     }
 
-    let end_time = offset_secs(start_time, duration_days * 86_400.0)?;
     Ok(SensorScheduleResponse {
         start: start_time,
         end: end_time,
+        is_complete,
+        searched_until,
         total_passes: all_passes.len(),
         handovers: find_handovers(&all_passes),
         passes: all_passes,

@@ -90,14 +90,17 @@ pub struct SkippedObject {
     pub reason: String,
 }
 
-/// Next rise above an elevation threshold. Geometric line of sight only: neither the satellite's
-/// illumination nor the darkness of the observer's sky is checked.
+/// Next rise above an elevation threshold during which the satellite is lit and the observer is
+/// in nautical twilight or darker. `passTime` is acquisition of signal; `bestVisibleTime` is the
+/// highest optically visible instant of that pass.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NextVisiblePassResponse {
     pub satellite_id: Uuid,
     pub satellite_name: String,
     pub pass_time: DateTime<Utc>,
+    /// Highest instant of the pass at which the satellite is optically visible
+    pub best_visible_time: DateTime<Utc>,
     pub elevation_deg: f64,
     pub azimuth_deg: f64,
     pub range_km: f64,
@@ -196,6 +199,9 @@ pub struct ConjunctionMatch {
     pub closest_approach_time: DateTime<Utc>,
     pub min_distance_km: f64,
     pub relative_velocity_kms: f64,
+    /// True when the reported instant is the start or end of the screened window, because the
+    /// pair was still closing or already opening there. It is not an interior minimum.
+    pub is_boundary: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collision_probability: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,7 +214,9 @@ pub struct ConjunctionSearchResponse {
     pub search_duration_hours: i64,
     pub max_distance_km: f64,
     pub conjunctions_found: usize,
-    /// Every local separation minimum within the threshold, closest first
+    /// True when `conjunctionsFound` is larger than `results`: the closest `limit` are returned
+    pub is_truncated: bool,
+    /// The closest local separation minima within the threshold, at most `limit`
     pub results: Vec<ConjunctionMatch>,
     /// False when `skipped` or `droppedSamples` is non-empty: absence of a conjunction is then
     /// not evidence of safety
@@ -253,10 +261,6 @@ pub struct SatellitePass {
     /// Highest visible instant of the pass
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_visible_time: Option<DateTime<Utc>>,
-    /// Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of
-    /// magnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visual_magnitude: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -269,6 +273,10 @@ pub struct PassScheduleResponse {
     pub observer_alt_m: f64,
     pub elevation_threshold_deg: f64,
     pub forecast_days: usize,
+    /// False when propagation stopped before `forecastDays` elapsed
+    pub is_complete: bool,
+    /// Last instant that was searched. Equals the requested end when `isComplete` is true.
+    pub searched_until: DateTime<Utc>,
     pub passes_found: usize,
     pub passes: Vec<SatellitePass>,
     /// CZML document with one entity per pass (only when `format=czml`)
@@ -382,11 +390,13 @@ pub struct CollisionProbabilityRequest {
     pub relative_velocity_kms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hard_body_radius_m: Option<f64>,
-    /// Principal-axis 1-sigma position uncertainty in the encounter plane (metres), major axis
+    /// Principal-axis 1-sigma position uncertainty in the encounter plane (metres). Must be
+    /// greater than or equal to `sigma2M`.
     pub sigma_1_m: f64,
-    /// Principal-axis 1-sigma position uncertainty in the encounter plane (metres), minor axis
+    /// Principal-axis 1-sigma position uncertainty in the encounter plane (metres), the smaller axis
     pub sigma_2_m: f64,
-    /// Angle of the miss vector from the sigma_1 axis in degrees (default 0)
+    /// Angle of the miss vector from the sigma_1 axis in degrees. Required when the two sigmas
+    /// differ. Zero, with sigma_1 along the documented major axis, is the conservative case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub miss_angle_deg: Option<f64>,
 }

@@ -7,7 +7,7 @@ import { test } from "node:test";
 const source = readFileSync(new URL("../scene.js", import.meta.url));
 const {
   COLOR_A, COLOR_B, LAYERS, buildSceneRequest, closestApproach, decodeSceneHash, describeHttpError, encodeSceneHash,
-  parseEntityId, sceneRadius, tleEpoch, validateObserver, validateScene,
+  parseEntityId, sceneRadius, sceneStatusText, tleEpoch, validateObserver, validateScene,
 } = await import(`data:text/javascript;base64,${source.toString("base64")}`);
 
 const A = "11111111-1111-4111-8111-111111111111";
@@ -61,7 +61,7 @@ test("the nearest of several approaches is found, and none is not an error", () 
 
 test("observer limits", () => {
   assert.deepEqual(validateObserver({ lat: "40", lon: "-75", altM: "0", minElevation: "10" }), observer);
-  for (const bad of [{ lat: "" }, { lat: 91 }, { lon: 181 }, { altM: NaN }, { minElevation: -1 }]) {
+  for (const bad of [{ lat: "" }, { lat: 91 }, { lon: 181 }, { altM: NaN }, { minElevation: -1 }, { minElevation: 90 }]) {
     assert.throws(() => validateObserver({ ...observer, ...bad }));
   }
 });
@@ -82,6 +82,15 @@ test("every layer builds a request inside the API caps", () => {
 test("compare gives A and B their own colour and badge", () => {
   const { layers } = buildSceneRequest(validateScene({ ...base, satB: B }), new Map([[A, "Ay"], [B, "Bee"]]));
   assert.deepEqual(layers.map((l) => [l.label, l.rgba]), [["[A] Ay", COLOR_A], ["[B] Bee", COLOR_B]]);
+});
+
+test("a status packet surfaces its name, and a drawn packet does not", () => {
+  const caveat = "No conjunction within 10.0 km predicted from TLEs. This is a screening result from public elements, not a clearance.";
+  const id = `${A}-${B}-layer-0-status`;
+  assert.equal(parseEntityId(id).kind, "status");
+  assert.equal(sceneStatusText({ id, name: caveat }), caveat);
+  assert.equal(sceneStatusText({ id, name: caveat, position: { cartesian: [1, 2, 3] } }), null);
+  assert.equal(sceneStatusText({ id: `${A}-layer-0`, name: "track", polyline: {} }), null);
 });
 
 test("entity IDs resolve to the satellite they describe", () => {
@@ -110,6 +119,7 @@ test("each failure class has its own message", () => {
   assert.match(describeHttpError(403, "no"), /not allowed.*no/);
   assert.match(describeHttpError(422, "bad TLE"), /rejected \(422\): bad TLE/);
   assert.match(describeHttpError(503), /capacity/);
+  assert.match(describeHttpError(503, "queue full"), /queue full/);
   assert.match(describeHttpError(504), /too long/);
   assert.match(describeHttpError(500), /Server error \(500\)/);
 });

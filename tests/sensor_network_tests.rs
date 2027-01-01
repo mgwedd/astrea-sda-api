@@ -196,7 +196,9 @@ fn test_single_sensor_pass_evaluation() {
         optical_only: None,
     };
 
-    let passes = find_sensor_passes(&sat, &sensor, start_time, 2.0, &cancel).unwrap();
+    let passes = find_sensor_passes(&sat, &sensor, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
 
     assert!(
         !passes.is_empty(),
@@ -215,8 +217,9 @@ fn test_single_sensor_pass_evaluation() {
     let mut restricted_sensor = sensor.clone();
     restricted_sensor.max_azimuth_rate_deg_s = Some(0.01);
 
-    let restricted_passes =
-        find_sensor_passes(&sat, &restricted_sensor, start_time, 2.0, &cancel).unwrap();
+    let restricted_passes = find_sensor_passes(&sat, &restricted_sensor, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
     assert!(!restricted_passes.is_empty());
     for p in &restricted_passes {
         assert!(
@@ -283,9 +286,12 @@ fn test_terrain_horizon_masking_clips_passes() {
         optical_only: None,
     };
 
-    let passes_flat = find_sensor_passes(&sat, &sensor_flat, start_time, 2.0, &cancel).unwrap();
-    let passes_mountain =
-        find_sensor_passes(&sat, &sensor_mountain, start_time, 2.0, &cancel).unwrap();
+    let passes_flat = find_sensor_passes(&sat, &sensor_flat, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
+    let passes_mountain = find_sensor_passes(&sat, &sensor_mountain, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
 
     let total_duration_flat: f64 = passes_flat.iter().map(|p| p.duration_seconds).sum();
     let total_duration_mountain: f64 = passes_mountain.iter().map(|p| p.duration_seconds).sum();

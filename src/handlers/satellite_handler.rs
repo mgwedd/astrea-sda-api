@@ -185,6 +185,8 @@ pub struct NextVisiblePassResult {
     pub satellite_id: Uuid,
     pub satellite_name: String,
     pub pass_time: Option<DateTime<Utc>>,
+    /// Highest instant of the pass at which the satellite is optically visible.
+    pub best_visible_time: Option<DateTime<Utc>>,
     pub elevation_deg: Option<f64>,
     pub azimuth_deg: Option<f64>,
     pub range_km: Option<f64>,
@@ -196,6 +198,7 @@ impl NextVisiblePassResult {
             satellite_id: satellite.id,
             satellite_name: satellite.name.clone(),
             pass_time: pass.as_ref().map(|p| p.pass_time),
+            best_visible_time: pass.as_ref().map(|p| p.best_visible_time),
             elevation_deg: pass.as_ref().map(|p| p.elevation_deg),
             azimuth_deg: pass.as_ref().map(|p| p.azimuth_deg),
             range_km: pass.as_ref().map(|p| p.range_km),
@@ -650,8 +653,7 @@ pub async fn get_next_visible(
     let observer = Observer::new(params.lat, params.lon, params.alt)?;
     let threshold = elevation_threshold("threshold_deg", params.threshold_deg.unwrap_or(5.0))?;
     let satellite = repo.get_satellite_by_id(id).await?;
-    let start_time = Utc::now();
-    let time_bucket = start_time.timestamp() / 60; // Round start time to 1-minute bucket for cache reuse
+    let start_time = timestamp("time", None)?;
 
     let cache_key = format!(
         "next_visible:{}:{:016x}:{}:{}:{}",
@@ -659,7 +661,7 @@ pub async fn get_next_visible(
         satellite_revision(&satellite),
         observer.cache_key(),
         threshold,
-        time_bucket
+        start_time.timestamp()
     );
 
     let res = cached_compute(
@@ -667,15 +669,14 @@ pub async fn get_next_visible(
         &claims,
         &cache_key,
         PASS_DAY_COST_MS,
-        move |_cancel| {
+        move |cancel| {
             let pass = match astrodynamics::find_next_visible_pass(
                 &satellite,
-                observer.lat,
-                observer.lon,
-                observer.alt_m,
+                (observer.lat, observer.lon, observer.alt_m),
                 start_time,
                 threshold,
                 1440,
+                &cancel,
             ) {
                 Ok(pass) => Some(pass),
                 // The satellite is in hand, so this can only mean "no pass in the window".
@@ -774,9 +775,9 @@ pub struct IlluminationQueryParams {
     pub time: Option<DateTime<Utc>>,
 }
 
-/// Get Satellite Illumination & Visual Magnitude
+/// Get Satellite Illumination
 ///
-/// Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, observable status, and visual magnitude. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
+/// Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, and observable status. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
 #[utoipa::path(
     get,
     path = "/v1/satellites/{id}/illumination",
@@ -833,6 +834,8 @@ pub struct ConjunctionSearchQueryParams {
     pub max_distance_km: Option<f64>,
     /// Forecast window forward in hours (default: 24 hrs, min: 1, max: 72)
     pub duration_hours: Option<i64>,
+    /// Maximum number of closest approaches to return (default 100, max 1000)
+    pub limit: Option<usize>,
 }
 
 /// Search Conjunctions & Satellite Collision Radar
@@ -868,16 +871,17 @@ pub async fn search_conjunctions(
         params.duration_hours.unwrap_or(24),
         1..=72,
     )?;
+    let limit = in_range("limit", params.limit.unwrap_or(100), 1..=1000)?;
     let satellites = repo.list_satellites().await?;
-    let start_time = Utc::now();
+    let start_time = timestamp("time", None)?;
 
-    let time_bucket = start_time.timestamp() / 60;
     let cache_key = format!(
-        "conjunctions:{}:{}:{}:{}",
+        "conjunctions:{}:{}:{}:{}:{}",
         catalogue_revision(&satellites),
         max_distance_km,
         duration_hours,
-        time_bucket
+        limit,
+        start_time.timestamp()
     );
     let est_cost_ms = AstreaComputeEngine::estimate_complexity(
         satellites.len(),
@@ -886,8 +890,15 @@ pub async fn search_conjunctions(
     )?
     .max(1);
 
-    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        astrodynamics::find_conjunctions(&satellites, start_time, max_distance_km, duration_hours)
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |cancel| {
+        astrodynamics::find_conjunctions(
+            &satellites,
+            start_time,
+            max_distance_km,
+            duration_hours,
+            limit,
+            &cancel,
+        )
     })
     .await?;
     Ok(Json(res))
@@ -902,8 +913,8 @@ pub struct DopplerQueryParams {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer height above the WGS-84 ellipsoid in km (default: 0.0)
-    pub alt_km: Option<f64>,
+    /// Observer height above the WGS-84 ellipsoid in meters (default: 0)
+    pub alt: Option<f64>,
     /// UTC timestamp for calculation epoch (defaults to current time if omitted)
     pub time: Option<DateTime<Utc>>,
     /// Use the relativistic Doppler equation with gravitational shift (default: false, classical first-order)
@@ -937,11 +948,7 @@ pub async fn get_satellite_doppler(
     Query(params): Query<DopplerQueryParams>,
 ) -> Result<Json<DopplerResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
-    let observer = Observer::new(
-        params.lat,
-        params.lon,
-        params.alt_km.map(|alt_km| alt_km * 1000.0),
-    )?;
+    let observer = Observer::new(params.lat, params.lon, params.alt)?;
     let center_freq_hz = positive("center_freq_hz", params.center_freq_hz)?;
     let time = timestamp("time", params.time)?;
     let relativistic = params.relativistic.unwrap_or(false);
@@ -964,7 +971,7 @@ pub async fn get_satellite_doppler(
             center_freq_hz,
             observer.lat,
             observer.lon,
-            observer.alt_km(),
+            observer.alt_m,
             time,
             relativistic,
         )
@@ -988,7 +995,7 @@ async fn maneuver_history(repo: &SatelliteRepository, id: Uuid) -> Result<Vec<Tl
 
 /// Reconstruct Satellite Orbital Maneuvers
 ///
-/// Detects trajectory step discontinuities and calculates delta-V vector components, fuel consumption, and maneuver classification. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
+/// Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier rates supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
 #[utoipa::path(
     get,
     path = "/v1/satellites/{id}/maneuvers",
@@ -1001,7 +1008,8 @@ async fn maneuver_history(repo: &SatelliteRepository, id: Uuid) -> Result<Vec<Tl
         (status = 200, description = "Orbital maneuvers reconstructed successfully", body = ManeuversResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 404, description = "Satellite not found", body = ErrorResponse),
-        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse)
+        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1014,18 +1022,34 @@ pub async fn get_satellite_maneuvers(
 ) -> Result<Json<ManeuversResponse>, AppError> {
     claims.require_role(UserRole::Viewer)?;
     let satellite = repo.get_satellite_by_id(id).await?;
-    let min_sma = params.min_sma_change_km.unwrap_or(0.1);
-    let min_inc = params.min_inclination_change_deg.unwrap_or(0.005);
+    let min_sma = positive("minSmaChangeKm", params.min_sma_change_km.unwrap_or(0.1))?;
+    let min_inc = positive(
+        "minInclinationChangeDeg",
+        params.min_inclination_change_deg.unwrap_or(0.005),
+    )?;
+    let start_time = params
+        .start_time
+        .map(|t| timestamp("startTime", Some(t)))
+        .transpose()?;
+    let end_time = params
+        .end_time
+        .map(|t| timestamp("endTime", Some(t)))
+        .transpose()?;
     let history = maneuver_history(&repo, id).await?;
 
-    let res = maneuver::reconstruct_maneuvers(
-        &satellite,
-        &history,
-        params.start_time,
-        params.end_time,
-        min_sma,
-        min_inc,
-    )?;
+    let res = repo
+        .compute
+        .run(
+            1,
+            claims.sub.clone(),
+            claims.canonical_role(),
+            move |_cancel| {
+                maneuver::reconstruct_maneuvers(
+                    &satellite, &history, start_time, end_time, min_sma, min_inc,
+                )
+            },
+        )
+        .await??;
     Ok(Json(res))
 }
 
@@ -1044,7 +1068,8 @@ pub async fn get_satellite_maneuvers(
         (status = 200, description = "Anomaly detection report generated successfully", body = AnomalyDetectionResponse),
         (status = 401, description = "Unauthorized - Missing or invalid JWT token", body = ErrorResponse),
         (status = 404, description = "Satellite not found", body = ErrorResponse),
-        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse)
+        (status = 422, description = "Fewer than two element set epochs are stored", body = ErrorResponse),
+        ComputeErrors
     ),
     security(("bearer_auth" = [])),
     tag = "Satellites"
@@ -1065,9 +1090,20 @@ pub async fn detect_satellite_anomalies(
         ),
         None => (3.0, 0.1, 0.005),
     };
+    let sigma = positive("thresholdSigma", sigma)?;
+    let sma = positive("minSmaChangeKm", sma)?;
+    let inc = positive("minInclinationChangeDeg", inc)?;
     let history = maneuver_history(&repo, id).await?;
 
-    let res = maneuver::detect_anomalies(&satellite, &history, sigma, sma, inc)?;
+    let res = repo
+        .compute
+        .run(
+            1,
+            claims.sub.clone(),
+            claims.canonical_role(),
+            move |_cancel| maneuver::detect_anomalies(&satellite, &history, sigma, sma, inc),
+        )
+        .await??;
     Ok(Json(res))
 }
 
@@ -1087,25 +1123,30 @@ async fn predict_transits(
         0.0..=180.0,
     )?;
     let satellites = repo.list_satellites().await?;
-    let start_time = Utc::now();
-    let est_cost_ms = (satellites.len() as u64 * days as u64 * 2).max(1);
+    let start_time = timestamp("time", None)?;
+    // About 1.6 ms per satellite-day (release, one core). Estimates that cannot finish inside
+    // the job cap are refused by the engine.
+    const TRANSIT_MS_PER_SATELLITE_DAY: f64 = 1.6;
+    let est_cost_ms =
+        ((satellites.len() as f64) * (days as f64) * TRANSIT_MS_PER_SATELLITE_DAY).ceil() as u64;
 
     let res = repo
         .compute
         .run(
-            est_cost_ms,
+            est_cost_ms.max(1),
             claims.sub.clone(),
             claims.canonical_role(),
-            move |_cancel| {
+            move |cancel| {
                 astrodynamics::find_transits(
                     target,
                     &satellites,
                     observer.lat,
                     observer.lon,
-                    observer.alt_km(),
+                    observer.alt_m,
                     start_time,
                     days,
                     max_sep,
+                    &cancel,
                 )
             },
         )
@@ -1163,7 +1204,7 @@ pub async fn get_lunar_transits(
 
 /// Schedule Ground Station Satellite Passes
 ///
-/// Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility, visual magnitude). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
+/// Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
 #[utoipa::path(
     get,
     path = "/v1/satellites/{id}/passes",
@@ -1282,8 +1323,10 @@ pub async fn get_relative_motion(
     let samples = dur_mins * 60 / step_secs + 1;
     let est_cost_ms = ((samples as f64 * SAMPLE_COST_MS * 2.0).ceil() as u64).max(1);
 
-    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        astrodynamics::calculate_relative_motion(&primary, &target, epoch, dur_mins, step_secs)
+    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |cancel| {
+        astrodynamics::calculate_relative_motion(
+            &primary, &target, epoch, dur_mins, step_secs, &cancel,
+        )
     })
     .await?;
     Ok(Json(res))
@@ -1407,11 +1450,16 @@ pub async fn get_decay_watch(
         limit,
         time_bucket
     );
-    let est_cost_ms = (satellites.len() as u64).max(1);
+    // About 0.002 ms per satellite; 0.01 keeps a full catalogue on the express lane.
+    let est_cost_ms = ((satellites.len() as f64) * 0.01).ceil() as u64;
 
-    let res = cached_compute(&repo, &claims, &cache_key, est_cost_ms, move |_cancel| {
-        astrodynamics::scan_decay_watch(&satellites, max_perigee, limit)
-    })
+    let res = cached_compute(
+        &repo,
+        &claims,
+        &cache_key,
+        est_cost_ms.max(1),
+        move |cancel| astrodynamics::scan_decay_watch(&satellites, max_perigee, limit, &cancel),
+    )
     .await?;
     Ok(Json(res))
 }
@@ -1448,6 +1496,16 @@ pub async fn calculate_collision_probability(
     )?;
     let sigma_1_m = in_range("sigma1M", req.sigma_1_m, 1e-3..=1e9)?;
     let sigma_2_m = in_range("sigma2M", req.sigma_2_m, 1e-3..=1e9)?;
+    if sigma_1_m < sigma_2_m {
+        return Err(AppError::BadRequest(
+            "sigma1M must be greater than or equal to sigma2M".into(),
+        ));
+    }
+    if sigma_1_m != sigma_2_m && req.miss_angle_deg.is_none() {
+        return Err(AppError::BadRequest(
+            "missAngleDeg is required when sigma1M and sigma2M differ".into(),
+        ));
+    }
     let miss_angle_deg = in_range(
         "missAngleDeg",
         req.miss_angle_deg.unwrap_or(0.0),
@@ -1572,7 +1630,7 @@ fn check_scene_layer(layer: &SceneLayer) -> Result<(), AppError> {
 
 /// Create Composed 3D/4D Scene
 ///
-/// Composes multiple scene layers (ground tracks, passes) into a single cohesive CZML document with a shared document clock and timeline.
+/// Composes ground tracks, illumination, passes, conjunctions and relative motion into one CZML document with a shared clock.
 #[utoipa::path(
     post,
     path = "/v1/scenes",
@@ -1704,6 +1762,12 @@ pub async fn create_scene(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static("application/vnd.cesium+json"),
         );
+        if let Ok(value) = axum::http::HeaderValue::from_str(&res.1.to_string()) {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-dropped-samples"),
+                value,
+            );
+        }
         Ok(response)
     } else {
         Ok(axum::Json(SceneResponse {

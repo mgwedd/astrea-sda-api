@@ -66,7 +66,7 @@ export function validateObserver({ lat, lon, altM, minElevation }) {
     lat: number(lat, -90, 90, "Observer latitude"),
     lon: number(lon, -180, 180, "Observer longitude"),
     altM: number(altM, -500, 9000, "Observer altitude"),
-    minElevation: number(minElevation, 0, 90, "Minimum elevation"),
+    minElevation: number(minElevation, 0, 89, "Minimum elevation"),
   };
 }
 
@@ -169,6 +169,16 @@ export function tleEpoch(lineOne) {
   return new Date(Date.UTC(yy < 57 ? 2000 + yy : 1900 + yy, 0, 1) + (day - 1) * 86_400_000);
 }
 
+/**
+ * Text of a packet that draws nothing (no position, polyline or ellipsoid).
+ * Those packets carry the server's screening result, including the "not a clearance" caveat.
+ * Returns null when the packet is something to draw.
+ */
+export function sceneStatusText(packet) {
+  if (!packet || packet.position || packet.polyline || packet.ellipsoid) return null;
+  return typeof packet.name === "string" ? packet.name : "";
+}
+
 /** User-facing text for a failed API response. `detail` is the server's own message, if any. */
 export function describeHttpError(status, detail, retryAfter) {
   const seconds = Number(retryAfter);
@@ -177,7 +187,7 @@ export function describeHttpError(status, detail, retryAfter) {
   if (status === 403) return `Your account is not allowed to do this (403)${because}`;
   if (status === 404) return `Not found (404)${because}`;
   if (status === 429) return `Too many requests (429)${because}${detail ? "." : ""}${wait}`;
-  if (status === 503) return `The server is at capacity (503).${wait}`;
+  if (status === 503) return `The server is at capacity (503)${because}${wait}`;
   if (status === 504) return "The calculation took too long (504). Try a shorter window.";
   if (status >= 500) return `Server error (${status})${because}`;
   return `Request rejected (${status})${because}`;

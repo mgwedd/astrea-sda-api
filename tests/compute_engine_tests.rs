@@ -19,23 +19,35 @@ fn test_server_config_defaults_and_env_parsing() {
 
 #[test]
 fn test_complexity_gatekeeper_rejection_and_estimation() {
-    // Normal query: 5 satellites, 1 day, 30s step -> estimated_ms = (10 * 2880 * 0.001) = 28ms
-    let est = AstreaComputeEngine::estimate_complexity(5, 1.0, 30.0);
-    assert!(est.is_ok());
-    assert!(est.unwrap() <= 500); // Route to express pool
-
-    // Massive query: 1000 satellites, 90 days, 1s step -> estimated_ms = (499,500 * 7,776,000 * 0.001) = 3,884,112,000ms > 300,000ms
-    let err_res = AstreaComputeEngine::estimate_complexity(1000, 90.0, 1.0);
-    assert!(err_res.is_err());
-    let err = err_res.err().unwrap();
-    assert!(err
-        .to_string()
-        .contains("Compute complexity limit exceeded"));
-    assert!(err.to_string().contains("300,000ms"));
-    assert_eq!(
-        err.into_response().status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    // Five release-build measurements of the 60 s conjunction screen, in milliseconds.
+    // The estimate must accept or refuse with the 20 s cap and stay within a factor of two.
+    let rows = [
+        (2000, 6.0 / 24.0, 8_090.0, true),
+        (5000, 1.0 / 24.0, 8_400.0, true),
+        (600, 3.0, 15_200.0, true),
+        (600, 1.0, 4_330.0, true),
+        (2000, 1.0, 33_960.0, false),
+    ];
+    for (n, days, measured_ms, accept) in rows {
+        let est = AstreaComputeEngine::estimate_complexity(n, days, 60.0);
+        let ratio = |ms: u64| ms as f64 / measured_ms;
+        match (accept, est) {
+            (true, Ok(ms)) => assert!(
+                (0.5..=2.0).contains(&ratio(ms)),
+                "{n} sats / {days} d estimated {ms} ms against {measured_ms}"
+            ),
+            (false, Err(err)) => {
+                let msg = err.to_string();
+                assert!(msg.contains("20000ms"), "{msg}");
+                assert_eq!(
+                    err.into_response().status(),
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+            }
+            (true, Err(err)) => panic!("{n} sats / {days} d was refused: {err}"),
+            (false, Ok(ms)) => panic!("{n} sats / {days} d was accepted at {ms} ms"),
+        }
+    }
 }
 
 #[tokio::test]

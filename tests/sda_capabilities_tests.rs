@@ -16,6 +16,7 @@ use axum::{
 };
 use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -92,7 +93,8 @@ fn test_relative_motion_lvlh_frame() {
     let epoch = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
 
     let res: RelativeMotionResponse =
-        calculate_relative_motion(&iss, &tiangong, epoch, 10, 60).expect("Relative motion failed");
+        calculate_relative_motion(&iss, &tiangong, epoch, 10, 60, &CancellationToken::new())
+            .expect("Relative motion failed");
 
     assert_eq!(res.primary_satellite.name, "ISS (ZARYA)");
     assert_eq!(res.target_satellite.name, "CSS (TIANGONG)");
@@ -169,7 +171,8 @@ fn test_decay_risk_and_decay_watch() {
     assert!(debris_risk.reentry_risk_score > 80.0);
 
     let catalog = vec![iss, debris];
-    let watch: DecayWatchResponse = scan_decay_watch(&catalog, 300.0, 10).unwrap();
+    let watch: DecayWatchResponse =
+        scan_decay_watch(&catalog, 300.0, 10, &CancellationToken::new()).unwrap();
     assert_eq!(watch.decaying_satellites_found, 1);
     assert_eq!(watch.objects[0].satellite_name, "DECAYING DEBRIS");
 }
@@ -480,7 +483,6 @@ fn decay_risk_perigee_uses_radius_at_apsis_latitude() {
 #[test]
 fn test_pass_search_propagation_error_not_masked() {
     use astrea_sda_api::error::AppError;
-    use tokio_util::sync::CancellationToken;
 
     let bad_sat = mock_sat(
         "BROKEN",
@@ -490,8 +492,14 @@ fn test_pass_search_propagation_error_not_masked() {
     let start_time = Utc.with_ymd_and_hms(2024, 3, 23, 21, 31, 0).unwrap();
 
     // 1. find_next_visible_pass must return Sgp4Error, NOT NotFound
-    let next_pass_res =
-        find_next_visible_pass(&bad_sat, 30.2672, -97.7431, 150.0, start_time, 10.0, 120);
+    let next_pass_res = find_next_visible_pass(
+        &bad_sat,
+        (30.2672, -97.7431, 150.0),
+        start_time,
+        10.0,
+        120,
+        &CancellationToken::new(),
+    );
     assert!(
         matches!(next_pass_res, Err(AppError::Sgp4Error(_))),
         "find_next_visible_pass must return Sgp4Error for unparseable/failed TLE, got: {:?}",

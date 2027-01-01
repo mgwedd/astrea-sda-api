@@ -387,7 +387,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -433,6 +433,17 @@
               "type": "integer",
               "format": "int64",
               "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of closest approaches to return (default 100, max 1000)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "nullable": true,
+              "minimum": 0
             }
           }
         ],
@@ -518,7 +529,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -912,7 +923,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1063,7 +1074,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1562,7 +1573,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1625,8 +1636,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -1646,7 +1677,47 @@
             }
           },
           "422": {
-            "description": "Fewer than two element set epochs are stored",
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; retry shortly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1713,9 +1784,9 @@
             }
           },
           {
-            "name": "alt_km",
+            "name": "alt",
             "in": "query",
-            "description": "Observer height above the WGS-84 ellipsoid in km (default: 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0)",
             "required": false,
             "schema": {
               "type": "number",
@@ -1837,7 +1908,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2009,7 +2080,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2031,8 +2102,8 @@
         "tags": [
           "Satellites"
         ],
-        "summary": "Get Satellite Illumination & Visual Magnitude",
-        "description": "Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, observable status, and visual magnitude. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "summary": "Get Satellite Illumination",
+        "description": "Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, and observable status. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatelliteIllumination",
         "parameters": [
           {
@@ -2180,7 +2251,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2203,7 +2274,7 @@
           "Satellites"
         ],
         "summary": "Reconstruct Satellite Orbital Maneuvers",
-        "description": "Detects trajectory step discontinuities and calculates delta-V vector components, fuel consumption, and maneuver classification. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier rates supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatelliteManeuvers",
         "parameters": [
           {
@@ -2272,8 +2343,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -2293,7 +2384,47 @@
             }
           },
           "422": {
-            "description": "Fewer than two element set epochs are stored",
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; retry shortly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2464,7 +2595,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2487,7 +2618,7 @@
           "Satellites"
         ],
         "summary": "Schedule Ground Station Satellite Passes",
-        "description": "Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility, visual magnitude). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatellitePasses",
         "parameters": [
           {
@@ -2677,7 +2808,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2849,7 +2980,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2989,7 +3120,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -3012,7 +3143,7 @@
           "Astrodynamics"
         ],
         "summary": "Create Composed 3D/4D Scene",
-        "description": "Composes multiple scene layers (ground tracks, passes) into a single cohesive CZML document with a shared document clock and timeline.",
+        "description": "Composes ground tracks, illumination, passes, conjunctions and relative motion into one CZML document with a shared clock.",
         "operationId": "createScene",
         "parameters": [
           {
@@ -3128,7 +3259,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -3243,7 +3374,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -3358,7 +3489,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -3520,7 +3651,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -3682,7 +3813,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -4000,7 +4131,7 @@
           "missAngleDeg": {
             "type": "number",
             "format": "double",
-            "description": "Angle of the miss vector from the sigma_1 axis in degrees (default 0)",
+            "description": "Angle of the miss vector from the sigma_1 axis in degrees. Required when the two sigmas\ndiffer. Zero, with sigma_1 along the documented major axis, is the conservative case.",
             "nullable": true
           },
           "missDistanceKm": {
@@ -4014,12 +4145,12 @@
           "sigma1M": {
             "type": "number",
             "format": "double",
-            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), major axis"
+            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres). Must be\ngreater than or equal to `sigma2M`."
           },
           "sigma2M": {
             "type": "number",
             "format": "double",
-            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), minor axis"
+            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), the smaller axis"
           }
         }
       },
@@ -4096,7 +4227,8 @@
           "satelliteB",
           "closestApproachTime",
           "minDistanceKm",
-          "relativeVelocityKms"
+          "relativeVelocityKms",
+          "isBoundary"
         ],
         "properties": {
           "closestApproachTime": {
@@ -4107,6 +4239,10 @@
             "type": "number",
             "format": "double",
             "nullable": true
+          },
+          "isBoundary": {
+            "type": "boolean",
+            "description": "True when the reported instant is the start or end of the screened window, because the\npair was still closing or already opening there. It is not an interior minimum."
           },
           "minDistanceKm": {
             "type": "number",
@@ -4134,6 +4270,7 @@
           "searchDurationHours",
           "maxDistanceKm",
           "conjunctionsFound",
+          "isTruncated",
           "results",
           "isComplete",
           "skipped",
@@ -4153,6 +4290,10 @@
             "type": "boolean",
             "description": "False when `skipped` or `droppedSamples` is non-empty: absence of a conjunction is then\nnot evidence of safety"
           },
+          "isTruncated": {
+            "type": "boolean",
+            "description": "True when `conjunctionsFound` is larger than `results`: the closest `limit` are returned"
+          },
           "maxDistanceKm": {
             "type": "number",
             "format": "double"
@@ -4162,7 +4303,7 @@
             "items": {
               "$ref": "#/components/schemas/ConjunctionMatch"
             },
-            "description": "Every local separation minimum within the threshold, closest first"
+            "description": "The closest local separation minima within the threshold, at most `limit`"
           },
           "searchDurationHours": {
             "type": "integer",
@@ -4257,7 +4398,7 @@
           "inclinationChangeDeg": {
             "type": "number",
             "format": "double",
-            "description": "Observed mean inclination change, in degrees"
+            "description": "Observed mean inclination minus the value predicted by the median of the earlier di/dt\nsamples, in degrees."
           },
           "maneuverType": {
             "$ref": "#/components/schemas/ManeuverType"
@@ -4265,7 +4406,7 @@
           "semiMajorAxisResidualKm": {
             "type": "number",
             "format": "double",
-            "description": "Observed mean semi-major axis minus the value predicted by the earlier TLE's\nmean-motion derivatives, in km"
+            "description": "Observed Brouwer mean semi-major axis minus the value predicted by the median of the\nearlier da/dt samples, in km. Present only once three earlier rates exist."
           },
           "windowEnd": {
             "type": "string",
@@ -4933,7 +5074,8 @@
           "satelliteName",
           "tleEpochsAnalyzed",
           "totalManeuversDetected",
-          "maneuvers"
+          "maneuvers",
+          "undeterminedWindows"
         ],
         "properties": {
           "maneuvers": {
@@ -4956,6 +5098,13 @@
           "totalManeuversDetected": {
             "type": "integer",
             "minimum": 0
+          },
+          "undeterminedWindows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UndeterminedWindow"
+            },
+            "description": "Windows that meet a threshold before three earlier element rates exist, so drag cannot\nyet be separated from a burn. They are not counted in `totalManeuversDetected`. The\nchanges are raw element differences, not detrended residuals."
           }
         }
       },
@@ -5017,6 +5166,12 @@
           "azimuthDeg": {
             "type": "number",
             "format": "double",
+            "nullable": true
+          },
+          "bestVisibleTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Highest instant of the pass at which the satellite is optically visible.",
             "nullable": true
           },
           "elevationDeg": {
@@ -5189,6 +5344,8 @@
           "observerAltM",
           "elevationThresholdDeg",
           "forecastDays",
+          "isComplete",
+          "searchedUntil",
           "passesFound",
           "passes"
         ],
@@ -5214,6 +5371,10 @@
           "forecastDays": {
             "type": "integer",
             "minimum": 0
+          },
+          "isComplete": {
+            "type": "boolean",
+            "description": "False when propagation stopped before `forecastDays` elapsed"
           },
           "observerAltM": {
             "type": "number",
@@ -5243,6 +5404,11 @@
           },
           "satelliteName": {
             "type": "string"
+          },
+          "searchedUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last instant that was searched. Equals the requested end when `isComplete` is true."
           }
         }
       },
@@ -5631,12 +5797,6 @@
             "type": "string",
             "format": "date-time",
             "description": "Time of maximum elevation, which can differ slightly from the time of minimum range"
-          },
-          "visualMagnitude": {
-            "type": "number",
-            "format": "double",
-            "description": "Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of\nmagnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.",
-            "nullable": true
           }
         }
       },
@@ -6139,12 +6299,6 @@
             "type": "string",
             "format": "date-time",
             "description": "Time of maximum elevation, which can differ slightly from the time of minimum range"
-          },
-          "visualMagnitude": {
-            "type": "number",
-            "format": "double",
-            "description": "Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of\nmagnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.",
-            "nullable": true
           }
         }
       },
@@ -6311,6 +6465,8 @@
         "required": [
           "start",
           "end",
+          "isComplete",
+          "searchedUntil",
           "totalPasses",
           "passes",
           "handovers",
@@ -6327,11 +6483,20 @@
               "$ref": "#/components/schemas/SensorHandover"
             }
           },
+          "isComplete": {
+            "type": "boolean",
+            "description": "False when a satellite's propagation stopped before `end`"
+          },
           "passes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ScheduledSensorPass"
             }
+          },
+          "searchedUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last instant searched. Equals `end` when `isComplete` is true; otherwise the earliest cut."
           },
           "skipped": {
             "type": "array",
@@ -6488,7 +6653,7 @@
         "properties": {
           "crossesDisc": {
             "type": "boolean",
-            "description": "Whether the satellite passes in front of the disc. Absent for the Moon, whose computed\nposition is less accurate than its disc is wide.",
+            "description": "Whether the satellite passes in front of the disc. Set for the Sun and the Moon.\nThe lunar series is about 10 arcseconds (§4.2), so a limb miss still needs a full ephemeris.",
             "nullable": true
           },
           "minAngularSeparationDeg": {

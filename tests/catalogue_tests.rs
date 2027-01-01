@@ -427,7 +427,19 @@ async fn maneuver_endpoints_use_the_stored_history() {
     let (status, body) = call(&repo, "GET", maneuvers, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tleEpochsAnalyzed"], 2);
-    assert_eq!(body["totalManeuversDetected"], 1);
+    // Two epochs cannot separate drag from a burn, so the 18 km raise is undetermined.
+    assert_eq!(body["totalManeuversDetected"], 0);
+    assert_eq!(body["maneuvers"].as_array().unwrap().len(), 0);
+    let undetermined = body["undeterminedWindows"].as_array().unwrap();
+    assert_eq!(undetermined.len(), 1);
+    assert!(
+        undetermined[0]["semiMajorAxisChangeKm"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 1.0,
+        "{body}"
+    );
     let (status, body) = call(&repo, "POST", anomalies, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["residualHistory"].as_array().unwrap().len(), 2);

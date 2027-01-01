@@ -29,8 +29,8 @@ pub struct TransitMatch {
     pub target_elevation_deg: f64,
     /// Angular radius of the target's disc seen from the observer at closest approach
     pub target_angular_radius_deg: f64,
-    /// Whether the satellite passes in front of the disc. Absent for the Moon, whose computed
-    /// position is less accurate than its disc is wide.
+    /// Whether the satellite passes in front of the disc. Set for the Sun and the Moon.
+    /// The lunar series is about 10 arcseconds (§4.2), so a limb miss still needs a full ephemeris.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crosses_disc: Option<bool>,
 }

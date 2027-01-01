@@ -2,13 +2,13 @@
 // Everything from the API or a link reaches the page as text nodes, never as markup.
 import {
   COLOR_A, COLOR_B, buildSceneRequest, closestApproach, decodeSceneHash, describeHttpError, encodeSceneHash,
-  needsPair, parseEntityId, sceneRadius, tleEpoch, validateObserver, validateScene,
+  needsPair, parseEntityId, sceneRadius, sceneStatusText, tleEpoch, validateObserver, validateScene,
 } from "./scene.js";
 
 const $ = (id) => document.getElementById(id);
 
-// Longer than the server's own limit (5 s queue + 30 s compute), so its error normally arrives first.
-const REQUEST_TIMEOUT_MS = 45_000;
+// Longer than the server's own limit (30 s queue + 25 s compute), so its error normally arrives first.
+const REQUEST_TIMEOUT_MS = 70_000;
 const PAGE_SIZE = 100;
 
 /** Signed-in state: { token, abort, expiry, globe, satellites, cursor, total, shown }. */
@@ -444,6 +444,7 @@ function renderClock(clock) {
 }
 
 function scrub() {
+  setPlaying(false);
   const { clock } = session.globe;
   const total = Cesium.JulianDate.secondsDifference(clock.stopTime, clock.startTime);
   clock.currentTime = Cesium.JulianDate.addSeconds(
@@ -467,21 +468,15 @@ function renderContents(result, scene, observer) {
     summary.append(el("p", `${result.droppedSamples} positions could not be calculated and are missing from the tracks.`, "warn"));
   }
 
-  if (scene.layer === "relativeMotion") {
-    summary.append(el("p", "The range line and RTN values are for the scene start; they do not follow the clock."));
-  }
-
   const items = [];
   let passes = 0;
   for (const packet of result.czml) {
     if (packet.id === "document") continue;
     const { kind } = parseEntityId(packet.id);
     if (kind.startsWith("pass-")) passes++;
-    if (!packet.position && !packet.polyline) {
-      // A packet with nothing to draw is the server's way of reporting a result.
-      summary.append(el("p", kind === "safe"
-        ? `No approach within ${scene.maxKm} km was found in this window. This is a screening result from public elements, not a clearance.`
-        : packet.name, "warn"));
+    const status = sceneStatusText(packet);
+    if (status) {
+      summary.append(el("p", status, "warn"));
       continue;
     }
     const button = el("button", packet.name);
@@ -490,7 +485,10 @@ function renderContents(result, scene, observer) {
     const [from, to] = (packet.availability ?? "").split("/");
     if (from && to) button.append(el("small", `${utc(from)} to ${utc(to)}`));
     // The on-globe label can sit behind a panel, so repeat its text here.
-    if (packet.label?.text) button.append(el("small", packet.label.text));
+    const labelText = Array.isArray(packet.label?.text)
+      ? packet.label.text.map((part) => part.string).filter(Boolean).join(" · ")
+      : packet.label?.text;
+    if (labelText) button.append(el("small", labelText));
     button.addEventListener("click", () => select(session.shown.source.entities.getById(packet.id)));
     const item = el("li");
     item.append(button);

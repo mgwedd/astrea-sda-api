@@ -1,6 +1,8 @@
 use astrea_sda_api::{
-    models::{IlluminationResponse, Satellite, Tle},
-    services::astrodynamics::{calculate_illumination, calculate_sun_position_eci},
+    models::{IlluminationResponse, LightingState, Satellite, Tle},
+    services::astrodynamics::{
+        calculate_illumination, calculate_sun_position_eci, satellite_position_eci,
+    },
 };
 use chrono::{TimeZone, Utc};
 use uuid::Uuid;
@@ -50,4 +52,27 @@ fn test_satellite_illumination_calculation() {
 
     assert_eq!(res.satellite_name, "ATLAS CENTAUR 2");
     assert!(res.observer_sun_elevation_deg < 0.0);
+
+    // Dual cone transcribed here, from the propagated position and the Sun vector.
+    let pos = satellite_position_eci(&sat, time).unwrap();
+    let sun = calculate_sun_position_eci(time);
+    let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+    let phi = pos[2].atan2(pos[0].hypot(pos[1]));
+    let (s, c) = phi.sin_cos();
+    let (a, b) = (6378.137, 6_356.752_314_2);
+    let re = a * b / (b * b * c * c + a * a * s * s).sqrt();
+    let d = [sun[0] - pos[0], sun[1] - pos[1], sun[2] - pos[2]];
+    let d_mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let theta_e = (re / r).asin();
+    let theta_s = (696_340.0 / d_mag).asin();
+    let cos_theta = -(pos[0] * d[0] + pos[1] * d[1] + pos[2] * d[2]) / (r * d_mag);
+    let theta = cos_theta.clamp(-1.0, 1.0).acos();
+    let expected = if theta < theta_e - theta_s {
+        LightingState::Umbra
+    } else if theta < theta_e + theta_s {
+        LightingState::Penumbra
+    } else {
+        LightingState::FullSunlight
+    };
+    assert_eq!(res.lighting_state, expected);
 }

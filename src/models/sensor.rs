@@ -95,10 +95,6 @@ pub struct ScheduledSensorPass {
     /// Highest instant of the pass at which it is optically visible
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_visible_time: Option<DateTime<Utc>>,
-    /// Rough magnitude at `bestVisibleTime`. Every object is assumed to be a diffuse sphere of
-    /// magnitude 2.5 at 1000 km and zero phase; size and attitude are not modelled.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visual_magnitude: Option<f64>,
     pub los_time: DateTime<Utc>,
     pub los_azimuth_deg: f64,
     pub los_elevation_deg: f64,
@@ -154,6 +150,10 @@ pub struct SensorScheduleRequest {
 pub struct SensorScheduleResponse {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+    /// False when a satellite's propagation stopped before `end`
+    pub is_complete: bool,
+    /// Last instant searched. Equals `end` when `isComplete` is true; otherwise the earliest cut.
+    pub searched_until: DateTime<Utc>,
     pub total_passes: usize,
     pub passes: Vec<ScheduledSensorPass>,
     pub handovers: Vec<SensorHandover>,

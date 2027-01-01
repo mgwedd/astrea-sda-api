@@ -49,11 +49,9 @@ fn test_maneuver_reconstruction_with_synthetic_tle_pair() {
 
     let res = reconstruct_maneuvers(&s, &history, None, None, 0.1, 0.005).unwrap();
     assert_eq!(res.tle_epochs_analyzed, 2);
-    assert!(res.total_maneuvers_detected >= 1);
-    assert_eq!(
-        res.maneuvers[0].maneuver_type,
-        ManeuverType::SemiMajorAxisIncrease
-    );
+    assert_eq!(res.total_maneuvers_detected, 0);
+    assert_eq!(res.undetermined_windows.len(), 1);
+    assert!(res.undetermined_windows[0].semi_major_axis_change_km > 0.0);
 }
 
 fn checksum(body: &str) -> String {

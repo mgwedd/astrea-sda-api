@@ -577,14 +577,23 @@ async fn test_scene_relative_motion_layer() {
         "LAGRANGE"
     );
 
-    // Range vector link polyline
+    // The range line follows the two sampled entities, so it moves with the clock.
     let link_pkt = czml
         .iter()
         .find(|p| p["id"].as_str().is_some_and(|id| id.contains("-rel-link")))
         .expect("Relative motion range vector link polyline must exist");
-    assert_eq!(link_pkt["polyline"]["positions"]["referenceFrame"], "FIXED");
+    let references = link_pkt["polyline"]["positions"]["references"]
+        .as_array()
+        .expect("link positions are entity references");
+    let refs: Vec<&str> = references.iter().filter_map(|r| r.as_str()).collect();
+    assert!(
+        refs.iter().any(|r| r.ends_with("-rel-primary#position"))
+            && refs.iter().any(|r| r.ends_with("-rel-track#position")),
+        "{refs:?}"
+    );
+    assert_eq!(link_pkt["polyline"]["arcType"], "NONE");
 
-    // RTN State marker (point + label with Hill/LVLH coordinates)
+    // The marker rides the target and its RTN text changes on each sample interval.
     let marker_pkt = czml
         .iter()
         .find(|p| {
@@ -593,11 +602,28 @@ async fn test_scene_relative_motion_layer() {
                 .is_some_and(|id| id.contains("-rel-marker"))
         })
         .expect("Relative motion RTN marker packet must exist");
-    assert_eq!(marker_pkt["position"]["referenceFrame"], "FIXED");
-    assert!(marker_pkt.get("point").is_some());
-    let label_text = marker_pkt["label"]["text"].as_str().unwrap();
     assert!(
-        label_text.contains("Range:") && label_text.contains("R:") && label_text.contains("T:"),
-        "Label must contain RTN metrics: {label_text}"
+        marker_pkt["position"]["reference"]
+            .as_str()
+            .is_some_and(|r| r.ends_with("-rel-track#position")),
+        "{}",
+        marker_pkt["position"]
+    );
+    assert!(marker_pkt.get("point").is_some());
+    let spans = marker_pkt["label"]["text"]
+        .as_array()
+        .expect("RTN label is a list of clock intervals");
+    assert!(
+        spans.len() > 1,
+        "one RTN string cannot follow the clock: {spans:?}"
+    );
+    assert!(
+        spans.iter().all(|span| {
+            span["interval"].is_string()
+                && span["string"].as_str().is_some_and(|text| {
+                    text.contains("Range:") && text.contains("R:") && text.contains("T:")
+                })
+        }),
+        "{spans:?}"
     );
 }
