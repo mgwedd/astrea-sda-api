@@ -1,6 +1,7 @@
 //! Axum middleware: identifies the client, charges its budget, answers 429 when it is spent.
 
 use super::{RateLimitDecision, RouteLimiter};
+use axum::http::request::Parts;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -10,6 +11,22 @@ use axum::{
 };
 use serde_json::json;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+/// Client address stored by the rate limiter for audit records.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedClient(pub IpAddr);
+
+/// The address to write on an audit line: the one the rate limiter charged, else the socket peer.
+pub fn client_for_audit(parts: &Parts) -> String {
+    if let Some(ResolvedClient(address)) = parts.extensions.get::<ResolvedClient>() {
+        return address.to_string();
+    }
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 /// The address a request is charged to.
 ///
@@ -50,10 +67,14 @@ fn rate_limit_unit(address: IpAddr) -> IpAddr {
 /// Charges each request to the client's budget in `limiter`.
 pub async fn rate_limit_layer(
     State(limiter): State<RouteLimiter>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let Some(limiter) = limiter else {
+        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied()
+        {
+            req.extensions_mut().insert(ResolvedClient(peer.ip()));
+        }
         return next.run(req).await;
     };
     let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
@@ -66,6 +87,7 @@ pub async fn rate_limit_layer(
     };
 
     let client = client_address(req.headers(), peer.ip(), limiter.trusted_proxy_hops);
+    req.extensions_mut().insert(ResolvedClient(client));
     let decision = limiter.check(client).await;
     let mut response = if decision.allowed {
         next.run(req).await

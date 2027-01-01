@@ -417,7 +417,7 @@ async fn a_feed_without_valid_records_is_not_recorded_as_a_sync() {
     for body in ["No GP data found", "[]", "[{\"NORAD_CAT_ID\": 5}]"] {
         dir.write("stations.json", body);
         assert!(dir.sync(&repo).await.is_err(), "{body}");
-        assert_eq!(repo.get_pipeline_last_sync("stations").await, None);
+        assert_eq!(repo.get_pipeline_last_sync("stations").await.unwrap(), None);
     }
 }
 
@@ -430,7 +430,11 @@ async fn directory_sync_records_provenance_and_refreshes_cached_satellites() {
 
     let result = dir.sync(&repo).await.unwrap();
     assert_eq!((result.synced_count, result.rejected_count), (1, 1));
-    assert!(repo.get_pipeline_last_sync("stations").await.is_some());
+    assert!(repo
+        .get_pipeline_last_sync("stations")
+        .await
+        .unwrap()
+        .is_some());
 
     let id = repo.list_satellites().await.unwrap()[0].id;
     let first = repo.get_satellite_by_id(id).await.unwrap();

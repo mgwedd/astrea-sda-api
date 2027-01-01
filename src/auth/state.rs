@@ -5,6 +5,7 @@ use crate::auth::lockout::Lockout;
 use crate::auth::provider::{
     AuthProvider, BootstrapAdmin, MemoryAuthProvider, PostgresAuthProvider, SupabaseAuthProvider,
 };
+use crate::auth::replay::ReplayStore;
 use crate::auth::settings::AuthSettings;
 use crate::auth::{handlers, keys, password};
 use crate::config::{supabase_pair, Environment};
@@ -22,6 +23,7 @@ pub struct AuthState {
     pub settings: AuthSettings,
     pub clients: Arc<ClientRegistry>,
     pub(crate) lockout: Arc<Lockout>,
+    pub(crate) replay: Arc<ReplayStore>,
 }
 
 impl AuthState {
@@ -35,6 +37,7 @@ impl AuthState {
             settings,
             clients: Arc::new(clients),
             lockout: Arc::new(Lockout::new()),
+            replay: Arc::new(ReplayStore::memory()),
         }
     }
 
@@ -89,7 +92,17 @@ impl AuthState {
             machine_clients = clients.len(),
             "authentication configured"
         );
-        Ok(Self::new(provider, settings, clients))
+        let mut state = Self::new(provider, settings, clients);
+        // The database outlives Redis. Redis covers Supabase and development, which have no
+        // `used_assertions` table this process can write. Neither means this process only.
+        state.replay = Arc::new(if let Some(pool) = state.provider.assertion_pool() {
+            ReplayStore::postgres(pool)
+        } else if let Some(url) = set("REDIS_URL") {
+            ReplayStore::redis(&url)?
+        } else {
+            ReplayStore::memory()
+        });
+        Ok(state)
     }
 
     /// Built-in accounts, open signup, no machine clients: for tests and local tooling. Panics

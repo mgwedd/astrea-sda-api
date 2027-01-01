@@ -144,6 +144,7 @@ impl Claims {
             &self.sub,
             &self.role,
             reason,
+            "",
         );
         Err(AppError::Forbidden(message))
     }
@@ -179,15 +180,23 @@ where
             }
         };
 
+        let client = crate::services::ratelimit::middleware::client_for_audit(parts);
         let claims = verify_access_token(token).map_err(|reason| {
-            audit::record("token", audit::FAILURE, "", "", reason);
+            audit::record("token", audit::FAILURE, "", "", reason, &client);
             AppError::Unauthorized("Invalid or expired access token".into())
         })?;
 
         // Enforce RFC 8705 mTLS Certificate Binding if `cnf` claim is present in token
         if let Some(ref cnf) = claims.cnf {
             verify_mtls_cert_binding(parts, cnf).map_err(|reason| {
-                audit::record("token", audit::FAILURE, &claims.sub, &claims.role, reason);
+                audit::record(
+                    "token",
+                    audit::FAILURE,
+                    &claims.sub,
+                    &claims.role,
+                    reason,
+                    &client,
+                );
                 AppError::Unauthorized(
                     "Access token is bound to a client certificate this request did not prove"
                         .into(),

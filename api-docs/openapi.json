@@ -275,7 +275,7 @@
             }
           },
           "503": {
-            "description": "Too many unexpired assertions from this client",
+            "description": "The assertion store is full or unreachable",
             "content": {
               "application/json": {
                 "schema": {
@@ -357,7 +357,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -377,7 +377,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -488,7 +488,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -508,7 +508,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -619,6 +619,26 @@
           },
           "500": {
             "description": "Pipeline sync execution failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Every requested group failed at the discovery feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Catalogue storage failed and no group was synchronised",
             "content": {
               "application/json": {
                 "schema": {
@@ -862,7 +882,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -882,7 +902,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1013,7 +1033,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1033,7 +1053,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1512,7 +1532,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1532,7 +1552,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1787,7 +1807,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1807,7 +1827,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1959,7 +1979,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1979,7 +1999,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2130,7 +2150,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2150,7 +2170,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2414,7 +2434,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2434,7 +2454,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2627,7 +2647,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2647,7 +2667,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2799,7 +2819,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2819,7 +2839,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2939,7 +2959,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2959,7 +2979,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -3078,7 +3098,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3098,7 +3118,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -3193,7 +3213,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3213,7 +3233,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -3308,7 +3328,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3328,7 +3348,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -3470,7 +3490,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3490,7 +3510,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -3632,7 +3652,7 @@
             }
           },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -3652,7 +3672,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -5258,7 +5278,7 @@
           },
           "status": {
             "type": "string",
-            "description": "Freshness status: 'synced' (fetched from CelesTrak) or 'fresh' (skipped because records are within maxAgeHours)"
+            "description": "`synced` (fetched), `fresh` (within maxAgeHours), `busy` (another sync holds the group) or `failed`"
           },
           "syncedCount": {
             "type": "integer",

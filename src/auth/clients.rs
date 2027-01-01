@@ -20,10 +20,6 @@ const GRANT_TYPES: [&str; 2] = [
 const MAX_ASSERTION_LIFETIME_SECS: u64 = 300;
 const MAX_ASSERTION_BYTES: usize = 8 * 1024;
 const MAX_ID_CHARS: usize = 128;
-/// Unexpired assertion ids remembered per client. Beyond it the client is refused, because
-/// forgetting an id early would let that assertion be replayed.
-const MAX_REMEMBERED_ASSERTIONS: usize = 10_000;
-
 /// One entry of the `M2M_CLIENTS_FILE` list. Unknown fields are errors: a misspelt
 /// `certThumbprint` must not quietly register a client without certificate binding.
 #[derive(Deserialize)]
@@ -39,7 +35,6 @@ struct Client {
     key: DecodingKey,
     role: UserRole,
     thumbprint: Option<Thumbprint>,
-    used_assertions: ReplayCache,
 }
 
 /// Registered machine clients; empty unless `M2M_CLIENTS_FILE` is set.
@@ -54,6 +49,10 @@ pub(crate) struct Grant {
     pub(crate) role: UserRole,
     pub(crate) scope: String,
     pub(crate) cnf: Option<CnfClaim>,
+    /// Spent after every other check has passed, so a refused request does not use the assertion up.
+    pub(crate) jti: String,
+    /// Unix time until which a replay of this assertion must still be refused.
+    pub(crate) valid_until: u64,
 }
 
 /// Why an exchange was refused. `reason` goes to the audit log, not to the caller.
@@ -70,8 +69,6 @@ pub(crate) enum RefusalKind {
     BadRequest(&'static str),
     /// The client is not authenticated.
     Unauthorized,
-    /// The replay cache is full.
-    Overloaded,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +111,11 @@ impl ClientRegistry {
             if id == TOKEN_ISSUER {
                 return fail("clientId is the name of the API itself");
             }
+            // A client id that is also an email would share that account's compute quota and
+            // audit subject. Machine clients are not mailboxes.
+            if crate::auth::provider::normalize_email(&id).is_some() {
+                return fail("clientId must not be an email address");
+            }
             let public = parse_public_key(&entry.public_key_pem)
                 .map_err(|e| format!("client {id:?}: publicKeyPem: {e}"))?;
             // Otherwise anything the API signs would be a candidate assertion.
@@ -133,7 +135,6 @@ impl ClientRegistry {
                 key,
                 role: entry.role,
                 thumbprint,
-                used_assertions: ReplayCache::new(MAX_REMEMBERED_ASSERTIONS),
             };
             if clients.insert(id.clone(), client).is_some() {
                 return fail("registered twice");
@@ -171,7 +172,7 @@ impl ClientRegistry {
                 reason,
             })
         };
-        use RefusalKind::{BadRequest, Overloaded, Unauthorized};
+        use RefusalKind::{BadRequest, Unauthorized};
 
         if self.is_empty() {
             return refuse(Unauthorized, "", "no_registered_clients");
@@ -225,21 +226,13 @@ impl ClientRegistry {
             return refuse(BadRequest(message), &id, "scope_not_allowed");
         };
 
-        // Remembered for as long as `decode` above would still accept it.
-        match client
-            .used_assertions
-            .spend(&claims.jti, claims.exp + LEEWAY_SECS, now)
-        {
-            Spend::Fresh => {}
-            Spend::Replayed => return refuse(Unauthorized, &id, "replayed"),
-            Spend::Full => return refuse(Overloaded, &id, "replay_cache_full"),
-        }
-
         Ok(Grant {
             role: client.role,
             scope,
             cnf: client.thumbprint.map(Thumbprint::to_cnf),
             client_id: id,
+            jti: claims.jti,
+            valid_until: claims.exp + LEEWAY_SECS,
         })
     }
 }
@@ -267,27 +260,27 @@ fn narrowed_scope(role: UserRole, requested: Option<&str>) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Spend {
+pub(crate) enum Spend {
     Fresh,
     Replayed,
     Full,
 }
 
 /// Assertion ids already used by one client, each kept until its assertion expires.
-struct ReplayCache {
+pub(crate) struct ReplayCache {
     seen: Mutex<HashMap<String, u64>>,
     capacity: usize,
 }
 
 impl ReplayCache {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             seen: Mutex::new(HashMap::new()),
             capacity,
         }
     }
 
-    fn spend(&self, jti: &str, valid_until: u64, now: u64) -> Spend {
+    pub(crate) fn spend(&self, jti: &str, valid_until: u64, now: u64) -> Spend {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         if seen.get(jti).is_some_and(|until| *until >= now) {
             return Spend::Replayed;
@@ -353,6 +346,7 @@ mod tests {
         assert!(load(vec![entry("a", &own, "editor")]).is_err());
         assert!(load(vec![entry("", &pem, "editor")]).is_err());
         assert!(load(vec![entry(TOKEN_ISSUER, &pem, "editor")]).is_err());
+        assert!(load(vec![entry("ops@example.com", &pem, "editor")]).is_err());
         let mut misspelt = entry("a", &pem, "editor");
         misspelt["certThumprint"] = "x".into();
         assert!(load(vec![misspelt]).is_err());

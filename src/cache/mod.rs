@@ -192,4 +192,51 @@ mod tests {
         let held = cache.l1.weighted_size();
         assert!(held <= L1_MAX_BYTES, "{held} bytes held");
     }
+
+    #[tokio::test]
+    async fn undecodable_cached_value_is_a_miss_and_is_overwritten() {
+        let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+        cache
+            .l1
+            .insert(
+                "k".to_string(),
+                L1Entry {
+                    json: "\"not a number\"".into(),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .await;
+        let recomputed = cache.get_or_compute("k", || async { Ok(42_u32) }).await;
+        assert_eq!(recomputed.unwrap(), 42);
+        assert_eq!(cache.l1.get("k").await.unwrap().json.as_ref(), "42");
+    }
+
+    #[tokio::test]
+    async fn l1_entries_expire_after_their_own_ttl() {
+        let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+        cache
+            .l1
+            .insert(
+                "long".to_string(),
+                L1Entry {
+                    json: "1".into(),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .await;
+        cache
+            .l1
+            .insert(
+                "short".to_string(),
+                L1Entry {
+                    json: "1".into(),
+                    ttl: Duration::from_millis(50),
+                },
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cache.l1.run_pending_tasks().await;
+        assert!(cache.l1.get("long").await.is_some());
+        assert!(cache.l1.get("short").await.is_none());
+    }
 }

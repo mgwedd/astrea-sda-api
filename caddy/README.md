@@ -19,6 +19,11 @@ working DNS). All ports are published on `127.0.0.1` only.
 | `Caddyfile` | `make dev`, `make prod-run` | `api:8080` |
 | `Caddyfile.dev-hot` | `make dev-hot` | `host.docker.internal:8080` |
 
+Caddy appends one `X-Forwarded-For` address. The compose files and `scripts/docker-dev-hot.sh` set
+`RATE_LIMIT_TRUSTED_PROXY_HOPS=1` so the API rate-limits the caller rather than Caddy. The API port is
+also published on `127.0.0.1`. A client that connects there, past Caddy, can set `X-Forwarded-For`
+itself. That is accepted because the port is loopback-only.
+
 ## Trusting the local certificate
 
 Clients do not trust the local CA until you tell them to. Export the root certificate and pass it to

@@ -1,5 +1,5 @@
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -52,6 +52,10 @@ pub enum AppError {
 
     #[error("Gateway timeout: {0}")]
     GatewayTimeout(String),
+
+    /// The upstream the API called (a discovery feed) failed. The detail is for the log.
+    #[error("Bad gateway: {0}")]
+    BadGateway(String),
 }
 
 impl IntoResponse for AppError {
@@ -74,14 +78,34 @@ impl IntoResponse for AppError {
             AppError::TooManyRequests(ref msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             AppError::ServiceUnavailable(ref msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             AppError::GatewayTimeout(ref msg) => (StatusCode::GATEWAY_TIMEOUT, msg.clone()),
+            AppError::BadGateway(ref detail) => {
+                tracing::error!(%detail, "upstream request failed");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "The upstream service is unavailable".into(),
+                )
+            }
         };
 
         let body = Json(ErrorResponse {
             error: error_message,
             status: status.as_u16(),
         });
-
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        // A compute slot is held for at most 30s and the queue wait is 5s. Callers need a
+        // time, not only the status, before they try again.
+        let retry_after = match &self {
+            AppError::TooManyRequests(msg) if msg == "User quota exceeded" => Some(1),
+            AppError::ServiceUnavailable(msg) if msg == "Compute capacity full" => Some(5),
+            _ => None,
+        };
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).expect("a small integer"),
+            );
+        }
+        response
     }
 }
 
@@ -124,9 +148,9 @@ impl IntoResponses for ComputeErrors {
         let mut responses = documented(&REQUEST_ERRORS);
         responses.append(&mut documented(&[
             ("422", "Orbit cannot be propagated, or the request exceeds the compute cost limit"),
-            ("429", "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); retry when a job finishes"),
+            ("429", "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted"),
             ("500", "Internal error; the message carries a correlation id"),
-            ("503", "No compute slot freed within the queue wait; retry shortly"),
+            ("503", "No compute slot freed within the queue wait; Retry-After is 5s"),
             ("504", "Computation exceeded the 30 s limit"),
         ]));
         responses

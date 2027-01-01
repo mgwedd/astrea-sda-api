@@ -1,5 +1,5 @@
 use crate::auth::audit::{self, FAILURE, SUCCESS};
-use crate::auth::clients::RefusalKind;
+use crate::auth::clients::{RefusalKind, Spend};
 use crate::auth::jwt::{create_jwt_token_full, TOKEN_AUDIENCE, TOKEN_ISSUER};
 use crate::auth::mtls::CnfClaim;
 use crate::auth::password::{check_policy, MAX_PASSWORD_CHARS};
@@ -12,9 +12,10 @@ use crate::auth::{
 use crate::error::AppError;
 use axum::{
     async_trait,
-    extract::{FromRequest, Request, State},
+    extract::{FromRequest, FromRequestParts, Request, State},
     http::{
         header::{CONTENT_TYPE, RETRY_AFTER},
+        request::Parts,
         HeaderMap, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -66,11 +67,12 @@ fn issue(
 )]
 pub async fn signup_handler(
     State(state): State<AuthState>,
+    ClientAddr(client): ClientAddr,
     Json(payload): Json<SignupRequest>,
 ) -> Result<Response, AppError> {
     let viewer = UserRole::Viewer;
     if !state.settings.allow_signup {
-        audit::record("signup", FAILURE, "", "", "signup_disabled");
+        audit::record("signup", FAILURE, "", "", "signup_disabled", &client);
         return Err(AppError::Forbidden("Self-registration is disabled".into()));
     }
     let email = normalize_email(&payload.email)
@@ -80,22 +82,43 @@ pub async fn signup_handler(
     match state.provider.register(&email, &payload.password).await {
         Ok(Registration::Created(account)) => {
             let response = issue(&state, &account.subject, viewer, viewer.scope(), None)?;
-            audit::record("signup", SUCCESS, &email, viewer.as_str(), "created");
+            audit::record(
+                "signup",
+                SUCCESS,
+                &email,
+                viewer.as_str(),
+                "created",
+                &client,
+            );
             Ok(Json(response).into_response())
         }
         Ok(Registration::PendingConfirmation) => {
-            audit::record("signup", SUCCESS, &email, "", "pending_confirmation");
+            audit::record(
+                "signup",
+                SUCCESS,
+                &email,
+                "",
+                "pending_confirmation",
+                &client,
+            );
             let body = SignupPendingResponse {
                 message: "Confirm your email address, then log in".into(),
             };
             Ok((StatusCode::ACCEPTED, Json(body)).into_response())
         }
-        // Same status and text for a taken address and a storage failure.
+        // A taken address and a rejected registration share one response. A store that cannot
+        // be reached is a 503, which does not say whether the address exists.
         Err(detail) => {
-            audit::record("signup", FAILURE, &email, "", &detail);
-            Err(AppError::BadRequest(
-                "Registration could not be completed".into(),
-            ))
+            audit::record("signup", FAILURE, &email, "", &detail, &client);
+            if detail.starts_with("unavailable:") {
+                Err(AppError::ServiceUnavailable(
+                    "Registration is temporarily unavailable".into(),
+                ))
+            } else {
+                Err(AppError::BadRequest(
+                    "Registration could not be completed".into(),
+                ))
+            }
         }
     }
 }
@@ -118,20 +141,24 @@ pub async fn signup_handler(
 )]
 pub async fn login_handler(
     State(state): State<AuthState>,
+    ClientAddr(client): ClientAddr,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
     let rejected = || AppError::Unauthorized("Invalid email or password".into());
 
     let Some(email) = normalize_email(&payload.email) else {
-        audit::record("login", FAILURE, "", "", "invalid_email");
+        audit::record("login", FAILURE, "", "", "invalid_email", &client);
         return Err(rejected());
     };
     if payload.password.chars().count() > MAX_PASSWORD_CHARS {
-        audit::record("login", FAILURE, &email, "", "password_too_long");
+        audit::record("login", FAILURE, &email, "", "password_too_long", &client);
         return Err(rejected());
     }
-    if let Some(remaining) = state.lockout.locked_for(&email, Instant::now()) {
-        return Ok(locked(&email, remaining));
+    if let Some(remaining) = state.lockout.refusal(&email, &client, Instant::now()) {
+        return Ok(locked(&email, &client, remaining));
+    }
+    if let Some(delay) = state.lockout.slowdown(&email, Instant::now()) {
+        tokio::time::sleep(delay).await;
     }
 
     let account = state
@@ -139,24 +166,26 @@ pub async fn login_handler(
         .authenticate(&email, &payload.password)
         .await
         .map_err(|detail| {
-            audit::record("login", FAILURE, &email, "", &detail);
+            audit::record("login", FAILURE, &email, "", &detail, &client);
             AppError::ServiceUnavailable("Login is temporarily unavailable".into())
         })?;
 
-    // Checked again because parallel guesses may have locked the account while this one ran:
-    // past the limit, not even a correct guess is confirmed.
-    if let Some(remaining) = state.lockout.locked_for(&email, Instant::now()) {
-        return Ok(locked(&email, remaining));
+    // Checked again because parallel guesses may have locked this address while this one ran.
+    if let Some(remaining) = state.lockout.refusal(&email, &client, Instant::now()) {
+        return Ok(locked(&email, &client, remaining));
     }
     let Some(account) = account else {
-        audit::record("login", FAILURE, &email, "", "invalid_credentials");
-        if state.lockout.record_failure(&email, Instant::now()) {
-            audit::record("lockout", FAILURE, &email, "", "too_many_failures");
+        audit::record("login", FAILURE, &email, "", "invalid_credentials", &client);
+        if state
+            .lockout
+            .record_failure(&email, &client, Instant::now())
+        {
+            audit::record("lockout", FAILURE, &email, "", "too_many_failures", &client);
         }
         return Err(rejected());
     };
 
-    state.lockout.reset(&email);
+    state.lockout.reset(&email, &client);
     let response = issue(
         &state,
         &account.subject,
@@ -170,12 +199,13 @@ pub async fn login_handler(
         &email,
         account.role.as_str(),
         "authenticated",
+        &client,
     );
     Ok(Json(response).into_response())
 }
 
-fn locked(email: &str, remaining: Duration) -> Response {
-    audit::record("login", FAILURE, email, "", "account_locked");
+fn locked(email: &str, client: &str, remaining: Duration) -> Response {
+    audit::record("login", FAILURE, email, "", "account_locked", client);
     let seconds = remaining.as_secs() + 1;
     let error = AppError::TooManyRequests("Too many failed logins; try again later".into());
     ([(RETRY_AFTER, seconds.to_string())], error).into_response()
@@ -225,12 +255,13 @@ impl<S: Send + Sync> FromRequest<S> for TokenRequest {
         (status = 200, description = "M2M Client assertion verified and JWT Bearer token issued", body = AuthResponse),
         (status = 400, description = "Unsupported grant or assertion type, or a scope the client may not use", body = ErrorResponse),
         (status = 401, description = "Unauthorized - Unknown client, or an assertion that is invalid, expired or already used", body = ErrorResponse),
-        (status = 503, description = "Too many unexpired assertions from this client", body = ErrorResponse)
+        (status = 503, description = "The assertion store is full or unreachable", body = ErrorResponse)
     ),
     tag = "Authentication"
 )]
 pub async fn token_exchange_handler(
     State(state): State<AuthState>,
+    ClientAddr(client): ClientAddr,
     headers: HeaderMap,
     TokenRequest { body, form }: TokenRequest,
 ) -> Result<Response, AppError> {
@@ -246,17 +277,62 @@ pub async fn token_exchange_handler(
                 &refusal.client_id,
                 "",
                 refusal.reason,
+                &client,
             );
             match refusal.kind {
                 RefusalKind::BadRequest(message) => AppError::BadRequest(message.into()),
                 RefusalKind::Unauthorized => {
                     AppError::Unauthorized("Client authentication failed".into())
                 }
-                RefusalKind::Overloaded => {
-                    AppError::ServiceUnavailable("Too many token requests; try again later".into())
-                }
             }
         })?;
+
+    match state
+        .replay
+        .spend(&grant.client_id, &grant.jti, grant.valid_until, now)
+        .await
+    {
+        Ok(Spend::Fresh) => {}
+        Ok(Spend::Replayed) => {
+            audit::record(
+                "token_exchange",
+                FAILURE,
+                &grant.client_id,
+                "",
+                "replayed",
+                &client,
+            );
+            return Err(AppError::Unauthorized(
+                "Client authentication failed".into(),
+            ));
+        }
+        Ok(Spend::Full) => {
+            audit::record(
+                "token_exchange",
+                FAILURE,
+                &grant.client_id,
+                "",
+                "replay_cache_full",
+                &client,
+            );
+            return Err(AppError::ServiceUnavailable(
+                "Too many token requests; try again later".into(),
+            ));
+        }
+        Err(detail) => {
+            audit::record(
+                "token_exchange",
+                FAILURE,
+                &grant.client_id,
+                "",
+                &detail,
+                &client,
+            );
+            return Err(AppError::ServiceUnavailable(
+                "Token exchange is temporarily unavailable".into(),
+            ));
+        }
+    }
 
     let response = issue(
         &state,
@@ -271,6 +347,7 @@ pub async fn token_exchange_handler(
         &grant.client_id,
         grant.role.as_str(),
         "authenticated",
+        &client,
     );
     if form {
         return Ok(Json(serde_json::json!({
@@ -282,6 +359,20 @@ pub async fn token_exchange_handler(
         .into_response());
     }
     Ok(Json(response).into_response())
+}
+
+/// The client address the rate limiter charged, or the socket peer when limits are off.
+pub struct ClientAddr(pub String);
+
+#[async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for ClientAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            crate::services::ratelimit::middleware::client_for_audit(parts),
+        ))
+    }
 }
 
 /// Get Current Authenticated Developer Profile

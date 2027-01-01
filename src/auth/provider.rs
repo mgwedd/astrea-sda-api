@@ -34,6 +34,16 @@ pub trait AuthProvider: Send + Sync {
 
     /// `None` when the account does not exist or the password is wrong.
     async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String>;
+
+    /// Proves the account store answers. The default suits a store that lives in this process.
+    async fn ping(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Pool that holds `used_assertions`, when this store is that database.
+    fn assertion_pool(&self) -> Option<sqlx::PgPool> {
+        None
+    }
 }
 
 const SEED_PASSWORD: &str = "password123";
@@ -168,7 +178,7 @@ impl SupabaseAuthProvider {
             .json(&serde_json::json!({"email": email, "password": password}))
             .send()
             .await
-            .map_err(|e| format!("Supabase request failed: {e}"))
+            .map_err(|e| format!("Supabase request failed: {}", e.without_url()))
     }
 }
 
@@ -201,14 +211,39 @@ impl AuthProvider for SupabaseAuthProvider {
         let response = self
             .post("token?grant_type=password", email, password)
             .await?;
-        match response.status().as_u16() {
-            200 => response
+        let status = response.status();
+        if status.as_u16() == 200 {
+            return response
                 .json::<SupabaseSession>()
                 .await
                 .map(|session| Some(session.user.into_account()))
-                .map_err(|e| format!("invalid Supabase login response: {e}")),
-            400 | 401 | 403 | 422 => Ok(None),
-            status => Err(format!("Supabase login returned {status}")),
+                .map_err(|e| format!("invalid Supabase login response: {e}"));
+        }
+        // A wrong password is `invalid_grant` (400, sometimes 401). A rejected API key is 401
+        // or 403 without that code, and must not be counted as a failed password.
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let code = body["error_code"].as_str().unwrap_or("");
+        let wrong_password = matches!(status.as_u16(), 400 | 422)
+            || (status.as_u16() == 401 && matches!(code, "invalid_grant" | "invalid_credentials"));
+        if wrong_password {
+            Ok(None)
+        } else {
+            Err(format!("Supabase login returned {status}"))
+        }
+    }
+
+    async fn ping(&self) -> Result<(), String> {
+        let response = self
+            .client
+            .get(format!("{}/auth/v1/health", self.base_url))
+            .header("apikey", &self.anon_key)
+            .send()
+            .await
+            .map_err(|e| format!("Supabase health failed: {}", e.without_url()))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Supabase health returned {}", response.status()))
         }
     }
 }
@@ -265,10 +300,7 @@ impl PostgresAuthProvider {
         bootstrap: Option<BootstrapAdmin>,
     ) -> Result<Self, String> {
         let database = redact_url(url);
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect(url)
+        let pool = crate::repository::data_provider::connect_pool(url, 5)
             .await
             .map_err(|e| format!("cannot connect to the account database {database}: {e}"))?;
         sqlx::query("SELECT id, email, password_hash, role FROM users LIMIT 1")
@@ -365,6 +397,18 @@ impl AuthProvider for PostgresAuthProvider {
         let role = UserRole::from_name(&role)
             .ok_or_else(|| format!("account {subject:?} has unknown role {role:?}"))?;
         Ok(Some(Account { subject, role }))
+    }
+
+    async fn ping(&self) -> Result<(), String> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("account database: {e}"))
+    }
+
+    fn assertion_pool(&self) -> Option<sqlx::PgPool> {
+        Some(self.pool.clone())
     }
 }
 
