@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pre-EA Risk Test Suite**: Comprehensive automated test suite in `tests/pre_ea_risk_remediation_tests.rs` auditing all 5 critical risk remediations.
 - **Root CHANGELOG.md**: Automated changelog synchronization tracking all SemVer API and SDK releases.
 - **Automated Commitlint & PR Title Validation**: Enforced Conventional Commits on git commits and pull request titles with automated GitHub Actions verification.
+- **`make deploy-check`**: Lints `deploy/helm/astrea-sda-api` and checks `terraform fmt` under `deploy/terraform`.
 
 ### Fixed
 - **PostgreSQL Multi-Statement Query Execution**: Isolated schema migrations in `PostgresDataProvider::connect` into discrete DDL commands to prevent prepared statement protocol errors.
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - **Strict Defense-in-Depth Auth**: Enforced Bearer JWT authentication across all 18 operational satellite, astrodynamics, and pipeline endpoints with granular RBAC enforcement (`viewer` for queries, `editor` for writes, `admin` for deletions and pipeline sync).
+- **Deployment configuration**: Removed `LOG_FORMAT` and `RATE_LIMIT_TRUSTED_PROXY_HOPS`. The service does not read them. Rate limits trust `X-Forwarded-For` only when `RATE_LIMIT_TRUST_FORWARDED_FOR=true`, and only the first address. Supabase production installs take `SUPABASE_ANON_KEY` from a Secret. The service does not read `SUPABASE_SERVICE_ROLE_KEY`. Compliance notes state that token signing uses `ring`, not an AWS-LC FIPS build.
 
 ---
 

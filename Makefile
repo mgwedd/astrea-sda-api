@@ -92,6 +92,10 @@ lint: ## Run cargo clippy lints with strict warning enforcement (-D warnings)
 test: ## Run full workspace test suite offline
 	cargo test --offline
 
+deploy-check: ## Lint the Helm chart and check Terraform formatting
+	helm lint deploy/helm/astrea-sda-api
+	terraform fmt -check -recursive deploy/terraform
+
 bench-views: ## Run empirical view compute cost benchmarks across orbit regimes
 	cargo test --test view_benchmarks_tests --release --offline -- --ignored --nocapture
 

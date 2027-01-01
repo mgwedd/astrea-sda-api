@@ -348,6 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 We welcome open-source contributions! Please review our standards before submitting a PR:
 - 📖 [**Contributing Guidelines**](CONTRIBUTING.md) — Proof-First engineering and pull request criteria.
 - 🐳 [**Docker Architecture Guide**](DOCKER.md) — Multi-container networking, Caddy TLS gateway, and cloud LB separation.
+- 🚀 [**Deployment**](docs/DEPLOYMENT.md) — Cloud, Kubernetes, Compose, and host installs.
 - 🤖 [**Agentic Coding Guidelines**](AGENTS.md) — Operational directives and verification gates for AI pair programmers.
 - 📜 [**Code of Conduct**](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1 standards.
 - 🔒 [**Security Policy**](SECURITY.md) — Responsible vulnerability disclosure.

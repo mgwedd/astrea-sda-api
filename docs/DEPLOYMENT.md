@@ -40,7 +40,7 @@ It cannot detect the following. **Check them yourself:**
 
 - [ ] `ASTREA_ENV` is not `development`. That mode has demo accounts with known passwords.
 - [ ] Only the proxy or load balancer can reach port 8080, and it accepts TLS 1.2 or later only.
-- [ ] `RATE_LIMIT_TRUSTED_PROXY_HOPS` is the number of your proxies ([values](../deploy/helm/astrea-sda-api/README.md#client-addresses)).
+- [ ] `RATE_LIMIT_TRUST_FORWARDED_FOR` is `true` only when the proxy replaces `X-Forwarded-For` ([client addresses](../deploy/helm/astrea-sda-api/README.md#client-addresses)). The service does not count hops.
 - [ ] `MTLS_TRUSTED_CERT_HEADER` is `false`, unless the proxy verifies client certificates and overwrites the headers.
 - [ ] The database connection uses `sslmode=verify-full` when it leaves the host or cluster.
 - [ ] The first administrator's entries were removed after the first start.

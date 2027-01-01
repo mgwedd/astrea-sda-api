@@ -79,6 +79,25 @@ capabilities:
 {{- if and (eq $v.postgres.mode "none") (not $development) (not $v.config.SUPABASE_URL) -}}
 {{- fail "postgres.mode=none needs config.SUPABASE_URL: production mode refuses in-memory storage" -}}
 {{- end -}}
+{{- if and (eq $v.postgres.mode "none") (not $development) (not (index $v.secretEnv "SUPABASE_ANON_KEY")) -}}
+{{- fail "postgres.mode=none needs secretEnv.SUPABASE_ANON_KEY. The service does not read SUPABASE_SERVICE_ROLE_KEY" -}}
+{{- end -}}
+{{- if not (kindIs "invalid" (index $v.config "SUPABASE_ANON_KEY")) -}}
+{{- fail "SUPABASE_ANON_KEY is a credential: put it in secretEnv, not config" -}}
+{{- end -}}
+{{- $forbidden := list "LOG_FORMAT" "RATE_LIMIT_TRUSTED_PROXY_HOPS" "SUPABASE_SERVICE_ROLE_KEY" -}}
+{{- range $src, $pairs := dict "config" $v.config "discovery.config" $v.discovery.config "discovery.podConfig" $v.discovery.podConfig "secretEnv" $v.secretEnv "optionalSecretEnv" $v.optionalSecretEnv "secretFiles" $v.secretFiles -}}
+{{- range $name, $value := $pairs -}}
+{{- if and (not (kindIs "invalid" $value)) (has $name $forbidden) -}}
+{{- fail (printf "%s.%s is not read by the service (see src/config.rs and src/auth)" $src $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $item := $v.extraEnv -}}
+{{- if has $item.name $forbidden -}}
+{{- fail (printf "extraEnv %s is not read by the service" $item.name) -}}
+{{- end -}}
+{{- end -}}
 {{- if and (eq $v.postgres.mode "none") (not $v.config.SUPABASE_URL) (or (gt $maxReplicas 1) (eq $v.discovery.mode "dedicated")) -}}
 {{- fail "in-memory storage is private to one pod: use replicaCount=1 without autoscaling, and discovery.mode=inline or disabled" -}}
 {{- end -}}

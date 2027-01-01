@@ -6,8 +6,7 @@ image = {
 }
 
 helm_values = [<<-YAML
-  config:
-    RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
+  # Leave RATE_LIMIT_TRUST_FORWARDED_FOR false unless the ingress replaces X-Forwarded-For.
   ingress:
     enabled: true
     className: traefik

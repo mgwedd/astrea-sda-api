@@ -35,14 +35,40 @@
             "BOOTSTRAP_ADMIN_PASSWORD": false,
             "POSTGRES_URI": false,
             "DATABASE_URL": false,
-            "REDIS_URL": false
+            "REDIS_URL": false,
+            "SUPABASE_ANON_KEY": false,
+            "SUPABASE_SERVICE_ROLE_KEY": false,
+            "LOG_FORMAT": false,
+            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
           }
         }
       ]
     },
     "extraEnv": { "type": "array", "items": { "type": "object", "required": ["name"] } },
-    "secretEnv": { "$ref": "#/definitions/stringMap" },
-    "optionalSecretEnv": { "$ref": "#/definitions/stringMap" },
+    "secretEnv": {
+      "allOf": [
+        { "$ref": "#/definitions/stringMap" },
+        {
+          "properties": {
+            "SUPABASE_SERVICE_ROLE_KEY": false,
+            "LOG_FORMAT": false,
+            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
+          }
+        }
+      ]
+    },
+    "optionalSecretEnv": {
+      "allOf": [
+        { "$ref": "#/definitions/stringMap" },
+        {
+          "properties": {
+            "SUPABASE_SERVICE_ROLE_KEY": false,
+            "LOG_FORMAT": false,
+            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
+          }
+        }
+      ]
+    },
     "secretFiles": { "$ref": "#/definitions/stringMap" },
     "secrets": {
       "type": "object",

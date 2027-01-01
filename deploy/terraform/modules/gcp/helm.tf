@@ -116,8 +116,8 @@ locals {
 
   helm_values = {
     caCertificates = join("\n", [for c in data.google_sql_ca_certs.this.certs : trimspace(c.cert)])
-    # Google's load balancers append two addresses to X-Forwarded-For: the client's and their own.
-    config       = { RATE_LIMIT_TRUSTED_PROXY_HOPS = "2" }
+    # Google's load balancers append to X-Forwarded-For. The service trusts the first value, which
+    # the client can set, so leave RATE_LIMIT_TRUST_FORWARDED_FOR false.
     nodeSelector = { "kubernetes.io/arch" = "amd64" }
     # Autopilot accepts between 1 and 6.5 GiB of memory per CPU.
     resources = {

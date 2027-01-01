@@ -164,6 +164,12 @@ Developer Browser ---> Caddy Container (caddy:2-alpine, tls internal on :8443)
 
 ---
 
+## Production deployment
+
+Install files for AWS, Google Cloud, Azure, an existing cluster, k3s, RKE2, Compose, and systemd are in [`deploy/`](deploy/). Start with [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). The production image stays one unprivileged process. Terminate TLS on the load balancer or on a separate proxy. Do not put Caddy, Nginx, or any other proxy in that image.
+
+---
+
 ## 🛡️ Production vs. Development Separation Matrix
 
 | Feature | Production Container (`Dockerfile`) | Development Stack (`Dockerfile.dev`) | Local Prod Stack (`make prod-run`) |

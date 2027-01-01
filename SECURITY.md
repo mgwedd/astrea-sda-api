@@ -28,3 +28,7 @@ We will acknowledge receipt of your report within 48 hours and provide updates o
 
 ### 3. Rate Limiting & Compute Shielding
 - Heavy astrodynamics compute endpoints are protected by static complexity evaluation ($O(1)$ Gatekeeper), global concurrency semaphores, and per-user identity quotas (`DashMap<String, Arc<Semaphore>>`).
+
+### 4. Deployment and compliance
+
+Production install files are in [`deploy/`](deploy/). [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) records what those files configure and which FedRAMP and DoD controls they do not meet. Nothing in that note is an authorization. Token signing in this build uses `ring`, not a FIPS-validated module.

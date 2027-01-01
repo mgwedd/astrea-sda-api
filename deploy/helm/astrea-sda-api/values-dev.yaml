@@ -4,7 +4,6 @@ replicaCount: 1
 config:
   ASTREA_ENV: development
   RUST_LOG: debug
-  LOG_FORMAT: text
   MAX_EXPRESS_CORES: "1"
   AUTH_ALLOW_SIGNUP: null
 secrets:

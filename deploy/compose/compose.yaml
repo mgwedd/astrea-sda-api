@@ -59,7 +59,8 @@ services:
       PORT: "8080"
       RSA_PRIVATE_KEY_FILE: /run/secrets/rsa_private
       RSA_PUBLIC_KEY_FILE: /run/secrets/rsa_public
-      RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
+      # Caddy replaces X-Forwarded-For (see Caddyfile) and is the only publisher of port 8080.
+      RATE_LIMIT_TRUST_FORWARDED_FOR: "true"
     # The service reads these three from the environment only. Setting them here keeps them out of
     # .env and `docker inspect`.
     command:

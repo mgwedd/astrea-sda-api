@@ -23,8 +23,9 @@ check service authorizations; the providers' lists change, so check them yoursel
 
 **Application**
 
-1. **Cryptography is not FIPS 140 validated.** Tokens are signed with AWS-LC in its ordinary, non-FIPS build. TLS to PostgreSQL uses ring, and TLS to
-   Redis uses the image's OpenSSL. Passwords are hashed with Argon2id, which is not a FIPS-approved algorithm. FIPS nodes and endpoints do not
+1. **Cryptography is not FIPS 140 validated.** Access tokens are signed by `jsonwebtoken` with the `ring` crate (`Cargo.lock`). This build does not
+   depend on `aws-lc-rs`, so it is not an AWS-LC FIPS module and not a non-FIPS AWS-LC build either. TLS to PostgreSQL uses `ring` through rustls.
+   TLS to Redis uses the image's OpenSSL. Passwords are hashed with Argon2id, which is not a FIPS-approved algorithm. FIPS nodes and endpoints do not
    change this.
 2. **No multi-factor or federated sign-in** (PIV, CAC, OIDC, SAML). Tokens can be bound to a client certificate that your proxy verifies.
 3. **No account management.** Accounts are created by sign-up or at startup, and changed or removed in SQL. There is no expiry, inactivity
@@ -58,7 +59,7 @@ A map of who does what, not a statement that a control is met. Numbers refer to 
 | Family | Deployment configures | Application does | You still own |
 | --- | --- | --- | --- |
 | **AC** Access control | Default-deny network policy; private endpoints; no public database or cache; workload identities limited to what they use; no service account token in pods | Roles and scopes per action (AC-3, AC-6); ten failed sign-ins lock an account for 15 minutes (AC-7); tokens expire (AC-12) | Account lifecycle (AC-2: gaps 3, 4); banner (AC-8: gap 7); cloud and cluster roles; remote access |
-| **AU** Audit | Kubernetes audit, control-plane, flow and database logs, encrypted with your key, kept for `log_retention_days`; JSON output | Audit events for authentication and denied actions; request ids (AU-2, AU-3: gap 6) | Shipping and retention of container logs (AU-4, AU-11: gap 9); review and alerting (AU-6); protection from administrators (AU-9); time source (AU-8) |
+| **AU** Audit | Kubernetes audit, control-plane, flow and database logs, encrypted with your key, kept for `log_retention_days` | Audit events for authentication and denied actions as plain tracing text on standard output (not JSON; the service does not read `LOG_FORMAT`); request ids (AU-2, AU-3: gap 6) | Shipping and retention of container logs (AU-4, AU-11: gap 9); review and alerting (AU-6); protection from administrators (AU-9); time source (AU-8) |
 | **CM** Configuration | Everything as code; images by digest; locked provider versions; checksums for offline downloads; `restricted` pods; CIS profile on RKE2 | Refuses to start with unsafe or invalid settings; dependencies pinned by `Cargo.lock` | Change approval; host baseline and STIGs (CM-6); inventory (CM-8: gap 8) |
 | **IA** Identification | Generated credentials, kept out of the Terraform plan and state except gap 15 | Passwords of 12 to 128 characters, stored as Argon2id; RS256 tokens; machine clients with their own keys | MFA and federation (IA-2: gap 2); authenticator lifecycle (IA-5); validated modules (IA-7: gap 1) |
 | **SC** Communications | TLS 1.2 or later at the load balancer; customer-managed keys for secrets, database, cache and logs (SC-12, SC-28); segmentation (SC-7); FIPS endpoints and nodes as options | Limits on rate, request size, time and computation (SC-5); security headers | Validated cryptography (SC-13: gap 1); traffic inside the cluster (SC-8: gaps 10, 11); certificates (SC-17); DDoS protection and WAF; disk encryption on site |
@@ -75,7 +76,7 @@ Policy, training, personnel, physical and incident-response families are entirel
 3. Set `log_retention_days` to your records schedule, and install a log agent **before** go-live.
 4. Pull images from your accredited registry, by digest, after scanning. Rebuild on an approved base image if you must
    ([how](DEPLOYMENT.md#air-gapped-sites)).
-5. Keep `AUTH_ALLOW_SIGNUP=false`, `LOG_FORMAT=json` and a short `ACCESS_TOKEN_TTL_SECS`.
+5. Keep `AUTH_ALLOW_SIGNUP=false` and a short `ACCESS_TOKEN_TTL_SECS`. `RUST_LOG` sets the tracing level. The service does not read `LOG_FORMAT`.
 6. Load the catalogue from reviewed files or an internal mirror instead of the internet.
 7. Block `/docs` and, if unused, `/viewer` at the proxy.
 8. Keep Terraform state in an encrypted bucket with restricted access and versioning.

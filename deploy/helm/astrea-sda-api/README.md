@@ -32,8 +32,9 @@ helm upgrade --install astrea deploy/helm/astrea-sda-api -n astrea \
 helm -n astrea test astrea
 ```
 
-`my-values.yaml` must at least say how traffic arrives: `ingress` (or `httpRoute`),
-`networkPolicy.ingressFrom` and `config.RATE_LIMIT_TRUSTED_PROXY_HOPS`.
+`my-values.yaml` must at least say how traffic arrives: `ingress` (or `httpRoute`) and
+`networkPolicy.ingressFrom`. Leave `config.RATE_LIMIT_TRUST_FORWARDED_FOR` false unless the
+proxy replaces `X-Forwarded-For` (see below).
 
 ## Secret keys
 
@@ -44,20 +45,21 @@ helm -n astrea test astrea
 | `redis-url` | `redis.mode=external` |
 | `postgres-password`, `redis-password` | the matching `bundled` mode; letters, digits and `-_.~` only |
 | `bootstrap-admin-email`, `bootstrap-admin-password` | first start; remove afterwards, because they reset that account on every start |
+| `supabase-anon-key` | `postgres.mode=none` in production, as `secretEnv.SUPABASE_ANON_KEY`. Also set `config.SUPABASE_URL`. The service does not read `SUPABASE_SERVICE_ROLE_KEY` |
 
 ## Client addresses
 
-`RATE_LIMIT_TRUSTED_PROXY_HOPS` is the number of `X-Forwarded-For` entries added by your own proxies.
+`RATE_LIMIT_TRUST_FORWARDED_FOR` is a boolean. Unset or `false` (the default) ignores
+`X-Forwarded-For` and `X-Real-IP`, so every client shares the pod's peer address. `true` uses
+the first address in `X-Forwarded-For`. The service does not count proxy hops, and it does not
+read `RATE_LIMIT_TRUSTED_PROXY_HOPS` or `LOG_FORMAT`.
 
-| In front of the pod | Hops |
-| --- | --- |
-| Nothing (port-forward, ClusterIP callers) | 0 |
-| AWS ALB, Traefik, Envoy-based gateways | 1 |
-| Google Cloud Application Load Balancer (appends the client address and its own) | 2 |
-| A CDN or outer load balancer plus one of the above | one more |
+Set `true` only when the proxy deletes any client-supplied `X-Forwarded-For` and writes the real
+client address. The Compose Caddyfile does that. AWS, Google Cloud, Azure and Traefik append, so
+`true` lets a caller choose its rate-limit key. Leave it `false` there.
 
-An in-cluster proxy only sees real client addresses when its own Service uses
-`externalTrafficPolicy: Local` (or PROXY protocol). Otherwise it reports a node address.
+`externalTrafficPolicy: Local` makes the proxy see the client as its TCP peer. The API pod still
+sees the proxy, unless the header rule above is met. Audit events do not include the client address.
 
 ## Behaviour to know
 

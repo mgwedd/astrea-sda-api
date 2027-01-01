@@ -47,8 +47,8 @@ extraObjects:
 # express + heavy + 1 = 3 cores. Raise all three on larger machines.
 config:
   MAX_EXPRESS_CORES: "1"
-  # Traefik.
-  RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"
+  # Traefik appends to X-Forwarded-For. Leave RATE_LIMIT_TRUST_FORWARDED_FOR false:
+  # the service would trust the client-supplied first address.
 resources:
   requests: {cpu: "1", memory: 512Mi}
   limits: {cpu: "3", memory: 1Gi}

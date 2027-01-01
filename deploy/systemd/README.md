@@ -5,13 +5,14 @@ optionally Redis. Needs systemd 250 or later: RHEL 9, Debian 12, Ubuntu 24.04. T
 
 ## Binary
 
-The image build produces a statically linked binary. Copy it out on a machine with Docker, for the host's architecture:
+Copy the binary out of the image on a machine with Docker, for the host's architecture. Check `file` and `ldd` before you install it: this build is Alpine, and it is not promised to be a static glibc binary.
 
 ```sh
 docker build --platform linux/amd64 -t astrea-sda-api:0.1.0 .      # from the repository root
 id=$(docker create --platform linux/amd64 astrea-sda-api:0.1.0)
 docker cp "$id:/app/astrea-sda-api" . && docker rm "$id"
-file astrea-sda-api                                                 # must say "statically linked"
+file astrea-sda-api
+ldd astrea-sda-api || true                                          # exit 1 here means a static binary
 ```
 
 ## Install, as root
@@ -34,9 +35,10 @@ The service creates its tables.
 
 ## Proxy
 
-It must terminate TLS 1.2 or later, set or append `X-Forwarded-For`, and remove `X-Client-Cert-Fingerprint` and
-`X-Client-Cert-Hash` from requests. [compose/Caddyfile](../compose/Caddyfile) is a starting point: replace
-`api:8080` with `127.0.0.1:8080`.
+It must terminate TLS 1.2 or later and remove `X-Client-Cert-Fingerprint` and `X-Client-Cert-Hash` from
+requests. To give each client its own rate limit, the proxy must replace `X-Forwarded-For` (not append
+the client's value) and `RATE_LIMIT_TRUST_FORWARDED_FOR` must be `true`. [compose/Caddyfile](../compose/Caddyfile)
+is a starting point: replace `api:8080` with `127.0.0.1:8080`.
 
 ## Operate
 
