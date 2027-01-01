@@ -178,22 +178,151 @@ field values. SGP4 itself is only checked to 0.05° near epoch.
 
 ## 7. Status
 
-Closed on this branch: catalogue numbers that could be a truncated 9-digit id are quarantined (1); the listener caps connections and
-stops a slow header read (3); the catalogue cache is process-local and computed results are keyed by content revision (4, 8, 13, 27);
-an assertion is spent once in Postgres or Redis, and only in memory when neither is configured (5); password hashes that are not
-argon2id become `!` (6); catalogue and account pools time out, and database outages are 503 (7); sync time reads are errors, not a
-missing timestamp (9); ten failures from one client address lock that pair, and many addresses only slow the account (10, 11);
-a sync answers per group, holds the group lock, and skips freshness for a directory feed (14, 15, 32); compute quota and a full
-lane send `Retry-After` (19); non-JSON errors become `ErrorResponse`, and 401 carries `WWW-Authenticate` (20); each request is
-logged at info with status and latency (21); feed and Supabase errors omit the URL (23, 24); a wrong Supabase password is not a
-store outage (25); password hashing waits at most two seconds for a permit (26); batch upserts are one statement (28); `/ready`
-checks storage and the account store, and reuses the answer for a second (33); an unknown role and a half-set Supabase pair fail
-startup (35); Redis refuses eviction and workstation stacks trust one proxy hop (36); browsers can read the rate-limit and request-id
-headers (37); `x-request-id` must be a short token (39); a `clientId` cannot be an email address (40); CI installs Fern and the
-Railway CLI from a lockfile (41). `NOT NULL` columns during a rolling deploy, and anon-key reads that skip the API, are documented
-(29, 34). HSTS is one year and does not cover subdomains (38).
+Read from the tree after the security merge (`cf302c5`), the physics merge (`3130b35`) and the deployment merge. Each line was
+checked against the code named in the finding, or against the module that replaced it. Nothing in this section was reproduced on
+a running server. "Fixed" means the defect described above is not what the code does now. "Partial" means a stated part remains.
+"Open" means the finding still describes the code, or the behaviour was left as a product limit.
 
-Left open on purpose: compute starvation (2) and the maneuver and anomaly reactor (12) are outside this change. CI builds and
-smoke-tests the image locally; Railway rebuilds from the Dockerfile because no registry is configured (16). Signup returns a token
-only for a new address, and it is off in production by default (22). There is no metrics stack and no version endpoint (21). TLE
-history is kept, because deleting it would change maneuver and anomaly results (30).
+### Authentication and HTTP (SEC)
+
+| ID | Status | What the code does now |
+|---|---|---|
+| SEC-1 | Fixed | Signup ignores any caller role and creates a viewer (`src/auth/handlers.rs`). |
+| SEC-2 | Fixed | A missing or unreachable database stops startup. The `password123` accounts exist only with `ASTREA_ENV=development`. |
+| SEC-3 | Fixed | Passwords are argon2id. A hash that is not argon2id is stored as `!` and cannot log in. |
+| SEC-4 | Fixed | Token exchange accepts only clients in `M2M_CLIENTS_FILE`, each verified with its own key, with `aud`, `iss`, `exp` and a single-use `jti`. |
+| SEC-5 | Partial | The certificate header is ignored unless `MTLS_TRUSTED_CERT_HEADER=true`, and the bundled Caddyfile strips it. A proxy that does not overwrite the header is still trusted when the flag is on. |
+| SEC-6 | Fixed | Every request is limited in process first. Redis is optional and a Redis failure does not turn the limit off. |
+| SEC-7 | Fixed | Production refuses to start without one matching pair of at least 2048 bits. Keys are loaded at startup. |
+| SEC-8 | Fixed | `iss`, `aud`, `exp` and `nbf` are required. Leeway is 30 seconds. |
+| SEC-9 | Partial | Issued tokens last one hour by default. There is still no revocation list, `jti` on access tokens, `kid` or overlap during key rotation. |
+| SEC-10 | Fixed | `RATE_LIMIT_TRUSTED_PROXY_HOPS` counts from the right. The old boolean stops startup. |
+| SEC-11 | Fixed | Redis URLs are redacted before they are logged (`src/config.rs` `redact_url`). |
+| SEC-12 | Partial | Client responses use `ErrorResponse` and omit upstream URLs. Some internal errors are still one string, not a typed code. |
+| SEC-13 | Fixed | Login of an unknown user verifies a dummy argon2id hash. Signup does not say why an address was refused. |
+| SEC-14 | Fixed | `has_scope` is called from the role check on each route. |
+| SEC-15 | Fixed | `POST /v1/scenes` requires a viewer token. Any authenticated role can still create a scene. |
+| SEC-16 | Partial | The role is read from `app_metadata`, not `user_metadata`. Supabase tokens are still not the API's RS256 tokens; the API issues its own. |
+| SEC-17 | Open | The `users` table is created by `migrations/`. Row-level security on that table was not re-checked as present. |
+| SEC-18 | Fixed | Requests time out (`REQUEST_TIMEOUT_SECS`, default 60). The listener stops a header read after 10 seconds and caps connections at 256. Redis calls time out. |
+| SEC-19 | Fixed | The viewer does not use `innerHTML`. |
+| SEC-20 | Fixed | Responses set HSTS (one year, this host only), `nosniff`, `X-Frame-Options: DENY`, a CSP and `Cache-Control: no-store`. CORS is off unless `CORS_ALLOWED_ORIGINS` is set. |
+| SEC-21 | Fixed | An empty `VIEWER_ASSETS_DIR` does not serve the working directory (`src/viewer.rs`). |
+| SEC-22 | Partial | Authentication decisions are logged on `astrea::audit`, with the client address. Catalogue changes are not. |
+| SEC-23 | Open | Any editor can change any satellite. There is no ownership model. |
+| SEC-24 | Fixed | Passwords are 12 to 128 characters. |
+| SEC-25 | Fixed | Compose passwords come from secrets or `.env`, Redis requires a password, and published ports bind `127.0.0.1` on the workstation stacks. |
+| SEC-26 | Partial | Leeway is 30 seconds. Certificate binding still depends on the proxy header (SEC-5). |
+| SEC-27 | Fixed | `/v1/auth/token` accepts JSON and `application/x-www-form-urlencoded`. |
+| SEC-28 | Partial | Password, client-assertion and bearer fields use a handwritten `Debug` that prints `<redacted>` (`debug_output_never_contains_a_secret`). `.env` and `.env.*` are git-ignored, with `.env.example` kept. Signup and login still write the email as the audit `subject`. |
+
+### Request path (REQ)
+
+| ID | Status | What the code does now |
+|---|---|---|
+| REQ-1 | Fixed | Rayon jobs use `catch_unwind`. A panic becomes 500 for that job. |
+| REQ-2 | Fixed | A non-positive conjunction window is rejected. Cost uses the clamped duration, not zero. |
+| REQ-3 | Partial | Cancelling a job, or the 25 second job limit, cancels its token and holds the lane until the job returns. Routes that never poll the token can still run to the next poll. |
+| REQ-4 | Partial | Scene labels and sensor names are length-checked before the job. The amplification bound was not re-measured. |
+| REQ-5 | Open | Supabase non-2xx handling was not re-read past the service-role warning. Treat an empty catalogue from Supabase as unverified. |
+| REQ-6 | Partial | Computed results are keyed by satellite content. Conjunction and decay keys were not re-derived here. |
+| REQ-7 | Fixed | Observer latitude, longitude and altitude are range-checked. Altitude is metres, including Doppler (`alt`, not `alt_km`). |
+| REQ-8 | Partial | `maxDistanceKm` must be finite and positive, and results are capped by `limit`. A large but legal threshold still screens every pair inside it. |
+| REQ-9 | Partial | Over-cost searches return 422. The apogee/perigee shell prefilter exists. The old "500 at 646 satellites" number was not re-run. |
+| REQ-10 | Partial | CZML pass sampling widens the step so a pass stays within the sample cap. A cap miss is still an error. |
+| REQ-11 | Partial | Propagation more than 365 days from the element-set epoch is refused. Inside that window a deep-space step count was not re-measured. |
+| REQ-12 | Fixed | The L1 cache is bounded by bytes (`l1_is_bounded_by_bytes_not_entries`). |
+| REQ-13 | Open | The off-by-one sample count was not re-checked. |
+| REQ-14 | Partial | Release builds enable overflow checks, so a wrapping duration panics into the job's `catch_unwind` instead of wrapping. |
+| REQ-15 | Open | Horizon-mask cost was not re-checked. |
+| REQ-16 | Partial | A bad element set is reported in `skipped` on catalogue scans. A sensor schedule that still fails the whole request was not re-checked. |
+| REQ-17 | Open | Catalogue routes still load the catalogue for the scan. |
+| REQ-18 | Partial | `ErrorResponse` is the HTTP error body. Substring matching of "not found" was not re-checked on every cache path. |
+| REQ-19 | Partial | Overhead returns 200 with `satellite: null` and `skipped`. Next-visible returns null pass fields when nothing qualifies. |
+| REQ-20 | Partial | Out-of-range observer coordinates are 400. Some search windows are still clamped and the clamp is returned on the response. |
+| REQ-21 | Fixed | Doppler takes `alt` in metres, the same unit as the other observer routes. Unknown query names are still ignored by serde. |
+| REQ-22 | Partial | The default quota is still 5 against 3 express and 1 heavy lane. One user cannot hold every slot of a lane. |
+| REQ-23 | Partial | 429 and 503 carry `Retry-After`. OpenAPI coverage of every status was not re-counted. |
+| REQ-24 | Fixed | A cached computation is not refused because another user's quota is exhausted. |
+| REQ-25 | Partial | `format` must be one of the listed values. Duplicate sensor ids and mask azimuth were not re-checked. |
+| REQ-26 | Open | Whether `execute_compute` is still unused outside tests was not re-checked. |
+| REQ-27 | Open | The collision-probability route still runs the quadrature on the compute pool; the step count was not re-counted. |
+
+### Astrodynamics (PHY)
+
+| ID | Status | What the code does now |
+|---|---|---|
+| PHY-1 | Partial | Catalogue scans list objects they could not evaluate in `skipped` and set `isComplete`. A failure is no longer dropped with `.ok()` on the paths the physics commit rewrote. |
+| PHY-2 | Partial | A non-finite probability is an error. Dilution sets `isDiluted` and `maxCollisionProbability` instead of "Negligible". A slow encounter is "Indeterminate". The miss angle is not silently 0 when the axes differ. The short-encounter model itself is unchanged. |
+| PHY-3 | Fixed | A non-finite state or a state inside the Earth is an error, including the word "decayed". |
+| PHY-4 | Partial | Times more than 365 days from the element-set epoch are 422. There is still no staleness field, and 365 days is a fixed cap, not an operator setting (section 6). |
+| PHY-5 | Open | The TCA bracket tolerance was not re-measured against the 0.1 second finding. |
+| PHY-6 | Fixed | Screening keeps every local minimum and returns the closest `limit`, with `isTruncated` when more exist. |
+| PHY-7 | Fixed | Maneuvers and anomalies read `tle_history`. Fewer than two element sets is an error, not "0 detected". `InsufficientData` is the status when there are not enough residuals for a verdict. |
+| PHY-8 | Open | The transit sample grid was not re-measured. |
+| PHY-9 | Fixed | Lunar position uses the Meeus truncated series in `src/services/lunar.rs`. The formula note says about 10 arcseconds, not the old 1.27 degree drop. |
+| PHY-10 | Partial | Pass edges are bisected. Whether peaks between samples are refined, and whether passes under 10 seconds are kept, was not re-measured. |
+| PHY-11 | Open | Decay bands still describe perigee, not a computed lifetime. |
+| PHY-12 | Fixed | `visualMagnitude` is gone. Magnitude is not computed. |
+| PHY-13 | Partial | Visibility is checked on a grid across the pass, not only at peak elevation, and a geometry failure is an error. |
+| PHY-14 | Open | Mount-rate sampling near zenith was not re-measured. |
+| PHY-15 | Open | Terrain samples between mask checks were not re-measured. |
+| PHY-16 | Open | SGP4 still uses the constants the crate was built with. The WGS-72 versus WGS-84 difference is unchanged. |
+| PHY-17 | Open | The Foster quadrature collapse for a tiny sigma was not re-checked. The hard-body radius no longer has a silent default on the request when the caller omits a required sigma. |
+| PHY-18 | Partial | Non-finite geometry is an error on the paths the physics commit rewrote. A default footprint or period was not re-searched. |
+| PHY-19 | Open | Handover overlap for nested passes was not re-checked. |
+| PHY-20 | Partial | Residuals are unset until three prior rates exist. The threshold values were not given a noise basis. |
+| PHY-21 | Partial | Relative-motion responses no longer claim a docking box from a single TLE pair in the formula note. The 0.1 m/s rounding was not re-checked. |
+| PHY-22 | Fixed | GeoJSON positions use metres. |
+| PHY-23 | Open | Bowring, ΔAT and refraction were not changed. |
+| PHY-24 | Partial | `ASTRODYNAMICS_FORMULAS.md` was rewritten with the physics fixes. A fresh 18-way diff against the code was not repeated here. |
+
+### Data and ingestion (DATA)
+
+| ID | Status | What the code does now |
+|---|---|---|
+| DATA-1 | Fixed | Postgres or Supabase that cannot be reached stops startup. Memory is development only. |
+| DATA-2 | Partial | The catalogue cache is process-local. Shared Redis still holds computed results; a development process pointed at a shared Redis was not re-tested. |
+| DATA-3 | Fixed | Satellites are unique by catalogue number. |
+| DATA-4 | Fixed | Numbers from 100000 to 339999 are stored in Alpha-5 form and resolved before SGP4. They are not reduced modulo 100000. |
+| DATA-5 | Partial | A sync reports `rejectedCount` per group. Whether a zero-record feed is still a successful sync was not re-read. |
+| DATA-6 | Partial | Ingest validation rejects element sets and counts them. Create and update validation was not re-read field by field. |
+| DATA-7 | Open | Whether an older element set can replace a newer one was not re-read. |
+| DATA-8 | Partial | The background interval is six hours. A silent worker death and non-ASCII slicing were not re-checked. |
+| DATA-9 | Partial | Element sets record source and fetch time on the migration path described in DOCKER.md. Concurrent sync locking was not re-read. |
+| DATA-10 | Open | TLE history is kept. Deleting it would change maneuver and anomaly results. |
+| DATA-11 | Fixed | `DISCOVERY_FEED_URL` or `DISCOVERY_FEED_DIR` can replace CelesTrak. |
+| DATA-12 | Open | Whether PATCH can splice line 1 and line 2 was not re-read. |
+| DATA-13 | Partial | Redis reconnects in the background and calls time out. Invalidation across replicas was not re-tested. |
+| DATA-14 | Fixed | Startup applies `migrations/` with sqlx. Supabase still cannot; the operator applies them. |
+| DATA-15 | Open | `sslmode` is the operator's string. Plain `redis://` is still accepted. |
+| DATA-16 | Partial | Batch upserts are one statement. Group sync atomicity was not re-read. |
+| DATA-17 | Open | TLE exponent formatting of edge values was not re-checked. |
+| DATA-18 | Open | Redirect and response-size behaviour of the feed client was not re-checked. |
+| DATA-19 | Fixed | An undecodable cached value is a miss and is overwritten. |
+| DATA-20 | Open | Deletes still cascade history, and there is no statement timeout in the finding's sense. |
+| DATA-21 | Open | Whether tests still read ambient `POSTGRES_URI` was not re-checked. |
+| DATA-22 | Open | `cargo-husky` is still a dev-dependency. The other named crates were not re-audited. |
+
+### Build, deploy and docs (OPS)
+
+| ID | Status | What the code does now |
+|---|---|---|
+| OPS-1 | Fixed | `/health` and `/ready` exist and are what the image and Railway check. |
+| OPS-2 | Fixed | `/docs` redirects to the self-hosted Swagger UI. Nothing is loaded from a CDN. |
+| OPS-3 | Fixed | `utoipa-swagger-ui` is built with the `vendored` feature. |
+| OPS-4 | Partial | Actions and tools are pinned in the current CI file. A line-by-line token-permission pass was not repeated. |
+| OPS-5 | Open | Railway rebuilds from the Dockerfile. Images are not signed and no SBOM is published. |
+| OPS-6 | Fixed | `make deny` and `deny.toml` check advisories, licences and sources. |
+| OPS-7 | Fixed | Invalid settings stop startup instead of falling back. The default port is 8080. |
+| OPS-8 | Fixed | The process drains for `SHUTDOWN_GRACE_SECS` (default 25) on SIGTERM. |
+| OPS-9 | Partial | Each request is logged at info with status and latency, and `LOG_FORMAT=json` exists. There is no metrics endpoint and no version endpoint. |
+| OPS-10 | Partial | Base images are pinned by digest, the image build fails on a failing test, and `.dockerignore` exists. Compose hardening of every file was not re-listed. |
+| OPS-11 | Partial | CI jobs are read-only unless they publish, and pull requests cannot release. The rest of the finding was not re-walked. |
+| OPS-12 | Partial | Token signing moved from jsonwebtoken 9 and `ring` to jsonwebtoken 10 with non-FIPS `aws-lc-rs`. `ring` remains on the rustls path to PostgreSQL. `cargo deny` is the advisory check. |
+| OPS-13 | Fixed | The Cesium download is pinned and checked; see the viewer hardening merge. |
+| OPS-14 | Open | `Cargo.toml` is still 0.1.0 and does not follow the git tags. |
+| OPS-15 | Partial | `make openapi` fails when `api-docs/openapi.json` is stale. The other named tests were not each re-opened. |
+| OPS-16 | Partial | README, DOCKER, SECURITY and the deploy notes were rewritten against the code in this integration. A claim that still names `RATE_LIMIT_TRUST_FORWARDED_FOR` as a live setting is a bug. |
+
+Section 6 is unchanged: signup in production, the machine-client list, which proxy may set the certificate header, the plaintext-password migration, and a TLE age below 365 days are still the owner's choices.

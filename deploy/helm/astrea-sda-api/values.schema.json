@@ -38,8 +38,8 @@
             "REDIS_URL": false,
             "SUPABASE_ANON_KEY": false,
             "SUPABASE_SERVICE_ROLE_KEY": false,
-            "LOG_FORMAT": false,
-            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
+            "RATE_LIMIT_TRUST_FORWARDED_FOR": false,
+            "TRUST_FORWARDED_FOR": false
           }
         }
       ]
@@ -50,9 +50,8 @@
         { "$ref": "#/definitions/stringMap" },
         {
           "properties": {
-            "SUPABASE_SERVICE_ROLE_KEY": false,
-            "LOG_FORMAT": false,
-            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
+            "RATE_LIMIT_TRUST_FORWARDED_FOR": false,
+            "TRUST_FORWARDED_FOR": false
           }
         }
       ]
@@ -62,9 +61,8 @@
         { "$ref": "#/definitions/stringMap" },
         {
           "properties": {
-            "SUPABASE_SERVICE_ROLE_KEY": false,
-            "LOG_FORMAT": false,
-            "RATE_LIMIT_TRUSTED_PROXY_HOPS": false
+            "RATE_LIMIT_TRUST_FORWARDED_FOR": false,
+            "TRUST_FORWARDED_FOR": false
           }
         }
       ]

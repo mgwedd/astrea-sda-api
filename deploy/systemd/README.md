@@ -36,8 +36,9 @@ The service creates its tables.
 ## Proxy
 
 It must terminate TLS 1.2 or later and remove `X-Client-Cert-Fingerprint` and `X-Client-Cert-Hash` from
-requests. To give each client its own rate limit, the proxy must replace `X-Forwarded-For` (not append
-the client's value) and `RATE_LIMIT_TRUST_FORWARDED_FOR` must be `true`. [compose/Caddyfile](../compose/Caddyfile)
+requests. To give each client its own rate limit, set `RATE_LIMIT_TRUSTED_PROXY_HOPS` to the number
+of proxies that append to `X-Forwarded-For` (1 when the proxy replaces the header with the client
+address). `RATE_LIMIT_TRUST_FORWARDED_FOR` stops startup. [compose/Caddyfile](../compose/Caddyfile)
 is a starting point: replace `api:8080` with `127.0.0.1:8080`.
 
 ## Operate

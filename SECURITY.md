@@ -52,7 +52,7 @@ TLS, network isolation, database encryption and backups, secret storage and log 
 
 - Never commit keys or `.env`. Git ignores `.keys/` and `.env`, and the Docker build context excludes them.
 - Do not use the development keys from `.keys/` in a deployment.
-- `/docs` loads a script from a public CDN. Block that path at the proxy where this is not acceptable.
+- `/docs` redirects to the self-hosted Swagger UI. Block that path at the proxy where a public API document is not acceptable.
 
 ## Supply chain
 
@@ -68,4 +68,4 @@ Heavy astrodynamics compute endpoints are protected by static complexity evaluat
 
 ### Deployment and compliance
 
-Production install files are in [`deploy/`](deploy/). [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) records what those files configure and which FedRAMP and DoD controls they do not meet. Nothing in that note is an authorization. Token signing in this build uses `ring`, not a FIPS-validated module.
+Production install files are in [`deploy/`](deploy/). [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) records what those files configure and which FedRAMP and DoD controls they do not meet. Nothing in that note is an authorization. Token signing uses `jsonwebtoken` 10 with `aws-lc-rs` and without its FIPS feature, so this build is not a FIPS-validated module.

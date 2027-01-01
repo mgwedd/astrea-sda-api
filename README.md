@@ -90,7 +90,9 @@ Everything under `/v1` needs a bearer token, except login, signup and token exch
 | `/swagger-ui`, `/docs`, `/api-docs/openapi.json` | Interactive API, reference, OpenAPI document |
 | `/viewer` | CesiumJS globe, see [docs/VIEWER.md](docs/VIEWER.md) |
 
-`/docs` loads its script from a public CDN; the other pages work without internet access.
+`/docs` redirects to the self-hosted Swagger UI. The pages above work without internet access. The Docker image bundles Cesium for `/viewer`.
+
+Observer altitude is in metres (`alt` on queries, `observerAltM` when a response echoes it). Satellite altitude stays in kilometres. Pass and next-visible responses include `bestVisibleTime` and do not include a visual magnitude. Conjunction search returns at most `limit` minima and sets `isTruncated` when more existed. A compute job that runs longer than 25 seconds is answered with 504.
 
 More examples, with `ID` and `TARGET` set to satellite ids from the list:
 

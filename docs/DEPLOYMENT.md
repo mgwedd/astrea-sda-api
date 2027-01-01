@@ -40,12 +40,12 @@ It cannot detect the following. **Check them yourself:**
 
 - [ ] `ASTREA_ENV` is not `development`. That mode has demo accounts with known passwords.
 - [ ] Only the proxy or load balancer can reach port 8080, and it accepts TLS 1.2 or later only.
-- [ ] `RATE_LIMIT_TRUST_FORWARDED_FOR` is `true` only when the proxy replaces `X-Forwarded-For` ([client addresses](../deploy/helm/astrea-sda-api/README.md#client-addresses)). The service does not count hops.
+- [ ] `RATE_LIMIT_TRUSTED_PROXY_HOPS` equals the number of proxies that append to `X-Forwarded-For` ([client addresses](../deploy/helm/astrea-sda-api/README.md#client-addresses)). `0` ignores the header. `RATE_LIMIT_TRUST_FORWARDED_FOR` stops startup.
 - [ ] `MTLS_TRUSTED_CERT_HEADER` is `false`, unless the proxy verifies client certificates and overwrites the headers.
 - [ ] The database connection uses `sslmode=verify-full` when it leaves the host or cluster.
 - [ ] The first administrator's entries were removed after the first start.
 - [ ] Logs are shipped to a store you retain. Audit events have the target `astrea::audit`.
-- [ ] The proxy blocks `/docs` if browsers must not load a script from a public CDN.
+- [ ] The proxy blocks `/docs` and `/swagger-ui` where a public API document is not acceptable. Both are served by the process; `/docs` redirects to Swagger UI.
 - [ ] The image is pinned by digest and was scanned.
 - [ ] Backups run, and you have restored one.
 
@@ -134,7 +134,7 @@ The service needs no internet access at run time. Two features change without it
 - **Catalogue:** copy CelesTrak files into the feed directory, one per group: `stations`, `visual` and `last-30-days` by default, with the
   extension `.json`, `.tle` or `.txt`. They are read at startup and every six hours. Element sets age: replace the files as often as
   your accuracy needs require.
-- **`/docs`:** the page stays empty, because its script comes from a CDN. Use `/swagger-ui`, which the service serves itself.
+- **`/docs`:** redirects to `/swagger-ui`, which the service serves itself. No script is loaded from a CDN.
 
 [deploy/k3s](../deploy/k3s/README.md) has the full procedure, from the bundle on a connected machine to checksums on the target. For
 Compose, move the images with `docker save` and `docker load`. For your own registry, set `image.registry`, and the same under

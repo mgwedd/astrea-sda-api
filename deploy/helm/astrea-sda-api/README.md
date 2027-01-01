@@ -33,8 +33,8 @@ helm -n astrea test astrea
 ```
 
 `my-values.yaml` must at least say how traffic arrives: `ingress` (or `httpRoute`) and
-`networkPolicy.ingressFrom`. Leave `config.RATE_LIMIT_TRUST_FORWARDED_FOR` false unless the
-proxy replaces `X-Forwarded-For` (see below).
+`networkPolicy.ingressFrom`. Leave `config.RATE_LIMIT_TRUSTED_PROXY_HOPS` at `0` until you
+have counted the proxies that append to `X-Forwarded-For` (see below).
 
 ## Secret keys
 
@@ -45,18 +45,21 @@ proxy replaces `X-Forwarded-For` (see below).
 | `redis-url` | `redis.mode=external` |
 | `postgres-password`, `redis-password` | the matching `bundled` mode; letters, digits and `-_.~` only |
 | `bootstrap-admin-email`, `bootstrap-admin-password` | first start; remove afterwards, because they reset that account on every start |
-| `supabase-anon-key` | `postgres.mode=none` in production, as `secretEnv.SUPABASE_ANON_KEY`. Also set `config.SUPABASE_URL`. The service does not read `SUPABASE_SERVICE_ROLE_KEY` |
+| `supabase-anon-key` | `postgres.mode=none` in production, as `secretEnv.SUPABASE_ANON_KEY`. Also set `config.SUPABASE_URL` |
+| `supabase-service-role-key` | The same installs, as `secretEnv.SUPABASE_SERVICE_ROLE_KEY`, when the catalogue must be written. It bypasses row-level security |
 
 ## Client addresses
 
-`RATE_LIMIT_TRUST_FORWARDED_FOR` is a boolean. Unset or `false` (the default) ignores
-`X-Forwarded-For` and `X-Real-IP`, so every client shares the pod's peer address. `true` uses
-the first address in `X-Forwarded-For`. The service does not count proxy hops, and it does not
-read `RATE_LIMIT_TRUSTED_PROXY_HOPS` or `LOG_FORMAT`.
+`RATE_LIMIT_TRUSTED_PROXY_HOPS` is how many proxies append to `X-Forwarded-For`. `0` (the default)
+ignores that header and `X-Real-IP`, so every client shares the pod's peer address. Any other
+count takes the client that many entries from the right. Entries further left are whatever the
+caller sent and are never read. `RATE_LIMIT_TRUST_FORWARDED_FOR` and `TRUST_FORWARDED_FOR` stop
+startup. `LOG_FORMAT` is `text` or `json`.
 
-Set `true` only when the proxy deletes any client-supplied `X-Forwarded-For` and writes the real
-client address. The Compose Caddyfile does that. AWS, Google Cloud, Azure and Traefik append, so
-`true` lets a caller choose its rate-limit key. Leave it `false` there.
+Set the hop count to the number of proxies that append, including one that replaces the header
+with a single client address. The Compose Caddyfile does that, so its stack sets `1`. AWS, Google
+Cloud, Azure and Traefik append; count each of them. A count that is too high lets a caller choose
+the rate-limit key. Audit events include the client address used for the limit.
 
 `externalTrafficPolicy: Local` makes the proxy see the client as its TCP peer. The API pod still
 sees the proxy, unless the header rule above is met. Audit events do not include the client address.
@@ -66,7 +69,7 @@ sees the proxy, unless the header rule above is met. Audit events do not include
 - **Migrations** run when a pod starts. Take a database backup before an upgrade; `helm rollback`
   does not undo a schema change.
 - **Changing the Secret** does not restart pods. Set `secrets.revision` to a new value.
-- **Redis** is contacted once at startup. If it was down then, restart the pods when it is back.
+- **Redis** is retried in the background. While it is down, cache and rate limits stay in the process. Assertions use Postgres when that is the account store.
 - **Bundled PostgreSQL** reads its password only when the volume is first created. To rotate it, run
   `ALTER ROLE astrea PASSWORD '...'` in the pod, then update the Secret and restart.
 - **Bundled stores** use plain TCP inside the cluster, limited by NetworkPolicy. Where encryption in

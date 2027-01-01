@@ -80,22 +80,25 @@ capabilities:
 {{- fail "postgres.mode=none needs config.SUPABASE_URL: production mode refuses in-memory storage" -}}
 {{- end -}}
 {{- if and (eq $v.postgres.mode "none") (not $development) (not (index $v.secretEnv "SUPABASE_ANON_KEY")) -}}
-{{- fail "postgres.mode=none needs secretEnv.SUPABASE_ANON_KEY. The service does not read SUPABASE_SERVICE_ROLE_KEY" -}}
+{{- fail "postgres.mode=none needs secretEnv.SUPABASE_ANON_KEY. Catalogue writes also need secretEnv.SUPABASE_SERVICE_ROLE_KEY" -}}
 {{- end -}}
 {{- if not (kindIs "invalid" (index $v.config "SUPABASE_ANON_KEY")) -}}
 {{- fail "SUPABASE_ANON_KEY is a credential: put it in secretEnv, not config" -}}
 {{- end -}}
-{{- $forbidden := list "LOG_FORMAT" "RATE_LIMIT_TRUSTED_PROXY_HOPS" "SUPABASE_SERVICE_ROLE_KEY" -}}
+{{- if not (kindIs "invalid" (index $v.config "SUPABASE_SERVICE_ROLE_KEY")) -}}
+{{- fail "SUPABASE_SERVICE_ROLE_KEY is a credential: put it in secretEnv, not config" -}}
+{{- end -}}
+{{- $forbidden := list "RATE_LIMIT_TRUST_FORWARDED_FOR" "TRUST_FORWARDED_FOR" -}}
 {{- range $src, $pairs := dict "config" $v.config "discovery.config" $v.discovery.config "discovery.podConfig" $v.discovery.podConfig "secretEnv" $v.secretEnv "optionalSecretEnv" $v.optionalSecretEnv "secretFiles" $v.secretFiles -}}
 {{- range $name, $value := $pairs -}}
 {{- if and (not (kindIs "invalid" $value)) (has $name $forbidden) -}}
-{{- fail (printf "%s.%s is not read by the service (see src/config.rs and src/auth)" $src $name) -}}
+{{- fail (printf "%s.%s stops startup: set RATE_LIMIT_TRUSTED_PROXY_HOPS to the number of proxies that append to X-Forwarded-For (0 ignores the header)" $src $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- range $item := $v.extraEnv -}}
 {{- if has $item.name $forbidden -}}
-{{- fail (printf "extraEnv %s is not read by the service" $item.name) -}}
+{{- fail (printf "extraEnv %s stops startup: use RATE_LIMIT_TRUSTED_PROXY_HOPS" $item.name) -}}
 {{- end -}}
 {{- end -}}
 {{- if and (eq $v.postgres.mode "none") (not $v.config.SUPABASE_URL) (or (gt $maxReplicas 1) (eq $v.discovery.mode "dedicated")) -}}

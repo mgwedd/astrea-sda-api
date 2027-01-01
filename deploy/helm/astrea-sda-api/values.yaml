@@ -42,14 +42,14 @@ autoscaling:
 config:
   # production refuses in-memory storage, missing signing keys and seeded accounts.
   ASTREA_ENV: production
-  # Security events use the log target astrea::audit. The process writes text, not JSON.
-  # RUST_LOG is the tracing filter (there is no LOG_FORMAT). Keep astrea::audit at info.
+  # Security events use the log target astrea::audit and are always written.
+  # RUST_LOG is the tracing filter. LOG_FORMAT is text (default) or json.
   RUST_LOG: info
-  # Trust X-Forwarded-For and X-Real-IP only when every proxy in front deletes the client's
-  # header and sets the real address. The service uses the first address and does not count hops.
-  # Leave this false when the proxy only appends (AWS, Google Cloud, Azure, Traefik): true would
-  # let a client pick its rate-limit key.
-  RATE_LIMIT_TRUST_FORWARDED_FOR: "false"
+  # LOG_FORMAT: text
+  # Proxies that append to X-Forwarded-For. 0 ignores the header and charges the pod's peer,
+  # which is safe when you have not counted the proxies. The client is that many entries from
+  # the right; entries further left are never read. RATE_LIMIT_TRUST_FORWARDED_FOR stops startup.
+  RATE_LIMIT_TRUSTED_PROXY_HOPS: "0"
   AUTH_ALLOW_SIGNUP: "false"
   ACCESS_TOKEN_TTL_SECS: "3600"
   # "true" only behind a proxy that terminates client-certificate TLS, removes
@@ -81,9 +81,10 @@ secretEnv:
   # Required when postgres.mode=external / redis.mode=external.
   POSTGRES_URI: database-url
   REDIS_URL: redis-url
-  # When postgres.mode=none. The anon key only. The service does not read
-  # SUPABASE_SERVICE_ROLE_KEY, and that key must not be placed here.
+  # When postgres.mode=none. The anon key reads; catalogue writes need the service role,
+  # which bypasses row-level security. Put both in this Secret, never in config.
   # SUPABASE_ANON_KEY: supabase-anon-key
+  # SUPABASE_SERVICE_ROLE_KEY: supabase-service-role-key
 
 # Same, but the pod also starts when the key is missing.
 optionalSecretEnv:
@@ -109,8 +110,8 @@ postgres:
   # external: database-url in the Secret points at your PostgreSQL 16.
   # bundled:  one PostgreSQL pod with a volume; the Secret needs postgres-password. For single-site
   #           installs: no replication, and backups are yours to schedule.
-  # none:     Supabase (config.SUPABASE_URL and secretEnv.SUPABASE_ANON_KEY) or ASTREA_ENV=development.
-  #           Do not set SUPABASE_SERVICE_ROLE_KEY. The service never reads it.
+  # none:     Supabase (config.SUPABASE_URL, secretEnv.SUPABASE_ANON_KEY, and
+  #           secretEnv.SUPABASE_SERVICE_ROLE_KEY for writes) or ASTREA_ENV=development.
   mode: external
   bundled:
     image:

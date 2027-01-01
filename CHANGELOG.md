@@ -48,7 +48,12 @@ Security hardening. [DOCKER.md](DOCKER.md#upgrading-to-the-hardened-version) lis
 - CI jobs have read-only access unless they publish. Pull requests cannot release or deploy.
 - `make smoke` only reads.
 - Redis calls have a time limit, so a slow cache no longer holds up requests.
-- `jsonwebtoken` 10 with aws-lc-rs signs and verifies tokens. Other dependencies with known advisories are updated.
+- `jsonwebtoken` 10 with aws-lc-rs (not the FIPS feature) signs and verifies tokens. Other dependencies with known advisories are updated.
+- A compute job waits at most 25 seconds and then answers 504. Waiting for a lane is a separate 30 second limit and answers 503.
+- Pass and next-visible responses include `bestVisibleTime`, the highest optically visible instant. They no longer include `visualMagnitude`; magnitude is not computed.
+- Observer altitude is metres (`alt` on the query, `observerAltM` on pass responses). Doppler used to take `alt_km`. Satellite heights stay in kilometres.
+- Conjunction search takes `limit` and sets `isTruncated` when more minima were found than are returned. A missing miss angle is no longer treated as 0 when the two covariance axes differ.
+- The viewer opens a conjunction scene at the closest approach. The marker packet carries `closestApproachTime` and `missDistanceKm`. The sphere is a miss-distance scale, not a keep-out volume.
 
 ### Fixed
 - Conjunction screening, passes, transits and look angles return errors where they used to substitute defaults.
@@ -101,7 +106,7 @@ Security hardening. [DOCKER.md](DOCKER.md#upgrading-to-the-hardened-version) lis
 ### Security
 - **Authentication**: Enforced Bearer JWT authentication across all operational satellite, astrodynamics, and pipeline endpoints with granular RBAC enforcement (`viewer` for queries, `editor` for writes, `admin` for deletions and pipeline sync).
 - **Strict Defense-in-Depth Auth**: Enforced Bearer JWT authentication across all 18 operational satellite, astrodynamics, and pipeline endpoints with granular RBAC enforcement (`viewer` for queries, `editor` for writes, `admin` for deletions and pipeline sync).
-- **Deployment configuration**: Removed `LOG_FORMAT` and `RATE_LIMIT_TRUSTED_PROXY_HOPS`. The service does not read them. Rate limits trust `X-Forwarded-For` only when `RATE_LIMIT_TRUST_FORWARDED_FOR=true`, and only the first address. Supabase production installs take `SUPABASE_ANON_KEY` from a Secret. The service does not read `SUPABASE_SERVICE_ROLE_KEY`. Compliance notes state that token signing uses `ring`, not an AWS-LC FIPS build.
+- **Deployment configuration**: Production install files live under `deploy/`. The settings the current process reads are in Unreleased above, including `RATE_LIMIT_TRUSTED_PROXY_HOPS`, `LOG_FORMAT` and `SUPABASE_SERVICE_ROLE_KEY`.
 
 ---
 

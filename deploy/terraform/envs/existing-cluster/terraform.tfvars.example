@@ -6,7 +6,8 @@ image = {
 }
 
 helm_values = [<<-YAML
-  # Leave RATE_LIMIT_TRUST_FORWARDED_FOR false unless the ingress replaces X-Forwarded-For.
+  # Default RATE_LIMIT_TRUSTED_PROXY_HOPS=0 ignores X-Forwarded-For. Set it to how many
+  # proxies append (1 for Traefik alone). RATE_LIMIT_TRUST_FORWARDED_FOR stops the process.
   ingress:
     enabled: true
     className: traefik
