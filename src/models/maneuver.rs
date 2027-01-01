@@ -30,7 +30,7 @@ pub struct DetectedManeuver {
     pub window_start: DateTime<Utc>,
     pub window_end: DateTime<Utc>,
     /// Observed Brouwer mean semi-major axis minus the value predicted by the median of the
-    /// earlier da/dt samples, in km. Present only once three earlier rates exist.
+    /// earlier da/dt samples, in km. Present only once three earlier intervals of at least half a day exist.
     pub semi_major_axis_residual_km: f64,
     /// Observed mean inclination minus the value predicted by the median of the earlier di/dt
     /// samples, in degrees.
@@ -46,7 +46,7 @@ pub struct ManeuversResponse {
     pub tle_epochs_analyzed: usize,
     pub total_maneuvers_detected: usize,
     pub maneuvers: Vec<DetectedManeuver>,
-    /// Windows that meet a threshold before three earlier element rates exist, so drag cannot
+    /// Windows that meet a threshold before three earlier intervals of at least half a day exist, so drag cannot
     /// yet be separated from a burn. They are not counted in `totalManeuversDetected`. The
     /// changes are raw element differences, not detrended residuals.
     pub undetermined_windows: Vec<UndeterminedWindow>,

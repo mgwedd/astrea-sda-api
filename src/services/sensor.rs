@@ -202,6 +202,7 @@ pub(crate) fn find_sensor_passes_with(
     let state = |t: DateTime<Utc>| {
         topocentric_state_from_ephemeris(ephem, sensor.lat, sensor.lon, alt_km, t)
     };
+    let above_minimum = |t: DateTime<Utc>| Ok(state(t)?.elevation_deg - min_el);
     // Visibility margin: elevation - max(min_elevation, horizon_mask(azimuth))
     let margin = |t: DateTime<Utc>| {
         let st = state(t)?;
@@ -218,20 +219,27 @@ pub(crate) fn find_sensor_passes_with(
         )
     };
 
-    let coarse = find_windows(&margin, start_time, end, Duration::minutes(1), cancel)?;
-    let mut windows = Vec::new();
-    let mut cut = coarse.cut;
-    if mask.is_some() && cut.is_none() {
-        for (from, to) in coarse.windows {
-            let fine = find_windows(&margin, from, to, Duration::seconds(5), cancel)?;
-            windows.extend(fine.windows);
-            if let Some(found) = fine.cut {
+    // The mask can only shorten the passes above the minimum elevation, but it can leave openings
+    // far shorter than a minute, so those passes are searched again on a finer grid.
+    let unmasked = find_windows(
+        &above_minimum,
+        start_time,
+        end,
+        Duration::minutes(1),
+        cancel,
+    )?;
+    let mut cut = unmasked.cut;
+    let mut windows = unmasked.windows;
+    if mask.is_some() {
+        let passes = std::mem::take(&mut windows);
+        for (from, to) in passes {
+            let open = find_windows(&margin, from, to, Duration::seconds(5), cancel)?;
+            windows.extend(open.windows);
+            if let Some(found) = open.cut {
                 cut = Some(found);
                 break;
             }
         }
-    } else {
-        windows = coarse.windows;
     }
 
     let mut passes = Vec::new();

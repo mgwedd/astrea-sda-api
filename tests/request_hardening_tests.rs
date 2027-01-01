@@ -1,5 +1,7 @@
 //! No viewer request may crash the process, dodge a cost gate, or get a 500/404 for what is
 //! really bad input or an empty result.
+mod common;
+
 use astrea_sda_api::{
     auth::jwt::create_jwt_token, create_router, models::CreateSatelliteDto,
     repository::SatelliteRepository,
@@ -387,6 +389,33 @@ async fn sensor_requests_are_bounded_and_repeated_satellites_count_once() {
         let (status, reply) = api.call("POST", uri, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {reply}");
     }
+
+    // 20 satellites over 10 masked sensors for 14 days is more work than one job may take.
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        let (line_one, line_two) = common::tle_lines(40_000 + i, "24083.50000000", 15.5);
+        let satellite = CreateSatelliteDto {
+            name: format!("S{i}"),
+            line_one,
+            line_two,
+        };
+        ids.push(
+            api.repo
+                .create_satellite(satellite)
+                .await
+                .unwrap()
+                .id
+                .to_string(),
+        );
+    }
+    let masked = json!({"horizonMask": [{"azimuthDeg": 0.0, "elevationDeg": 5.0}]});
+    let mut heavy = schedule(
+        vec![sensor(masked); 10],
+        ids.iter().map(String::as_str).collect(),
+    );
+    heavy["durationDays"] = json!(14.0);
+    let (status, reply) = api.call("POST", "/v1/sensors/schedule", Some(heavy)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
 
     let once = schedule(vec![sensor(json!({}))], vec![&id]);
     let thrice = schedule(vec![sensor(json!({}))], vec![&id, &id, &id]);

@@ -4,7 +4,7 @@ mod synthetic;
 
 use astrea_sda_api::{
     error::AppError,
-    models::{Satellite, SceneLayer},
+    models::{Satellite, SceneLayer, SceneObserverLocation},
     repository::{new_satellite, ElementSet, Provenance},
     services::{
         astrodynamics::{
@@ -315,4 +315,30 @@ fn conjunction_layer_never_claims_safety_it_did_not_establish() {
 
     let (doc, _) = conjunction_scene(&a, &b, epoch());
     assert!(doc.contains("No conjunction within 10.0 km"));
+}
+
+#[test]
+fn pass_layer_says_when_the_search_stopped_early() {
+    let sat = synthetic_sat(90001, [51.6, 0.0, 0.001, 0.0, 0.0, 15.5]);
+    let scene = |start: DateTime<Utc>| {
+        let layer = SceneLayer::Passes {
+            satellite_id: sat.id,
+            observer: SceneObserverLocation {
+                lat: 40.0,
+                lon: -75.0,
+                alt_m: None,
+            },
+            min_elevation: None,
+            label: None,
+        };
+        let sats = HashMap::from([(sat.id, sat.clone())]);
+        let end = start + Duration::hours(1);
+        let cancel = CancellationToken::new();
+        let (doc, _) = czml::compose_scene("s", start, end, 60, &[layer], &sats, &cancel).unwrap();
+        serde_json::to_string(&doc).unwrap()
+    };
+    // Propagation of this orbit fails from day 365, halfway through the scene.
+    let doc = scene(epoch() + Duration::days(365) - Duration::minutes(30));
+    assert!(doc.contains("Passes searched only until"), "{doc}");
+    assert!(!scene(epoch()).contains("searched only until"));
 }

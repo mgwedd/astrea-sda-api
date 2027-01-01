@@ -70,6 +70,13 @@ fn test_doppler_shift_calculation_approaching_and_receding() {
         "range rate {} vs finite difference {numeric_rate}",
         res.range_rate_kms
     );
+    // 5 m/s of range rate is 7.3 Hz at this frequency.
+    let numeric_shift = -center_freq_hz * numeric_rate / 299_792.458;
+    assert!(
+        (res.doppler_shift_hz - numeric_shift).abs() < 7.5,
+        "shift {} Hz vs {numeric_shift} Hz",
+        res.doppler_shift_hz
+    );
 
     // Check signal direction classification
     if res.range_rate_kms < -1e-5 {

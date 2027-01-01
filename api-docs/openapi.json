@@ -221,6 +221,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The account store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2274,7 +2284,7 @@
           "Satellites"
         ],
         "summary": "Reconstruct Satellite Orbital Maneuvers",
-        "description": "Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier rates supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier intervals of at least half a day supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatelliteManeuvers",
         "parameters": [
           {
@@ -3512,7 +3522,7 @@
           "Astrodynamics"
         ],
         "summary": "Predict Lunar Satellite Transits",
-        "description": "Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. Uses a low-accuracy lunar series (position error up to ~2 degrees), so results are screening-level. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. The lunar position is a truncated series good to about 10 arcseconds, so confirm a crossing near the edge of the disk with a full ephemeris. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getLunarTransits",
         "parameters": [
           {
@@ -4406,7 +4416,7 @@
           "semiMajorAxisResidualKm": {
             "type": "number",
             "format": "double",
-            "description": "Observed Brouwer mean semi-major axis minus the value predicted by the median of the\nearlier da/dt samples, in km. Present only once three earlier rates exist."
+            "description": "Observed Brouwer mean semi-major axis minus the value predicted by the median of the\nearlier da/dt samples, in km. Present only once three earlier intervals of at least half a day exist."
           },
           "windowEnd": {
             "type": "string",
@@ -5104,7 +5114,7 @@
             "items": {
               "$ref": "#/components/schemas/UndeterminedWindow"
             },
-            "description": "Windows that meet a threshold before three earlier element rates exist, so drag cannot\nyet be separated from a burn. They are not counted in `totalManeuversDetected`. The\nchanges are raw element differences, not detrended residuals."
+            "description": "Windows that meet a threshold before three earlier intervals of at least half a day exist, so drag cannot\nyet be separated from a burn. They are not counted in `totalManeuversDetected`. The\nchanges are raw element differences, not detrended residuals."
           }
         }
       },

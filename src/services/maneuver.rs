@@ -10,10 +10,13 @@ use sgp4::Elements;
 /// Below this many residuals, median/MAD statistics are not meaningful and no verdict is given.
 pub const MIN_RESIDUALS_FOR_STATISTICS: usize = 5;
 
-/// Trailing window (samples) of consecutive rates used for the quiescent drift baseline.
+/// Most trailing segments whose rates make up the quiescent drift baseline.
 const BASELINE_WINDOW: usize = 5;
-/// Fewer prior rates than this leaves the residual unset.
-const MIN_BASELINE_SAMPLES: usize = 3;
+/// Shortest segment a baseline rate is taken over, in days. Element sets hours apart differ mostly
+/// by fit noise, and a rate divides that noise by the spacing.
+const MIN_SEGMENT_DAYS: f64 = 0.5;
+/// Fewer segments than this leaves the residual unset.
+const MIN_BASELINE_SEGMENTS: usize = 3;
 
 fn parse_tle(name: &str, tle: &Tle) -> Result<Elements, AppError> {
     crate::services::astrodynamics::parse_tle_elements_raw(name, &tle.line_one, &tle.line_two)
@@ -24,14 +27,13 @@ fn epoch(e: &Elements) -> DateTime<Utc> {
 }
 
 /// Mean elements of every TLE in `history`, oldest first (one per epoch). For each TLE after
-/// the first, once three earlier rates exist:
+/// the first, once the earlier TLEs supply three segments (see `baseline_segments`):
 /// - SMA residual = a''(obs) - a_pred, where a'' is the Brouwer mean semi-major axis and
 ///   a_pred = a''_prev + median(trailing da/dt) * Δt. TLE ṅ and n̈ are fit artifacts and are
 ///   not used;
 /// - inclination residual = Δi - median(trailing di/dt) * Δt.
 ///
-/// Both residuals are `None` until that baseline exists. The rates themselves are the raw
-/// element changes per day.
+/// Both residuals are `None` until that baseline exists.
 pub fn tle_residuals(
     name: &str,
     history: &[Tle],
@@ -43,27 +45,35 @@ pub fn tle_residuals(
     elements.sort_by_key(|e| e.datetime);
     elements.dedup_by_key(|e| e.datetime);
 
-    let mut sma_rates: Vec<f64> = Vec::with_capacity(elements.len());
-    let mut inc_rates: Vec<f64> = Vec::with_capacity(elements.len());
+    let days: Vec<f64> = elements
+        .iter()
+        .map(|e| (e.datetime - elements[0].datetime).num_milliseconds() as f64 / 86_400_000.0)
+        .collect();
     let mut out: Vec<OrbitalParameterResidual> = Vec::with_capacity(elements.len());
     for (k, e) in elements.iter().enumerate() {
         let a = brouwer_mean_semi_major_axis_km(e);
-        let (sma_residual, inc_change) = match k.checked_sub(1).map(|p| &elements[p]) {
-            Some(prev) => {
-                let dt_days = (e.datetime - prev.datetime).num_milliseconds() as f64 / 86_400_000.0;
-                let a_prev = out[k - 1].mean_semi_major_axis_km;
-                let da_raw = a - a_prev;
-                let di_raw = e.inclination - prev.inclination;
-                let sma_residual = detrended(&sma_rates, da_raw, dt_days);
-                let inc_change = detrended(&inc_rates, di_raw, dt_days);
-                if dt_days > 0.0 {
-                    sma_rates.push(da_raw / dt_days);
-                    inc_rates.push(di_raw / dt_days);
-                }
-                (sma_residual, inc_change)
+        let mut sma_residual = None;
+        let mut inc_change = None;
+        if let Some(p) = k.checked_sub(1) {
+            let dt_days = days[k] - days[p];
+            let segments = baseline_segments(&days[..k], dt_days);
+            if segments.len() >= MIN_BASELINE_SEGMENTS {
+                let drift = |value: &dyn Fn(usize) -> f64| {
+                    let mut rates: Vec<f64> = segments
+                        .iter()
+                        .map(|&(i, j)| (value(j) - value(i)) / (days[j] - days[i]))
+                        .collect();
+                    rates.sort_by(f64::total_cmp);
+                    median(&rates) * dt_days
+                };
+                sma_residual = Some(
+                    a - out[p].mean_semi_major_axis_km - drift(&|i| out[i].mean_semi_major_axis_km),
+                );
+                inc_change = Some(
+                    e.inclination - elements[p].inclination - drift(&|i| elements[i].inclination),
+                );
             }
-            None => (None, None),
-        };
+        }
         out.push(OrbitalParameterResidual {
             epoch: epoch(e),
             mean_semi_major_axis_km: a,
@@ -79,14 +89,27 @@ pub fn tle_residuals(
     Ok(out)
 }
 
-fn detrended(rates: &[f64], raw: f64, dt_days: f64) -> Option<f64> {
-    let window = &rates[rates.len().saturating_sub(BASELINE_WINDOW)..];
-    if window.len() < MIN_BASELINE_SAMPLES {
-        return None;
+/// Adjoining index pairs `(from, to)` that the drift over the next `dt_days` is estimated from,
+/// latest first. `days` holds the earlier epochs, ascending.
+///
+/// Each segment is at least half as long as `dt_days`, so noise in its rate is at most doubled when
+/// the rate is carried across `dt_days`, and at least `MIN_SEGMENT_DAYS` long. With evenly spaced
+/// epochs of a day or more the segments are the consecutive pairs.
+fn baseline_segments(days: &[f64], dt_days: f64) -> Vec<(usize, usize)> {
+    // A millisecond of slack for rounded epochs.
+    let min_len = MIN_SEGMENT_DAYS.max(dt_days / 2.0) - 1e-8;
+    let mut segments = Vec::with_capacity(BASELINE_WINDOW);
+    let mut to = days.len() - 1;
+    for from in (0..to).rev() {
+        if days[to] - days[from] >= min_len {
+            segments.push((from, to));
+            if segments.len() == BASELINE_WINDOW {
+                break;
+            }
+            to = from;
+        }
     }
-    let mut w = window.to_vec();
-    w.sort_by(|x, y| x.total_cmp(y));
-    Some(raw - median(&w) * dt_days)
+    segments
 }
 
 /// Candidate maneuvers: consecutive-TLE windows whose detrended SMA residual or inclination
@@ -193,12 +216,14 @@ pub fn detect_anomalies(
     min_inc_change_deg: f64,
 ) -> Result<AnomalyDetectionResponse, AppError> {
     let mut residuals = tle_residuals(&satellite.name, history)?;
-    let pairs: Vec<(f64, f64)> = residuals
+    // Index into `residuals` with both of its values; entries without a baseline are absent.
+    let scored: Vec<(usize, f64, f64)> = residuals
         .iter()
-        .filter_map(|r| Some((r.semi_major_axis_residual_km?, r.inclination_change_deg?)))
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, r.semi_major_axis_residual_km?, r.inclination_change_deg?)))
         .collect();
 
-    if pairs.len() < MIN_RESIDUALS_FOR_STATISTICS {
+    if scored.len() < MIN_RESIDUALS_FOR_STATISTICS {
         return Ok(AnomalyDetectionResponse {
             satellite_id: satellite.id,
             satellite_name: satellite.name.clone(),
@@ -208,13 +233,11 @@ pub fn detect_anomalies(
         });
     }
 
-    let z_sma = robust_z_scores(&pairs.iter().map(|p| p.0).collect::<Vec<_>>());
-    let z_inc = robust_z_scores(&pairs.iter().map(|p| p.1).collect::<Vec<_>>());
-    // residuals[0] has no predecessor, so pairs[k] belongs to residuals[k + 1].
-    for (k, (da, di)) in pairs.iter().enumerate() {
-        residuals[k + 1].is_anomaly = (da.abs() >= min_sma_change_km
-            && z_sma[k] >= threshold_sigma)
-            || (di.abs() >= min_inc_change_deg && z_inc[k] >= threshold_sigma);
+    let z_sma = robust_z_scores(&scored.iter().map(|s| s.1).collect::<Vec<_>>());
+    let z_inc = robust_z_scores(&scored.iter().map(|s| s.2).collect::<Vec<_>>());
+    for ((i, da, di), (z_sma, z_inc)) in scored.into_iter().zip(z_sma.into_iter().zip(z_inc)) {
+        residuals[i].is_anomaly = (da.abs() >= min_sma_change_km && z_sma >= threshold_sigma)
+            || (di.abs() >= min_inc_change_deg && z_inc >= threshold_sigma);
     }
     let anomalies_detected = residuals.iter().filter(|r| r.is_anomaly).count();
 

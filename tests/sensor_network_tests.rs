@@ -506,3 +506,71 @@ async fn test_api_sensor_endpoints_integration() {
     let (status, _) = call_router(&app, bad_lat_req).await;
     assert_eq!(status, 400);
 }
+
+// Truth: Skyfield 1.49 sampled every 0.5 s. Each opening is a few seconds of a pass seen through a
+// gap in the mask under four degrees wide, so a one-minute grid steps over most of them.
+#[test]
+fn openings_in_the_mask_shorter_than_a_minute_are_found() {
+    let sat = Satellite {
+        id: Uuid::new_v4(),
+        name: "TEST".to_string(),
+        tle: Tle {
+            line_one: "1 90001U 98067A   26060.00000000  .00000000  00000-0  00000+0 0  9993"
+                .to_string(),
+            line_two: "2 90001  51.6000  10.0000 0005000   0.0000   0.0000 15.50000000    12"
+                .to_string(),
+        },
+        created_date: Utc::now(),
+        last_modified_date: Utc::now(),
+        ..Default::default()
+    };
+    let point = |azimuth_deg, elevation_deg| HorizonMaskPoint {
+        azimuth_deg,
+        elevation_deg,
+    };
+    let sensor = SensorDefinition {
+        id: None,
+        name: "Valley".to_string(),
+        lat: 40.0,
+        lon: -75.0,
+        alt_m: 100.0,
+        min_elevation_deg: Some(10.0),
+        max_elevation_deg: None,
+        max_azimuth_rate_deg_s: None,
+        max_elevation_rate_deg_s: None,
+        horizon_mask: Some(vec![
+            point(1.68, 85.0),
+            point(2.68, 0.0),
+            point(5.68, 0.0),
+            point(6.68, 85.0),
+        ]),
+        optical_only: None,
+    };
+    let start = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+    let passes = find_sensor_passes(&sat, &sensor, start, 3.0, &CancellationToken::new())
+        .unwrap()
+        .passes;
+    // (opening, seconds after the start; length, s; peak elevation, degrees)
+    for (open, length, peak) in [
+        (1296.5, 10.5, 12.21),
+        (7105.0, 10.0, 13.45),
+        (12944.5, 5.5, 37.06),
+        (84790.0, 10.5, 13.71),
+        (90600.5, 10.5, 12.04),
+        (96426.0, 7.0, 25.24),
+        (162390.5, 9.5, 88.28),
+        (168280.5, 10.0, 16.36),
+        (174097.0, 10.5, 11.44),
+        (179912.5, 9.0, 19.09),
+        (251767.0, 9.0, 20.89),
+        (257593.5, 10.5, 11.54),
+    ] {
+        let found = passes.iter().find(|p| {
+            let aos = (p.aos_time - start).num_milliseconds() as f64 / 1000.0;
+            (aos - open).abs() < 1.5
+        });
+        let found = found.unwrap_or_else(|| panic!("no pass at {open} s: {passes:#?}"));
+        assert!((found.duration_seconds - length).abs() < 1.5, "{found:?}");
+        assert!((found.max_elevation_deg - peak).abs() < 0.3, "{found:?}");
+    }
+}

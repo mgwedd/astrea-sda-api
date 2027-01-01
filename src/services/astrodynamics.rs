@@ -1534,30 +1534,6 @@ pub fn calculate_lunar_position_eci(time: DateTime<Utc>) -> [f64; 3] {
     [x, y, z]
 }
 
-#[cfg(test)]
-mod lunar_frame {
-    use super::{calculate_lunar_position_eci, julian_date_tt, mean_obliquity_rad};
-    use chrono::{TimeZone, Utc};
-
-    #[test]
-    fn eci_is_the_series_rotated_by_the_sun_obliquity() {
-        let t = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
-        let jd = julian_date_tt(t);
-        let (lambda_deg, beta_deg, r_km) = crate::services::lunar::ecliptic(jd);
-        let (lambda, beta) = (lambda_deg.to_radians(), beta_deg.to_radians());
-        let eps = mean_obliquity_rad(jd - 2_451_545.0);
-        let expected = [
-            r_km * beta.cos() * lambda.cos(),
-            r_km * (beta.cos() * lambda.sin() * eps.cos() - beta.sin() * eps.sin()),
-            r_km * (beta.cos() * lambda.sin() * eps.sin() + beta.sin() * eps.cos()),
-        ];
-        let got = calculate_lunar_position_eci(t);
-        for (a, b) in got.iter().zip(expected) {
-            assert!((a - b).abs() < 1e-6, "{got:?} {expected:?}");
-        }
-    }
-}
-
 /// Reported with every lunar transit prediction (spec 4.2).
 const LUNAR_LIMITATION: &str =
     "Lunar coordinates are the Meeus truncated ELP-2000/82 series (about 10 arcseconds \
@@ -1701,6 +1677,9 @@ pub fn find_transits(
     };
 
     let screened: Vec<Result<Screened, AppError>> = satellites.par_iter().map(screen).collect();
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
     let mut results = Vec::new();
     let mut skipped_objects = Vec::new();
     let mut dropped_samples = 0;
@@ -2348,6 +2327,9 @@ pub fn solve_kepler_equation(mean_anomaly_rad: f64, eccentricity: f64) -> f64 {
     nu
 }
 
+/// Radius of the Earth's Hill sphere. An orbit any larger is not bound to the Earth.
+const MAX_SEMI_MAJOR_AXIS_KM: f64 = 1.5e6;
+
 /// Converts Classical Keplerian Elements into Cartesian State Vector in ECI (TEME) frame
 pub fn keplerian_to_cartesian(
     a: f64,
@@ -2357,10 +2339,10 @@ pub fn keplerian_to_cartesian(
     arg_pe_deg: f64,
     true_anomaly_deg: f64,
 ) -> Result<CartesianState, AppError> {
-    if a <= 0.0 {
-        return Err(AppError::BadRequest(
-            "Semi-major axis must be positive for bound orbits".to_string(),
-        ));
+    if !(a > 0.0 && a <= MAX_SEMI_MAJOR_AXIS_KM) {
+        return Err(AppError::BadRequest(format!(
+            "Semi-major axis must be above 0 and at most {MAX_SEMI_MAJOR_AXIS_KM} km"
+        )));
     }
     if !(0.0..1.0).contains(&e) {
         return Err(AppError::BadRequest(
@@ -2487,7 +2469,12 @@ pub fn equinoctial_to_keplerian(
         ));
     }
     let a = mee.p_km / (1.0 - e * e);
-    let i_factor = if mee.retrograde_factor == -1 { -1 } else { 1 };
+    let i_factor = mee.retrograde_factor;
+    if i_factor != 1 && i_factor != -1 {
+        return Err(AppError::BadRequest(
+            "retrogradeFactor must be 1 or -1".to_string(),
+        ));
+    }
     let tan_half_i = (mee.h * mee.h + mee.k * mee.k).sqrt();
 
     let inc_rad = if i_factor == 1 {

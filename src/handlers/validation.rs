@@ -42,8 +42,7 @@ pub(crate) fn positive(name: &str, value: f64) -> Result<f64, AppError> {
     }
 }
 
-/// A requested time, or the current UTC second if omitted. Sub-second digits are dropped so a
-/// cache key and the computation that stored it name the same instant.
+/// A requested time, or the current UTC second if omitted.
 pub(crate) fn timestamp(
     name: &str,
     value: Option<DateTime<Utc>>,

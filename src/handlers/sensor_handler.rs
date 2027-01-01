@@ -13,7 +13,18 @@ use crate::repository::SatelliteRepository;
 use crate::services::ephemeris::offset_secs;
 use crate::services::sensor::{find_sensor_passes, schedule_sensor_network};
 
-const PASS_DAY_COST_MS: u64 = 3;
+/// Upper bounds on the processor time of one satellite-sensor pair per day. Molniya orbits set
+/// them (10 ms, and 21 ms with a 360-point horizon mask); low orbits need about 1 ms.
+const PAIR_DAY_COST_MS: u64 = 12;
+const MASKED_PAIR_DAY_COST_MS: u64 = 22;
+
+fn pair_day_cost_ms(sensor: &SensorDefinition) -> u64 {
+    if sensor.horizon_mask.is_some() {
+        MASKED_PAIR_DAY_COST_MS
+    } else {
+        PAIR_DAY_COST_MS
+    }
+}
 
 fn validate_sensor(sensor: &SensorDefinition) -> Result<(), AppError> {
     if sensor.name.trim().is_empty() {
@@ -133,7 +144,8 @@ pub async fn schedule_sensor_network_handler(
     }
 
     let days_ceil = duration_days.ceil() as u64;
-    let est_cost_ms = (req.sensors.len() * satellites.len()) as u64 * days_ceil * PASS_DAY_COST_MS;
+    let sensors_day_cost_ms: u64 = req.sensors.iter().map(pair_day_cost_ms).sum();
+    let est_cost_ms = satellites.len() as u64 * days_ceil * sensors_day_cost_ms;
 
     let engine = repo.compute.clone();
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());
@@ -174,7 +186,7 @@ pub async fn evaluate_sensor_passes_handler(
 
     let satellite = repo.get_satellite_by_id(req.satellite_id).await?;
     let days_ceil = duration_days.ceil() as u64;
-    let est_cost_ms = days_ceil * PASS_DAY_COST_MS;
+    let est_cost_ms = days_ceil * pair_day_cost_ms(&req.sensor);
 
     let engine = repo.compute.clone();
     let (user_id, role) = (claims.sub.clone(), claims.canonical_role());

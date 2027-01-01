@@ -995,7 +995,7 @@ async fn maneuver_history(repo: &SatelliteRepository, id: Uuid) -> Result<Vec<Tl
 
 /// Reconstruct Satellite Orbital Maneuvers
 ///
-/// Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier rates supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
+/// Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier intervals of at least half a day supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
 #[utoipa::path(
     get,
     path = "/v1/satellites/{id}/maneuvers",
@@ -1180,7 +1180,7 @@ pub async fn get_solar_transits(
 
 /// Predict Lunar Satellite Transits
 ///
-/// Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. Uses a low-accuracy lunar series (position error up to ~2 degrees), so results are screening-level. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
+/// Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. The lunar position is a truncated series good to about 10 arcseconds, so confirm a crossing near the edge of the disk with a full ephemeris. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).
 #[utoipa::path(
     get,
     path = "/v1/transits/lunar",

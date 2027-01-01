@@ -414,7 +414,7 @@ $$
 M(t) = El(t) - El_{\text{cutoff}}(Az(t))
 $$
 
-The target satellite is in line-of-sight if and only if $M(t) \ge 0$. The roots $M(t_{\text{AOS}}) = 0$ and $M(t_{\text{LOS}}) = 0$ are found as in §5.1, including windows shorter than the sampling step. An obstruction narrower than the 60 s grid inside a visible window is not detected.
+The target satellite is in line-of-sight if and only if $M(t) \ge 0$. The roots $M(t_{\text{AOS}}) = 0$ and $M(t_{\text{LOS}}) = 0$ are found as in §5.1, including windows shorter than the sampling step. A mask can only shorten the windows where $El(t) \ge El_{\text{min}}$, so those are found first on the 60 s grid and $M(t)$ is then sampled every 5 s inside each. An opening or an obstruction shorter than 5 s can be missed.
 
 ### 2.8 Multi-Station Sensor Network Scheduling & Handover Geometry
 A multi-station sensor network $\mathcal{S} = \{S_1, S_2, \dots, S_M\}$ schedules tracking passes across target satellites. For a given satellite, let two passes over distinct sensors $S_A$ and $S_B$ be:
@@ -661,7 +661,7 @@ $$
 
 taking the inside end as the Acquisition ($t_{\text{AOS}}$) or Loss of Signal ($t_{\text{LOS}}$).
 
-**Windows shorter than the grid.** Where a negative sample is not lower than its neighbours, the maximum of $g$ between those neighbours is refined (§5.2). If it is $\ge 0$ the window around it is reported. This finds windows of any length provided $g$ has a single maximum between the two neighbours, which holds for elevation because orbital periods are far longer than 2 min. A gap shorter than the grid inside a window is not split, except when a sensor horizon mask is present: each coarse window is then searched again at 5 s so a mask ridge can open a gap. Passes in progress at the start or end of the search are clipped to it. The first sample that cannot be evaluated is an error; a later failure ends the search there (`isComplete` false, `searchedUntil` that instant). A completed sensor search has `searchedUntil` equal to the end, which is `start + durationDays × 86400` seconds rounded to the microsecond (`durationDays` in $[0.1, 14]$).
+**Windows shorter than the grid.** Where a negative sample is not lower than its neighbours, the maximum of $g$ between those neighbours is refined (§5.2). If it is $\ge 0$ the window around it is reported. This finds windows of any length provided $g$ has a single maximum between the two neighbours, which holds for elevation because orbital periods are far longer than 2 min. A gap shorter than the grid inside a window is not split, except when a sensor horizon mask is present: each window above the minimum elevation is then searched at 5 s for the parts the mask leaves open (§2.7). Passes in progress at the start or end of the search are clipped to it. The first sample that cannot be evaluated is an error; a later failure ends the search there (`isComplete` false, `searchedUntil` that instant). A completed sensor search has `searchedUntil` equal to the end, which is `start + durationDays × 86400` seconds rounded to the microsecond (`durationDays` in $[0.1, 14]$).
 
 ### 5.2 Peak Elevation Refinement (Golden-Section Search)
 The best sample of a 60 s grid over $[t_{\text{AOS}}, t_{\text{LOS}}]$ is refined within its neighbouring samples (long GEO and HEO passes can have several maxima, so the whole pass is not assumed unimodal). The Golden-Section Search operates on interval $[a, b]$ with ratio $\tau$:
@@ -1103,13 +1103,13 @@ $$
 ### 11.1 Mean Motion Derivative Fields & Baseline Drift Model
 The TLE Line 1 fields $\dot{n}/2$ (`mean_motion_dot`) and $\ddot{n}/6$ (`mean_motion_ddot`) are **not** physical kinematic derivatives. In the USSPACECOM catalog they are catch-all fit parameters from differential correction that absorb unmodeled drag, solar radiation pressure and observation noise, and SGP4 itself ignores them (drag enters only through $B^*$). Extrapolating them with a polynomial in $\Delta t$ diverges and produces false maneuver flags, so **no $\dot{n}$/$\ddot{n}$ polynomial prediction is used**.
 
-The expected quiescent drift between consecutive TLEs is instead estimated from the object's own recent history. For consecutive mean semi-major axes $a''_k$ (§11.2) at epochs $t_k$ (days):
+The expected quiescent drift between consecutive TLEs is instead estimated from the object's own recent history. Fitting noise divided by a short interval is a large false rate, so rates are taken over segments and not between every pair of epochs. Working back from $t_{k-1}$, each segment $[s_j, e_j]$ ends where the later one starts and begins at the latest epoch that makes it at least $\max(0.5\text{ day},\ \tfrac{1}{2}(t_k - t_{k-1}))$ long. For mean semi-major axes $a''$ (§11.2) at epochs in days:
 
 $$
-\dot{a}_k = \frac{a''_k - a''_{k-1}}{t_k - t_{k-1}}, \qquad \dot{a}_{\text{base}} = \operatorname{median}\left( \dot{a}_{k-W}, \dots, \dot{a}_{k-1} \right)
+\dot{a}_j = \frac{a''(e_j) - a''(s_j)}{e_j - s_j}, \qquad \dot{a}_{\text{base}} = \operatorname{median}\left( \dot{a}_1, \dots, \dot{a}_W \right)
 $$
 
-over a trailing window of $W = 5$ samples. Fewer than 3 prior rates leaves the residual unset (`None`): there is no zero baseline. The same median is applied to inclination rate. The median is robust to an isolated maneuver, so flagged windows are not excluded explicitly; a steady decay shorter than 4 epochs into the history is therefore not yet absorbed into the baseline. The predicted value, once the baseline exists, is $a_{\text{pred}} = a''_{k-1} + \dot{a}_{\text{base}} (t_k - t_{k-1})$.
+over at most the $W = 5$ latest segments. For epochs evenly spaced by half a day or more the segments are the consecutive pairs. Fewer than 3 segments leaves the residual unset (`None`): there is no zero baseline. The same median is applied to inclination rate. The median is robust to an isolated maneuver, so flagged windows are not excluded explicitly; a steady decay is therefore absorbed only once three segments lie before the window. The predicted value, once the baseline exists, is $a_{\text{pred}} = a''_{k-1} + \dot{a}_{\text{base}} (t_k - t_{k-1})$.
 
 ### 11.2 Semi-Major Axis Residuals & Maneuver Classification
 **Mean semi-major axis from Kozai mean motion.** The TLE mean motion $n_o$ (rad/min) is a Kozai mean motion with the periodic $J_2$ perturbation removed. Pure Kepler ($a = (\mu_\oplus/n^2)^{1/3}$) is wrong by $\approx 0\text{--}10\text{ km}$ for LEO (it vanishes near $i \approx 54.7^\circ$ where $3\cos^2 i = 1$ and is largest near $0^\circ$/$90^\circ$) (and the error is inclination- and eccentricity-dependent, so it does not cancel between TLEs). The mean semi-major axis $a''_0$ is recovered with the SGP4 initialization (Spacetrack Report #3), using the **WGS-72** constants of §1 ($k_2 = \tfrac{1}{2}J_2$, lengths in Earth radii), with inclination $i_o$ and eccentricity $e_o$ from the same TLE:
@@ -1126,7 +1126,7 @@ $$
 n''_0 = \frac{n_o}{1 + \delta_0}, \qquad a''_0 = \frac{a_0}{1 - \delta_0}, \qquad a''(n) \equiv a''_0 \cdot R_{E,\text{WGS-72}}\ (\text{km})
 $$
 
-Once three prior rates exist, the residuals are:
+Once three prior segments exist, the residuals are:
 
 $$
 \Delta a_{\text{residual}} = a''(n_{\text{obs}}) - a_{\text{pred}}, \qquad \Delta i_{\text{residual}} = \Delta i_{\text{raw}} - \dot{i}_{\text{base}}\,\Delta t
@@ -1178,7 +1178,7 @@ $$\hat{P} = \begin{bmatrix}\cos\Omega\cos\omega - \sin\Omega\sin\omega\cos i \\ 
 
 $$\vec{r}_{ECI} = r_{P}\hat{P} + r_{Q}\hat{Q}, \qquad \vec{v}_{ECI} = v_{P}\hat{P} + v_{Q}\hat{Q}$$
 
-Inputs are validated: $a > 0$ and $0 \le e < 1$ (bound elliptic orbits only). Hyperbolic and parabolic cases return HTTP 400.
+Inputs are validated: $0 < a \le 1.5 \times 10^6\text{ km}$ (the radius of the Earth's Hill sphere; a larger orbit is not bound to the Earth) and $0 \le e < 1$ (bound elliptic orbits only). Hyperbolic and parabolic cases return HTTP 400.
 
 ### 12.2 Cartesian to Keplerian (Singular Cases)
 `cartesian_to_keplerian` is the WGS-84-$\mu$ routine of Section 7 (`osculating_elements`), including the non-singular angle folding of §7.6: relative equatorial test $n/h < 10^{-8}$, circular test $e < 10^{-6}$, and the retrograde flip of $\varpi$ and $l$. The state endpoint uses the same angle folding but the WGS-72 $\mu$ of the section introduction, so $a$, $e$ and the anomalies differ from a transform of the same state. Plane angles from $\vec{h}$ do not depend on $\mu$. Perigee and apogee altitudes use the WGS-84 radius at the apsis latitude (§7.5), not the equatorial $R_E$.
@@ -1198,7 +1198,7 @@ $$h = \tan^{I}\!\left(\frac{i}{2}\right)\cos\Omega, \qquad k = \tan^{I}\!\left(\
 
 $$L = \Omega\cdot I + \omega + \nu \pmod{2\pi}$$
 
-The retrograde factor is $I = +1$ for $0 \le i \le 90^\circ$ and $I = -1$ for $90^\circ < i \le 180^\circ$ (exactly $90^\circ$ is prograde). An explicit `retrogradeFactor` of $-1$ forces $I = -1$; any other supplied value forces $I = +1$. The response reports it as `retrogradeFactor`. For $I = -1$, $\tan^{-1}(i/2) = \cot(i/2)$, and both $\Omega$ terms flip sign: $L = -\Omega + \omega + \nu$.
+The retrograde factor is $I = +1$ for $0 \le i \le 90^\circ$ and $I = -1$ for $90^\circ < i \le 180^\circ$ (exactly $90^\circ$ is prograde). An explicit `retrogradeFactor` of $-1$ forces $I = -1$; $+1$ forces $I = +1$, and any other value returns HTTP 400. The response reports it as `retrogradeFactor`. For $I = -1$, $\tan^{-1}(i/2) = \cot(i/2)$, and both $\Omega$ terms flip sign: $L = -\Omega + \omega + \nu$.
 
 The mean longitude is $\lambda = I\Omega + \omega + M$ (same sign convention as $L$).
 
@@ -1249,7 +1249,7 @@ with $\vec{\omega}_\oplus \times \vec{r}_{ECI} = [-\omega_\oplus y,\ \omega_\opl
 - **Round trips:** Keplerian to Cartesian to Keplerian reproduces $a$ to $10^{-5}$ km and $e$ to $10^{-9}$. Cartesian states round-trip to $10^{-5}$ km and $10^{-8}$ km/s (verified in `tests/transforms_tests.rs`).
 - **Independent oracle:** Vallado, *Fundamentals of Astrodynamics and Applications*, Example 2-5 (RV to COE) is reproduced within the textbook's printed precision.
 - **Frame accuracy:** the ECI/ECEF rotation uses GMST from $d_{\text{UT1}}$ only, with $DUT1 = 0$ (§2.1) and no polar motion or nutation. The $DUT1$ omission alone gives up to $\approx 0.4\text{ km}$ of position error at the equator (§2.1 error budget), and polar motion adds up to $\approx 10\text{ m}$. Do not treat this as an ICRF or high-precision transform.
-- **Bound orbits only:** $a > 0$, $0 \le e < 1$.
+- **Bound orbits only:** $0 < a \le 1.5 \times 10^6\text{ km}$ for Keplerian and equinoctial input, $0 \le e < 1$.
 - **Required anomaly:** Keplerian input needs `trueAnomalyDeg` or `meanAnomalyDeg`; equinoctial input needs `trueLongitudeDeg` or `meanLongitudeDeg`. A missing angle returns HTTP 400 rather than defaulting to $0$.
 - **Validation:** `tests/transforms_reference_tests.rs` checks the element transforms (Cartesian, Keplerian and equinoctial inputs, prograde and retrograde, equatorial, polar, GEO, Molniya) against an independent equinoctial implementation built from the angular-momentum and eccentricity vectors, Kepler's equation against bisection and Vallado Example 2-1, and the frame chain against ERFA (GMST 1982, WGS-84, finite-differenced velocity). Tolerances: elements $10^{-9}$, position 1 m, velocity 1 mm/s. The values are regenerated with `tests/reference/gen_transform_reference.py`.
 

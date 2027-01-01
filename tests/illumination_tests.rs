@@ -1,10 +1,8 @@
 use astrea_sda_api::{
     models::{IlluminationResponse, LightingState, Satellite, Tle},
-    services::astrodynamics::{
-        calculate_illumination, calculate_sun_position_eci, satellite_position_eci,
-    },
+    services::astrodynamics::{calculate_illumination, calculate_sun_position_eci},
 };
-use chrono::{TimeZone, Utc};
+use chrono::{Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 fn mock_satellite(name: &str, line1: &str, line2: &str) -> Satellite {
@@ -52,27 +50,31 @@ fn test_satellite_illumination_calculation() {
 
     assert_eq!(res.satellite_name, "ATLAS CENTAUR 2");
     assert!(res.observer_sun_elevation_deg < 0.0);
+}
 
-    // Dual cone transcribed here, from the propagated position and the Sun vector.
-    let pos = satellite_position_eci(&sat, time).unwrap();
-    let sun = calculate_sun_position_eci(time);
-    let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
-    let phi = pos[2].atan2(pos[0].hypot(pos[1]));
-    let (s, c) = phi.sin_cos();
-    let (a, b) = (6378.137, 6_356.752_314_2);
-    let re = a * b / (b * b * c * c + a * a * s * s).sqrt();
-    let d = [sun[0] - pos[0], sun[1] - pos[1], sun[2] - pos[2]];
-    let d_mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let theta_e = (re / r).asin();
-    let theta_s = (696_340.0 / d_mag).asin();
-    let cos_theta = -(pos[0] * d[0] + pos[1] * d[1] + pos[2] * d[2]) / (r * d_mag);
-    let theta = cos_theta.clamp(-1.0, 1.0).acos();
-    let expected = if theta < theta_e - theta_s {
-        LightingState::Umbra
-    } else if theta < theta_e + theta_s {
-        LightingState::Penumbra
-    } else {
-        LightingState::FullSunlight
-    };
-    assert_eq!(res.lighting_state, expected);
+// Truth: Skyfield 1.49 SGP4 position and JPL DE421 Sun. The Sun's disc was sampled at 841 points
+// and each ray tested against the WGS-84 ellipsoid: none blocked is sunlight, all is umbra.
+#[test]
+fn lighting_state_matches_rays_cast_from_the_solar_disc() {
+    let sat = mock_satellite(
+        "ATLAS CENTAUR 2",
+        "1 00694U 63047A   21239.66170074  .00000250  00000-0  20987-4 0  9994",
+        "2 00694  30.3579   8.5616 0584817  14.9507 346.7615 14.02868132898397",
+    );
+    let start = Utc.with_ymd_and_hms(2021, 8, 28, 5, 0, 0).unwrap();
+    for (secs, expected) in [
+        (0, LightingState::FullSunlight),
+        (506, LightingState::FullSunlight),
+        (515, LightingState::Penumbra),
+        (526, LightingState::Umbra),
+        (2548, LightingState::Umbra),
+        (2557, LightingState::Penumbra),
+        (2570, LightingState::FullSunlight),
+    ] {
+        let time = start + Duration::seconds(secs);
+        let state = calculate_illumination(&sat, 34.0522, -118.2437, 0.0, time)
+            .unwrap()
+            .lighting_state;
+        assert_eq!(state, expected, "{secs} s");
+    }
 }

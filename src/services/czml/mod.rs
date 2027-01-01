@@ -12,7 +12,7 @@ use crate::services::astrodynamics::{
     is_same_catalogue_object, observer_geodetic_to_ecf,
 };
 use crate::services::ephemeris::{Ephemeris, Samples};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
@@ -262,6 +262,18 @@ pub fn compose_scene(
                     "position": packet::fixed_position(obs_ecf),
                     "point": packet::point(7.0, [255, 255, 255, 255]),
                 }));
+
+                if !sched.is_complete && sched.searched_until < end {
+                    doc.push(json!({
+                        "id": format!("{satellite_id}-layer-{layer_idx}-status"),
+                        "name": format!(
+                            "{} - Passes searched only until {}",
+                            label.as_deref().unwrap_or(&satellite.name),
+                            sched.searched_until.to_rfc3339_opts(SecondsFormat::Secs, true),
+                        ),
+                        "availability": packet::availability(start, end),
+                    }));
+                }
 
                 for p in &sched.passes {
                     if p.los_time <= start || p.aos_time >= end {

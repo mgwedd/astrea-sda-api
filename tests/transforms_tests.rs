@@ -1,3 +1,4 @@
+use astrea_sda_api::error::AppError;
 use astrea_sda_api::models::{
     CartesianState, CoordinateFrame, ElementTransformRequest, EquinoctialInput,
     FrameTransformRequest, KeplerianInput,
@@ -472,5 +473,40 @@ async fn transform_routes_are_under_satellites() {
         let status = app.clone().oneshot(req).await.unwrap().status();
         // reachable routes demand auth (401); removed ones do not exist (404)
         assert_eq!(status == 404, expected_missing, "{uri} -> {status}");
+    }
+}
+
+#[test]
+fn elements_that_are_not_an_earth_orbit_are_refused() {
+    let request = |p_km: f64, retrograde_factor| ElementTransformRequest {
+        cartesian: None,
+        keplerian: None,
+        equinoctial: Some(EquinoctialInput {
+            p_km,
+            f: 0.01,
+            g: 0.0,
+            h: 0.1,
+            k: 0.0,
+            true_longitude_deg: Some(30.0),
+            mean_longitude_deg: None,
+            retrograde_factor,
+        }),
+    };
+    for factor in [None, Some(1), Some(-1)] {
+        assert!(transform_orbital_elements(&request(7000.0, factor)).is_ok());
+    }
+    for (p_km, factor) in [
+        (7000.0, Some(0)),
+        (7000.0, Some(2)),
+        (1e308, None),
+        (2e6, None),
+        (0.0, None),
+        (-7000.0, None),
+    ] {
+        let result = transform_orbital_elements(&request(p_km, factor));
+        assert!(
+            matches!(result, Err(AppError::BadRequest(_))),
+            "{p_km} {factor:?}: {result:?}"
+        );
     }
 }

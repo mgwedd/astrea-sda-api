@@ -207,19 +207,67 @@ fn relativistic_doppler_uses_inertial_speeds_of_transmitter_and_receiver() {
 }
 
 #[test]
-fn moon_uses_the_spec_obliquity() {
-    let t = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
-    let d = julian_date_tt(t) - 2_451_545.0;
-    let [x, y, z] = calculate_lunar_position_eci(t);
-    let eps = mean_obliquity_rad(d);
+fn mean_obliquity_at_j2000_is_the_spec_value() {
     assert!((mean_obliquity_rad(0.0).to_degrees() - 23.439).abs() < 1e-12);
-    // Inverse rotation by that obliquity recovers a latitude inside the lunar orbital band.
-    // The single-term 5.128° sin F latitude is not the 60-term series.
-    let r = (x * x + y * y + z * z).sqrt();
-    assert!((356_000.0..407_000.0).contains(&r), "{r}");
-    let z_ecl = -y * eps.sin() + z * eps.cos();
-    let beta_deg = (z_ecl / r).asin().to_degrees();
-    assert!(beta_deg.abs() < 6.5, "{beta_deg}");
+}
+
+/// Angle between two vectors in arcseconds, and the difference of their lengths.
+fn compare(got: [f64; 3], truth: [f64; 3]) -> (f64, f64) {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = [
+        got[1] * truth[2] - got[2] * truth[1],
+        got[2] * truth[0] - got[0] * truth[2],
+        got[0] * truth[1] - got[1] * truth[0],
+    ];
+    let angle = dot(cross, cross).sqrt().atan2(dot(got, truth));
+    (
+        angle.to_degrees() * 3600.0,
+        (dot(got, got).sqrt() - dot(truth, truth).sqrt()).abs(),
+    )
+}
+
+// Truth: JPL DE421 geometric geocentric positions in TEME, km, from Skyfield 1.49.
+#[test]
+fn moon_and_sun_match_the_jpl_ephemeris() {
+    let utc = |y, mo, d, h, mi| Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+    for (t, moon, sun) in [
+        (
+            utc(2024, 3, 24, 0, 0),
+            [-399_569.1, 59_173.0, 43_407.9],
+            [148_803_668.9, 9_182_234.3, 3_979_563.8],
+        ),
+        (
+            utc(2024, 10, 2, 12, 0),
+            [-403_693.4, -43_596.6, -18_945.8],
+            [-147_537_592.9, -23_357_126.4, -10_125_463.0],
+        ),
+        (
+            utc(2025, 6, 11, 6, 0),
+            [-70_792.2, -345_897.3, -187_848.9],
+            [24_841_808.8, 137_475_673.4, 59_599_534.2],
+        ),
+        (
+            utc(2026, 1, 3, 18, 0),
+            [-111_664.3, 306_114.4, 160_562.8],
+            [34_027_251.5, -131_302_469.5, -56_922_637.1],
+        ),
+        (
+            utc(2026, 8, 12, 17, 45),
+            [-281_550.3, 213_623.5, 98_809.4],
+            [-116_192_784.5, 89_321_309.1, 38_721_254.9],
+        ),
+    ] {
+        let (arcsec, km) = compare(calculate_lunar_position_eci(t), moon);
+        assert!(
+            arcsec < 20.0 && km < 50.0,
+            "Moon at {t}: {arcsec}\", {km} km"
+        );
+        let (arcsec, km) = compare(calculate_sun_position_eci(t), sun);
+        assert!(
+            arcsec < 40.0 && km < 50_000.0,
+            "Sun at {t}: {arcsec}\", {km} km"
+        );
+    }
 }
 
 // A polar orbit with w = 90 deg has its perigee over the pole, so the reference radius is b.
