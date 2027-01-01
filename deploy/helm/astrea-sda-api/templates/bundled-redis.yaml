@@ -1,0 +1,98 @@
+{{- if eq .Values.redis.mode "bundled" }}
+{{- $full := include "astrea.fullname" . -}}
+{{- $scope := dict "root" . "component" "redis" -}}
+{{- $b := .Values.redis.bundled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-redis
+  labels:
+    {{- include "astrea.labels" $scope | nindent 4 }}
+spec:
+  selector:
+    {{- include "astrea.selectorLabels" $scope | nindent 4 }}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-redis
+  labels:
+    {{- include "astrea.labels" $scope | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "astrea.selectorLabels" $scope | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "astrea.labels" $scope | nindent 8 }}
+      {{- with .Values.secrets.revision }}
+      # Redis reads its password when it starts, so it restarts together with the API.
+      annotations:
+        astrea/secret-revision: {{ . | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis
+          image: {{ include "astrea.image" (dict "image" $b.image "tag" "") }}
+          imagePullPolicy: {{ $b.image.pullPolicy }}
+          securityContext:
+            {{- include "astrea.containerSecurityContext" . | nindent 12 }}
+          # Through a file, so the password does not appear in the process list.
+          command:
+            - sh
+            - -c
+            - |
+              umask 077
+              printf 'requirepass "%s"\n' "$REDIS_PASSWORD" > /tmp/redis.conf
+              exec redis-server /tmp/redis.conf --save '' --appendonly no \
+                --maxmemory {{ $b.maxMemory }} --maxmemory-policy allkeys-lru
+          ports:
+            - {name: redis, containerPort: 6379}
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.existingSecret }}, key: {{ $b.passwordKey }}}
+          readinessProbe:
+            exec:
+              # redis-cli exits 0 even when the server answers NOAUTH, so the reply is checked.
+              command: [sh, -c, 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: redis}
+            periodSeconds: 15
+          resources:
+            {{- toYaml $b.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      {{- with $b.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $b.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

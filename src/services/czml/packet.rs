@@ -24,7 +24,7 @@ pub fn document(name: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> Value {
             "interval": format!("{}/{}", iso(start), iso(end)),
             "currentTime": iso(start),
             "multiplier": 60,
-            "range": "LOOP_STOP",
+            "range": "CLAMPED",
             "step": "SYSTEM_CLOCK_MULTIPLIER",
         },
     })
@@ -103,6 +103,51 @@ pub fn label(text: &str, font: Option<&str>, rgba: [u8; 4]) -> Value {
     })
 }
 
+/// Straight line of sight whose endpoints are other entities' `position` properties.
+/// `arcType` NONE keeps the segment in ECEF rather than a ground geodesic.
+pub fn referenced_polyline(from_id: &str, to_id: &str, rgba: [u8; 4], width: f64) -> Value {
+    json!({
+        "positions": {
+            "references": [format!("{from_id}#position"), format!("{to_id}#position")],
+        },
+        "arcType": "NONE",
+        "material": { "solidColor": { "color": { "rgba": rgba } } },
+        "width": width,
+    })
+}
+
+/// `position` that follows another entity.
+pub fn referenced_position(entity_id: &str) -> Value {
+    json!({ "reference": format!("{entity_id}#position") })
+}
+
+/// `label` whose text changes on clock intervals. Each span is `[start, end)` plus the string.
+pub fn interval_label(
+    spans: &[(DateTime<Utc>, DateTime<Utc>, String)],
+    font: Option<&str>,
+    rgba: [u8; 4],
+) -> Value {
+    let text: Vec<Value> = spans
+        .iter()
+        .map(|(start, end, string)| {
+            json!({
+                "interval": availability(*start, *end),
+                "string": string,
+            })
+        })
+        .collect();
+    json!({
+        "text": text,
+        "font": font.unwrap_or("11pt sans-serif"),
+        "fillColor": { "rgba": rgba },
+        "outlineColor": { "rgba": [0, 0, 0, 255] },
+        "outlineWidth": 2.0,
+        "style": "FILL_AND_OUTLINE",
+        "verticalOrigin": "BOTTOM",
+        "pixelOffset": { "cartesian2": [0.0, -12.0] },
+    })
+}
+
 /// `polyline` graphic primitive connecting a list of ECEF km points.
 pub fn polyline(positions_km: &[[f64; 3]], rgba: [u8; 4], width: f64) -> Value {
     let cartesian: Vec<f64> = positions_km
@@ -119,7 +164,7 @@ pub fn polyline(positions_km: &[[f64; 3]], rgba: [u8; 4], width: f64) -> Value {
     })
 }
 
-/// `ellipsoid` 3D volume graphic (e.g. for covariance / collision keep-out zones).
+/// `ellipsoid` 3D volume graphic (e.g. the miss distance sphere at closest approach).
 pub fn ellipsoid(radii_km: [f64; 3], rgba: [u8; 4], fill: bool, outline: bool) -> Value {
     json!({
         "radii": {

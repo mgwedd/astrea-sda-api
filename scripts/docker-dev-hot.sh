@@ -1,45 +1,42 @@
 #!/usr/bin/env bash
-set -e
+# PostgreSQL, Redis and Caddy in Docker; the API on the host, rebuilt on change.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
-
-echo "=========================================================="
-echo "🔥 Starting Local Host Hot-Reload Stack (dev-hot)..."
-echo "=========================================================="
-
-# Ensure local RSA keypair exists
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ./scripts/setup-keys.sh
 
-echo ""
-echo "🐳 Launching Docker services (Postgres + Redis + Caddy)..."
 docker compose -f docker-compose.dev-hot.yml up -d
 
-echo ""
-echo "=========================================================="
-echo "✅ Docker Dev Stack active (Postgres + Redis + Caddy):"
-echo "   ⚡ Caddy Zero-Config OSS Gateway :"
-echo "      - HTTPS (Automatic TLS)       : https://sda.localtest.me:8443 (or https://localhost:8443)"
-echo "      - Interactive Swagger UI      : https://sda.localtest.me:8443/ (or /swagger-ui/)"
-echo "      - ReDoc API Reference         : https://sda.localtest.me:8443/docs"
-echo "      - Direct API Endpoints        : https://sda.localtest.me:8443/v1/... (or /api/v1/...)"
-echo "      - HTTP Local Gateway          : http://sda.localtest.me:8888 (or http://localhost:8888)"
-echo "   🗄️  PostgreSQL                    : localhost:5432"
-echo "   💾 Redis                         : localhost:6379"
-echo "   (Sub-second hot-reload via host cargo-watch, zero /etc/hosts edits required)"
-echo "=========================================================="
-echo "🚀 Starting host process with cargo watch (press Ctrl+C to stop)..."
+env_value() { sed -n "s/^$1=//p" .env; }
 
-echo ""
+export ASTREA_ENV=development
+POSTGRES_URI="postgres://astrea:$(env_value ASTREA_DB_PASSWORD)@127.0.0.1:5432/astrea_sda"
+REDIS_URL="redis://:$(env_value ASTREA_REDIS_PASSWORD)@127.0.0.1:6379"
+export POSTGRES_URI REDIS_URL
+export PORT=8080
+export ENABLE_DISCOVERY_PIPELINE=true
+# Caddy appends one X-Forwarded-For hop. The loopback API port can still be called directly.
+export RATE_LIMIT_TRUSTED_PROXY_HOPS=1
 
-export POSTGRES_URI="postgres://astrea:astreadbpass@127.0.0.1:5432/astrea_sda"
-export REDIS_URL="redis://127.0.0.1:6379"
-export HOST="0.0.0.0"
-export PORT="8080"
-export ENABLE_DISCOVERY_PIPELINE="true"
+# Caddy reaches the host through host.docker.internal. Docker Desktop forwards that to loopback; on
+# Linux it is the bridge address, so there the API has to listen on every interface.
+case "$(uname -s)" in
+  Linux) export HOST=0.0.0.0 ;;
+  *) export HOST=127.0.0.1 ;;
+esac
 
-if command -v cargo-watch &> /dev/null; then
-  cargo watch -x run
+cat << 'INFO'
+
+  API          https://sda.localtest.me:8443  (or http://localhost:8080)
+  PostgreSQL   127.0.0.1:5432   Redis 127.0.0.1:6379   (passwords in .env)
+  Trusting the local certificate: caddy/README.md
+  Stop the containers with: make stop
+
+INFO
+
+if command -v cargo-watch > /dev/null; then
+  exec cargo watch -x 'run --locked'
 else
-  cargo run
+  echo "cargo-watch is not installed (make install-dev); running once without reload" >&2
+  exec cargo run --locked
 fi

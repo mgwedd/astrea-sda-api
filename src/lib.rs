@@ -3,20 +3,24 @@ pub mod cache;
 pub mod config;
 pub mod error;
 pub mod handlers;
+pub mod http;
 pub mod models;
 pub mod pagination;
+mod redis_link;
 pub mod repository;
 pub mod services;
 pub mod viewer;
 
 use axum::{
-    response::{Html, Redirect},
+    http::{header::CACHE_CONTROL, HeaderValue},
+    response::Redirect,
     routing::{get, post},
     Router,
 };
+use config::ServerConfig;
 use repository::SatelliteRepository;
-use tower_http::cors::CorsLayer;
-use tower_http::trace::TraceLayer;
+use services::ratelimit::RateLimits;
+use tower_http::set_header::SetResponseHeaderLayer;
 use utoipa::{
     openapi::security::{Http, HttpAuthScheme, SecurityScheme},
     Modify, OpenApi,
@@ -39,6 +43,8 @@ impl Modify for SecurityAddon {
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        http::health,
+        http::ready,
         auth::signup_handler,
         auth::login_handler,
         auth::token_exchange_handler,
@@ -80,12 +86,13 @@ impl Modify for SecurityAddon {
             auth::LoginRequest,
             auth::ClientAssertionRequest,
             auth::AuthResponse,
+            auth::SignupPendingResponse,
             models::Satellite,
             models::Tle,
             models::CreateSatelliteDto,
             models::UpdateSatelliteDto,
             models::OverheadResponse,
-            models::NextVisiblePassResponse,
+            handlers::satellite_handler::NextVisiblePassResult,
             models::SatellitePass,
             models::PassScheduleResponse,
             models::RelativeMotionPoint,
@@ -116,6 +123,7 @@ impl Modify for SecurityAddon {
             models::TransitTarget,
             models::ConjunctionSearchResponse,
             models::ConjunctionMatch,
+            models::SkippedObject,
             models::SatelliteSummary,
             models::CoordinateFrame,
             models::CartesianState,
@@ -146,6 +154,7 @@ impl Modify for SecurityAddon {
             pagination::PaginationMeta,
             pagination::PaginatedResponseSatellite,
             error::ErrorResponse,
+            http::HealthStatus,
         )
     ),
     modifiers(&SecurityAddon),
@@ -154,47 +163,25 @@ impl Modify for SecurityAddon {
         (name = "Satellites", description = "Satellite catalog, telemetry, and individual satellite astrodynamics"),
         (name = "Astrodynamics", description = "Multi-satellite and celestial space domain awareness (SDA) calculations"),
         (name = "Sensors", description = "Ground station, optical telescope, and radar sensor network tracking schedules"),
-        (name = "Pipelines", description = "CelesTrak automated discovery pipelines")
+        (name = "Pipelines", description = "CelesTrak automated discovery pipelines"),
+        (name = "Operations", description = "Liveness and readiness probes")
     )
 )]
 pub struct ApiDoc;
 
-pub fn default_auth_provider() -> std::sync::Arc<dyn auth::provider::AuthProvider> {
-    if let (Ok(url), Ok(key)) = (
-        std::env::var("SUPABASE_URL"),
-        std::env::var("SUPABASE_ANON_KEY"),
-    ) {
-        if !url.trim().is_empty() && !key.trim().is_empty() {
-            return std::sync::Arc::new(auth::provider::SupabaseAuthProvider::new(url, key));
-        }
-    }
-    let db_url = std::env::var("POSTGRES_URI")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok();
-    if let Some(url) = db_url {
-        if !url.trim().is_empty() {
-            if let Ok(pool) = sqlx::PgPool::connect_lazy(&url) {
-                return std::sync::Arc::new(auth::provider::PostgresAuthProvider::new(pool));
-            }
-        }
-    }
-    std::sync::Arc::new(auth::provider::MemoryAuthProvider::new())
-}
-
-pub fn create_router_with_auth_and_limiter(
+/// The whole application: probes, docs, viewer and the versioned API, wrapped in the
+/// cross-cutting layers of [`http::harden`].
+pub fn build_router(
     repo: SatelliteRepository,
-    auth_provider: std::sync::Arc<dyn auth::provider::AuthProvider>,
-    limiter: std::sync::Arc<dyn services::ratelimit::RateLimiter>,
-) -> Router {
-    let auth_routes = Router::new()
-        .route("/signup", post(auth::signup_handler))
-        .route("/login", post(auth::login_handler))
-        .route("/token", post(auth::token_exchange_handler))
-        .route("/me", get(auth::me_handler))
-        .with_state(auth_provider);
+    auth_state: auth::AuthState,
+    limits: RateLimits,
+    config: &ServerConfig,
+) -> Result<Router, String> {
+    let cert_policy = auth::client_cert_policy_layer(&auth_state.settings);
+    let accounts = Some(auth_state.provider.clone());
+    let auth_routes = auth::router_with_limits(auth_state, &limits);
 
     let api_routes = Router::new()
-        .nest("/auth", auth_routes)
         .route(
             "/satellites",
             post(handlers::create_satellite).get(handlers::list_satellites),
@@ -269,53 +256,48 @@ pub fn create_router_with_auth_and_limiter(
             "/sensors/passes",
             post(handlers::evaluate_sensor_passes_handler),
         )
-        .with_state(repo)
+        .with_state(repo.clone())
         .layer(axum::middleware::from_fn_with_state(
-            limiter,
+            limits.api,
             services::ratelimit::middleware::rate_limit_layer,
+        ))
+        // After the API budget, so credential requests are charged to their own budget only.
+        .nest("/auth", auth_routes)
+        .layer(cert_policy)
+        // Results are computed per caller and per instant; no cache may keep them.
+        .layer(SetResponseHeaderLayer::if_not_present(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
         ));
 
-    const REDOC_HTML: &str = r#"<!DOCTYPE html>
-<html>
-  <head>
-    <title>Astrea SDA API - Interactive OpenAPI Documentation</title>
-    <meta charset="utf-8"/>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <style>body { margin: 0; padding: 0; font-family: 'Inter', sans-serif; }</style>
-  </head>
-  <body>
-    <redoc spec-url='/api-docs/openapi.json' expand-responses="200,201"></redoc>
-    <script src="https://cdn.jsdelivr.net/npm/redoc@latest/bundles/redoc.standalone.js"></script>
-  </body>
-</html>"#;
-
-    Router::new()
+    let app = Router::new()
         .route("/", get(|| async { Redirect::temporary("/swagger-ui/") }))
-        .route("/docs", get(|| async { Html(REDOC_HTML) }))
+        // One self-hosted documentation UI: nothing here is fetched from another origin.
+        .route(
+            "/docs",
+            get(|| async { Redirect::temporary("/swagger-ui/") }),
+        )
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+        .merge(http::probes_with_accounts(repo, accounts))
         .merge(viewer::router(
             std::env::var("VIEWER_ASSETS_DIR")
                 .ok()
                 .map(std::path::PathBuf::from),
         ))
         .nest("/v1", api_routes.clone())
-        .nest("/api/v1", api_routes)
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .nest("/api/v1", api_routes);
+    http::harden(app, config)
 }
 
-pub fn create_router_with_auth(
-    repo: SatelliteRepository,
-    auth_provider: std::sync::Arc<dyn auth::provider::AuthProvider>,
-) -> Router {
-    create_router_with_auth_and_limiter(
-        repo,
-        auth_provider,
-        std::sync::Arc::new(services::ratelimit::NoOpRateLimiter),
-    )
-}
-
+/// Test entry point: development accounts, no rate limits (tests drive the router without a
+/// socket peer to key on), configuration from the environment.
 pub fn create_router(repo: SatelliteRepository) -> Router {
-    create_router_with_auth(repo, default_auth_provider())
+    let config = ServerConfig::from_env().expect("invalid server configuration");
+    build_router(
+        repo,
+        auth::AuthState::development(),
+        RateLimits::disabled(),
+        &config,
+    )
+    .expect("invalid router configuration")
 }

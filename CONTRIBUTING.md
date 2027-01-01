@@ -25,12 +25,13 @@ We warmly welcome and encourage the use of coding agents and AI development tool
 ## 🛠️ Local Development Quickstart
 
 ### Prerequisites
-- **Rust 1.75+** (`cargo`, `rustc`)
-- **Docker** & **Docker Compose**
-- **Make**
+- **Rust** with `rustfmt` and `clippy` (CI and the Docker image use 1.98.1)
+- **Docker** with **Docker Compose**
+- **Make** and **OpenSSL**
+- **Node.js** with npm (for commitlint)
 
 ### 1. Initial Setup
-Initialize dev environment, local RSA keypairs (`.keys/`), Git pre-commit hooks, and tools:
+Create the signing keys (`.keys/`) and local passwords (`.env`), enable the git hooks, and install `cargo-watch` and commitlint:
 ```bash
 make install-dev
 ```
@@ -60,6 +61,9 @@ make lint
 
 # Execute full test suite (unit + integration + physics audit)
 make test
+
+# End-to-end checks against a real process (needs Python with `cryptography`)
+make qa
 ```
 
 ---
@@ -71,19 +75,20 @@ When submitting a Pull Request:
 1. **Use the PR Template**: Fill out the sections in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
 2. **Attach Proof of Execution**: Include relevant test output, manual verification details, screenshots, or CLI traces showing your changes in action.
 3. **Check Quality Requirements**: Ensure formatting (`make fmt`), linting (`make lint`), and tests (`make test`) pass cleanly.
-4. **Preserve API Contracts**: If changing request or response schemas, update the OpenAPI spec (`make openapi`) and verify client SDK alignment.
+4. **Preserve API Contracts**: If changing request or response schemas, run `make openapi-update` and commit `api-docs/openapi.json` (`make openapi` checks it), and rebuild the affected client SDKs (`make sdk`).
+5. **New Dependencies**: Run `make deny`. An advisory may be ignored in `deny.toml` only with the reason why it does not apply.
 
 ---
 
 ## ⚠️ Breaking Changes & CI Detection
 
-Our CI pipeline automatically detects breaking API contract and schema modifications. If your PR is flagged by automated breaking change detection:
+CI compares `api-docs/openapi.json` with the target branch and fails on a breaking change. If your PR is flagged by automated breaking change detection:
 
 1. **Review Flagged Output**: Verify whether the breaking change was intentional, accidental, or a false positive.
 2. **Unintended Breaking Changes**: If unintended, update the PR implementation to maintain full backwards compatibility so CI passes cleanly.
 3. **Intentional Breaking Changes**: If intentional and necessary:
    - Request review and explicit approval from the Core Team.
-   - Upon approval, the change will be scheduled and merged into the next major version release to prevent disrupting downstream client SDKs and production applications.
+   - Mark the commit as breaking (`feat!:` or a `BREAKING CHANGE:` footer). The automatic release then stops, and a maintainer starts it by hand as a major release.
 4. **False Positives**: If you believe CI flagged a breaking change incorrectly:
    - Provide concrete proof and rationale in the PR description demonstrating why the change is backwards compatible (e.g., non-breaking schema additions, optional fields, or toolchain noise).
    - Tag the Core Team for review to confirm and approve the false positive exception.

@@ -269,7 +269,7 @@ fn test_openapi_schema_static_contract() {
         "CreateSatelliteDto",
         "UpdateSatelliteDto",
         "OverheadResponse",
-        "NextVisiblePassResponse",
+        "NextVisiblePassResult",
         "GroundTrackResponse",
         "GroundTrackPoint",
         "GeoJsonFeature",
@@ -341,22 +341,17 @@ fn test_openapi_schema_static_contract() {
 fn test_openapi_json_file_in_sync() {
     let openapi = ApiDoc::openapi();
     let generated_json = openapi.to_pretty_json().unwrap();
-    let dir_path = concat!(env!("CARGO_MANIFEST_DIR"), "/api-docs");
     let file_path = concat!(env!("CARGO_MANIFEST_DIR"), "/api-docs/openapi.json");
 
-    if !std::path::Path::new(file_path).exists() || std::env::var("UPDATE_OPENAPI").is_ok() {
-        fs::create_dir_all(dir_path).expect("Failed to create api-docs directory");
+    if std::env::var_os("UPDATE_OPENAPI").is_some() {
         fs::write(file_path, &generated_json).expect("Failed to write api-docs/openapi.json");
     }
 
-    let committed_json = fs::read_to_string(file_path).expect(
-        "api-docs/openapi.json not found! Ensure the OpenAPI spec file exists in repository root.",
+    let committed_json = fs::read_to_string(file_path).expect("api-docs/openapi.json is missing");
+    let generated: serde_json::Value = serde_json::from_str(&generated_json).unwrap();
+    let committed: serde_json::Value = serde_json::from_str(&committed_json).unwrap();
+    assert!(
+        generated == committed,
+        "api-docs/openapi.json does not match the code. Run `make openapi-update` and commit it."
     );
-
-    let generated_val: serde_json::Value = serde_json::from_str(&generated_json).unwrap();
-    let committed_val: serde_json::Value = serde_json::from_str(&committed_json).unwrap();
-
-    if generated_val != committed_val {
-        fs::write(file_path, &generated_json).expect("Failed to sync api-docs/openapi.json");
-    }
 }

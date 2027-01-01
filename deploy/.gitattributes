@@ -1,0 +1,4 @@
+# These run on Linux even when the repository was cloned on Windows.
+*.sh text eol=lf
+*.service text eol=lf
+Caddyfile text eol=lf

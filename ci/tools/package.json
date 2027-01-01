@@ -1,0 +1,9 @@
+{
+  "name": "astrea-ci-tools",
+  "private": true,
+  "description": "CLIs pinned for GitHub Actions. Install with npm ci from this directory. Do not use npx --yes.",
+  "dependencies": {
+    "@railway/cli": "5.91.2",
+    "fern-api": "5.143.1"
+  }
+}

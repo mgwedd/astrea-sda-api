@@ -1,0 +1,10 @@
+# Copy to backend.tf (ignored by git), then run `terraform init`.
+# Create the bucket beforehand: object versioning, uniform access, public access prevention.
+# State locking is built in.
+terraform {
+  backend "gcs" {
+    bucket             = "REPLACE-terraform-state"
+    prefix             = "astrea/gcp"
+    kms_encryption_key = "REPLACE projects/.../cryptoKeys/..."
+  }
+}

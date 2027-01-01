@@ -1,4 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -9,116 +11,102 @@ use crate::models::{
     SensorScheduleResponse, TrackingRates,
 };
 use crate::services::astrodynamics::{
-    calculate_illumination, calculate_local_sidereal_time, calculate_sun_position_eci, ecf_to_sez,
-    ecf_to_sez_velocity, eci_to_ecf, eci_to_ecf_velocity, observer_position_eci, phase_angle_rad,
-    visual_magnitude,
+    best_visible_instant, calculate_local_sidereal_time, ecf_to_sez, ecf_to_sez_velocity,
+    eci_to_ecf, eci_to_ecf_velocity, find_windows, grid_max, skipped,
 };
-use crate::services::ephemeris::Ephemeris;
+use crate::services::ephemeris::{offset_secs, Ephemeris};
 
-/// Interpolates minimum horizon elevation angle at a given azimuth using 360-degree
-/// piecewise-linear interpolation with circular boundary wrap-around.
-pub fn interpolate_horizon_elevation(mask: &[HorizonMaskPoint], azimuth_deg: f64) -> f64 {
-    if mask.is_empty() {
-        return 0.0;
-    }
-    if mask.len() == 1 {
-        return mask[0].elevation_deg;
-    }
+/// Terrain horizon profile, normalised and sorted by azimuth once.
+pub struct HorizonMask(Vec<(f64, f64)>);
 
-    // Normalize input azimuth into [0.0, 360.0)
-    let az = azimuth_deg.rem_euclid(360.0);
-
-    // Normalize and sort mask points by azimuth
-    let mut sorted: Vec<(f64, f64)> = mask
-        .iter()
-        .map(|p| (p.azimuth_deg.rem_euclid(360.0), p.elevation_deg))
-        .collect();
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let n = sorted.len();
-
-    // Check if within bounds of sorted list [sorted[0].0, sorted[n - 1].0]
-    for i in 0..(n - 1) {
-        let (az_i, el_i) = sorted[i];
-        let (az_next, el_next) = sorted[i + 1];
-
-        if az >= az_i && az <= az_next {
-            let span = az_next - az_i;
-            if span < 1e-9 {
-                return el_i;
-            }
-            let t = (az - az_i) / span;
-            return el_i + t * (el_next - el_i);
+impl HorizonMask {
+    /// Errors when a point is not finite.
+    pub fn new(points: &[HorizonMaskPoint]) -> Result<Self, AppError> {
+        if !points
+            .iter()
+            .all(|p| p.azimuth_deg.is_finite() && p.elevation_deg.is_finite())
+        {
+            return Err(AppError::BadRequest(
+                "horizon mask points must be finite numbers".to_string(),
+            ));
         }
+        let mut sorted: Vec<(f64, f64)> = points
+            .iter()
+            .map(|p| (p.azimuth_deg.rem_euclid(360.0), p.elevation_deg))
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(Self(sorted))
     }
 
-    // Otherwise, az is in the wrap-around segment between sorted[n - 1] and sorted[0]
-    let (az_last, el_last) = sorted[n - 1];
-    let (az_first, el_first) = sorted[0];
+    /// Minimum horizon elevation at an azimuth: piecewise linear with wrap-around at 360 degrees,
+    /// 0 for an empty mask.
+    pub fn elevation(&self, azimuth_deg: f64) -> f64 {
+        let (Some(&(az_first, el_first)), Some(&(az_last, el_last))) =
+            (self.0.first(), self.0.last())
+        else {
+            return 0.0;
+        };
+        let az = azimuth_deg.rem_euclid(360.0);
 
-    let span = az_first + 360.0 - az_last;
-    if span < 1e-9 {
-        return el_last;
+        // First point at or beyond `az`; the segment before it holds the azimuth
+        let next = self.0.partition_point(|p| p.0 < az);
+        let (from, to, dist) = if next == 0 || next == self.0.len() {
+            let to = (az_first + 360.0, el_first);
+            ((az_last, el_last), to, (az - az_last).rem_euclid(360.0))
+        } else {
+            let from = self.0[next - 1];
+            (from, self.0[next], az - from.0)
+        };
+        let span = to.0 - from.0;
+        if span < 1e-9 {
+            return to.1;
+        }
+        from.1 + dist / span * (to.1 - from.1)
     }
-
-    let dist = if az >= az_last {
-        az - az_last
-    } else {
-        az + 360.0 - az_last
-    };
-
-    let t = dist / span;
-    el_last + t * (el_first - el_last)
 }
 
 /// Computes instantaneous range rate, azimuth angular tracking rate, and elevation
 /// angular tracking rate from Topocentric SEZ position (km) and velocity (km/s).
-pub fn calculate_tracking_rates(pos_sez: [f64; 3], vel_sez: [f64; 3]) -> TrackingRates {
-    let s = pos_sez[0];
-    let e = pos_sez[1];
-    let z = pos_sez[2];
-
-    let vs = vel_sez[0];
-    let ve = vel_sez[1];
-    let vz = vel_sez[2];
+///
+/// At the exact zenith the azimuth rate of a moving target is unbounded and returned as infinity,
+/// and the elevation rate is that of the target leaving the zenith. Errors at zero range.
+pub fn calculate_tracking_rates(
+    pos_sez: [f64; 3],
+    vel_sez: [f64; 3],
+) -> Result<TrackingRates, AppError> {
+    let [s, e, z] = pos_sez;
+    let [vs, ve, vz] = vel_sez;
 
     let range = (s * s + e * e + z * z).sqrt();
-    if range < 1e-6 {
-        return TrackingRates {
-            range_rate_kms: 0.0,
-            azimuth_rate_deg_s: 0.0,
-            elevation_rate_deg_s: 0.0,
-        };
+    if !range.is_finite() || range < 1e-6 {
+        return Err(AppError::BadRequest(format!(
+            "tracking rates are undefined at a range of {range} km from the sensor"
+        )));
     }
 
     // Range rate: d(rho)/dt = (s*vs + e*ve + z*vz) / rho in km/s
     let range_rate_kms = (s * vs + e * ve + z * vz) / range;
 
-    // Horizontal range squared: rho_h^2 = s^2 + e^2
+    // Horizontal range: rho_h^2 = s^2 + e^2
     let rho_h_sq = s * s + e * e;
-    let rho_h = rho_h_sq.sqrt();
-
-    // Azimuth rate: d(atan2(e, -s))/dt = (-s*ve + e*vs) / (s^2 + e^2) in rad/s
-    let azimuth_rate_deg_s = if rho_h_sq < 1e-12 {
-        0.0 // Near zenith keyhole singularity
+    let (az_rate, el_rate) = if rho_h_sq > 0.0 {
+        (
+            // d(atan2(e, -s))/dt = (-s*ve + e*vs) / rho_h^2 in rad/s
+            (-s * ve + e * vs) / rho_h_sq,
+            // d(asin(z / rho))/dt = (rho * vz - z * range_rate) / (rho * rho_h) in rad/s
+            (range * vz - z * range_rate_kms) / (range * rho_h_sq.sqrt()),
+        )
     } else {
-        let az_rate_rad_s = (-s * ve + e * vs) / rho_h_sq;
-        az_rate_rad_s * (180.0 / PI)
+        let v_h = vs.hypot(ve);
+        let az_rate = if v_h > 0.0 { f64::INFINITY } else { 0.0 };
+        (az_rate, -z.signum() * v_h / range)
     };
 
-    // Elevation rate: d(asin(z / rho))/dt = (rho * vz - z * range_rate) / (rho * rho_h) in rad/s
-    let elevation_rate_deg_s = if rho_h < 1e-6 {
-        0.0
-    } else {
-        let el_rate_rad_s = (range * vz - z * range_rate_kms) / (range * rho_h);
-        el_rate_rad_s * (180.0 / PI)
-    };
-
-    TrackingRates {
+    Ok(TrackingRates {
         range_rate_kms,
-        azimuth_rate_deg_s,
-        elevation_rate_deg_s,
-    }
+        azimuth_rate_deg_s: az_rate * (180.0 / PI),
+        elevation_rate_deg_s: el_rate * (180.0 / PI),
+    })
 }
 
 /// Topocentric state bundle containing look angles, slant range, and tracking rates.
@@ -153,7 +141,7 @@ pub fn topocentric_state_from_ephemeris(
     let range_km = (s * s + e * e + z * z).sqrt();
     let elevation_deg = (z / range_km).clamp(-1.0, 1.0).asin().to_degrees();
     let azimuth_deg = e.atan2(-s).to_degrees().rem_euclid(360.0);
-    let rates = calculate_tracking_rates(pos_sez, vel_sez);
+    let rates = calculate_tracking_rates(pos_sez, vel_sez)?;
 
     Ok(TopocentricState {
         azimuth_deg,
@@ -163,15 +151,15 @@ pub fn topocentric_state_from_ephemeris(
     })
 }
 
-/// Evaluates visibility margin for a sensor: elevation - max(min_elevation, horizon_mask(azimuth)).
-fn calculate_elevation_margin(state: &TopocentricState, sensor: &SensorDefinition) -> f64 {
-    let min_el = sensor.min_elevation_deg.unwrap_or(10.0).clamp(-10.0, 89.0);
-    let horizon_el = match &sensor.horizon_mask {
-        Some(mask) if !mask.is_empty() => interpolate_horizon_elevation(mask, state.azimuth_deg),
-        _ => -90.0,
-    };
-    let effective_threshold = min_el.max(horizon_el);
-    state.elevation_deg - effective_threshold
+/// Largest angular rate reported; the azimuth rate is unbounded at the exact zenith, which JSON
+/// cannot express.
+const MAX_REPORTED_RATE_DEG_S: f64 = 1e6;
+
+/// Passes found for one satellite and one sensor, and how far the search got.
+pub struct SensorPassOutcome {
+    pub passes: Vec<ScheduledSensorPass>,
+    pub is_complete: bool,
+    pub searched_until: DateTime<Utc>,
 }
 
 /// Finds all tracking passes for a single satellite over a specific ground sensor,
@@ -182,248 +170,207 @@ pub fn find_sensor_passes(
     start_time: DateTime<Utc>,
     duration_days: f64,
     cancel: &CancellationToken,
-) -> Result<Vec<ScheduledSensorPass>, AppError> {
-    let days = duration_days.clamp(0.1, 14.0);
-    let total_minutes = (days * 24.0 * 60.0).ceil() as i64;
-    let alt_km = sensor.alt_m / 1000.0;
-
+) -> Result<SensorPassOutcome, AppError> {
     let ephem = Ephemeris::from_satellite(satellite)?;
+    find_sensor_passes_with(&ephem, satellite, sensor, start_time, duration_days, cancel)
+}
+
+pub(crate) fn find_sensor_passes_with(
+    ephem: &Ephemeris,
+    satellite: &Satellite,
+    sensor: &SensorDefinition,
+    start_time: DateTime<Utc>,
+    duration_days: f64,
+    cancel: &CancellationToken,
+) -> Result<SensorPassOutcome, AppError> {
+    if !duration_days.is_finite() {
+        return Err(AppError::BadRequest(
+            "duration must be a finite number of days".to_string(),
+        ));
+    }
+    let days = duration_days.clamp(0.1, 14.0);
+    let end = offset_secs(start_time, days * 86_400.0)?;
+    let alt_km = sensor.alt_m / 1000.0;
+    let min_el = sensor.min_elevation_deg.unwrap_or(10.0).clamp(-10.0, 89.0);
+    let mask = match sensor.horizon_mask.as_deref() {
+        None | Some([]) => None,
+        Some(points) => Some(HorizonMask::new(points)?),
+    };
+
     let sensor_id = sensor.id.unwrap_or_else(Uuid::new_v4);
 
-    let eval_state = |t: DateTime<Utc>| -> Result<TopocentricState, AppError> {
-        topocentric_state_from_ephemeris(&ephem, sensor.lat, sensor.lon, alt_km, t)
+    let state = |t: DateTime<Utc>| {
+        topocentric_state_from_ephemeris(ephem, sensor.lat, sensor.lon, alt_km, t)
+    };
+    let above_minimum = |t: DateTime<Utc>| Ok(state(t)?.elevation_deg - min_el);
+    // Visibility margin: elevation - max(min_elevation, horizon_mask(azimuth))
+    let margin = |t: DateTime<Utc>| {
+        let st = state(t)?;
+        let cutoff = mask
+            .as_ref()
+            .map_or(min_el, |m| min_el.max(m.elevation(st.azimuth_deg)));
+        Ok(st.elevation_deg - cutoff)
+    };
+    let round = |x: f64, scale: f64| (x * scale).round() / scale;
+    let reported_rate = |x: f64| {
+        round(
+            x.clamp(-MAX_REPORTED_RATE_DEG_S, MAX_REPORTED_RATE_DEG_S),
+            1000.0,
+        )
     };
 
-    let eval_margin = |t: DateTime<Utc>| -> Result<f64, AppError> {
-        let st = eval_state(t)?;
-        Ok(calculate_elevation_margin(&st, sensor))
-    };
+    // The mask can only shorten the passes above the minimum elevation, but it can leave openings
+    // far shorter than a minute, so those passes are searched again on a finer grid.
+    let unmasked = find_windows(
+        &above_minimum,
+        start_time,
+        end,
+        Duration::minutes(1),
+        cancel,
+    )?;
+    let mut cut = unmasked.cut;
+    let mut windows = unmasked.windows;
+    if mask.is_some() {
+        let passes = std::mem::take(&mut windows);
+        for (from, to) in passes {
+            let open = find_windows(&margin, from, to, Duration::seconds(5), cancel)?;
+            windows.extend(open.windows);
+            if let Some(found) = open.cut {
+                cut = Some(found);
+                break;
+            }
+        }
+    }
 
     let mut passes = Vec::new();
-    let mut pass_id = 1;
-    let mut k: i64 = 0;
-
-    while k < total_minutes {
+    for (aos_time, los_time) in windows {
         if cancel.is_cancelled() {
             return Err(crate::services::ephemeris::cancelled());
         }
+        let elevation = |t| state(t).map(|s| s.elevation_deg);
+        let tca_time = grid_max(elevation, aos_time, los_time, Duration::minutes(1))?;
+        let (aos_state, tca_state, los_state) =
+            (state(aos_time)?, state(tca_time)?, state(los_time)?);
 
-        let t_curr = start_time + Duration::minutes(k);
-        let m_curr = eval_margin(t_curr)?;
+        // Peak rates: best 5 s sample, refined, since a near-zenith azimuth peak lasts under a
+        // second. The azimuth peak sits next to the elevation peak, so that is tried as well.
+        let az_rate = |t| state(t).map(|s| s.rates.azimuth_rate_deg_s.abs());
+        let el_rate = |t| state(t).map(|s| s.rates.elevation_rate_deg_s.abs());
+        // Widened for passes over 4 h, which only slowly moving objects have.
+        let step = Duration::seconds(5).max((los_time - aos_time) / 2880);
+        let peak_az_rate = az_rate(grid_max(az_rate, aos_time, los_time, step)?)?
+            .max(tca_state.rates.azimuth_rate_deg_s.abs());
+        let peak_el_rate = el_rate(grid_max(el_rate, aos_time, los_time, step)?)?;
 
-        if m_curr >= 0.0 {
-            // Find AOS (crossing threshold from below)
-            let mut below = t_curr - Duration::minutes(1);
-            let mut above = t_curr;
-            let aos_time = if k == 0 {
-                start_time
-            } else {
-                while (above - below).num_milliseconds() > 1000 {
-                    let mid = below + (above - below) / 2;
-                    if eval_margin(mid)? >= 0.0 {
-                        above = mid;
-                    } else {
-                        below = mid;
-                    }
-                }
-                above
-            };
+        let within = |value: f64, limit: Option<f64>| limit.is_none_or(|l| value <= l);
+        let is_mount_feasible = within(tca_state.elevation_deg, sensor.max_elevation_deg)
+            && within(peak_az_rate, sensor.max_azimuth_rate_deg_s)
+            && within(peak_el_rate, sensor.max_elevation_rate_deg_s);
 
-            let aos_state = eval_state(aos_time)?;
-
-            // Trace forward to find LOS (crossing margin back below 0)
-            let mut t_scan = t_curr + Duration::minutes(1);
-            let mut peak_time = t_curr;
-            let mut peak_elev = aos_state.elevation_deg;
-
-            while k < total_minutes {
-                let m_scan = eval_margin(t_scan)?;
-                let st_scan = eval_state(t_scan)?;
-                if st_scan.elevation_deg > peak_elev {
-                    peak_elev = st_scan.elevation_deg;
-                    peak_time = t_scan;
-                }
-                if m_scan < 0.0 {
-                    break;
-                }
-                t_scan += Duration::minutes(1);
-                k += 1;
-            }
-
-            let los_time = if k >= total_minutes {
-                start_time + Duration::minutes(total_minutes)
-            } else {
-                let mut los_above = t_scan - Duration::minutes(1);
-                let mut los_below = t_scan;
-                while (los_below - los_above).num_milliseconds() > 1000 {
-                    let mid = los_above + (los_below - los_above) / 2;
-                    if eval_margin(mid)? >= 0.0 {
-                        los_above = mid;
-                    } else {
-                        los_below = mid;
-                    }
-                }
-                los_below
-            };
-
-            let duration_sec = (los_time - aos_time).num_milliseconds() as f64 / 1000.0;
-            if duration_sec < 10.0 {
-                k += 1;
-                continue;
-            }
-
-            // Refine peak elevation with golden section search around peak_time
-            let gr = 0.618_033_988_75;
-            let (mut lo_t, mut hi_t) = (
-                peak_time - Duration::minutes(1),
-                peak_time + Duration::minutes(1),
-            );
-            if lo_t < aos_time {
-                lo_t = aos_time;
-            }
-            if hi_t > los_time {
-                hi_t = los_time;
-            }
-
-            while (hi_t - lo_t).num_milliseconds() > 1000 {
-                let diff_ms = (hi_t - lo_t).num_milliseconds() as f64;
-                let m1 = hi_t - Duration::milliseconds((gr * diff_ms) as i64);
-                let m2 = lo_t + Duration::milliseconds((gr * diff_ms) as i64);
-                if eval_state(m1)?.elevation_deg > eval_state(m2)?.elevation_deg {
-                    hi_t = m2;
-                } else {
-                    lo_t = m1;
-                }
-            }
-
-            let tca_time = lo_t + (hi_t - lo_t) / 2;
-            let tca_state = eval_state(tca_time)?;
-            let los_state = eval_state(los_time)?;
-
-            // Sample across pass window [aos_time, los_time] to detect peak tracking rates
-            let mut peak_az_rate = 0.0_f64;
-            let mut peak_el_rate = 0.0_f64;
-            let mut max_observed_el = peak_elev.max(tca_state.elevation_deg);
-
-            let sample_step_s = 5;
-            let pass_steps = (duration_sec / sample_step_s as f64).ceil() as i64;
-            for s in 0..=pass_steps {
-                let t_sample = aos_time + Duration::seconds(s * sample_step_s);
-                let t_eval = if t_sample > los_time {
-                    los_time
-                } else {
-                    t_sample
-                };
-                let st = eval_state(t_eval)?;
-
-                let az_r = st.rates.azimuth_rate_deg_s.abs();
-                let el_r = st.rates.elevation_rate_deg_s.abs();
-                if az_r > peak_az_rate {
-                    peak_az_rate = az_r;
-                }
-                if el_r > peak_el_rate {
-                    peak_el_rate = el_r;
-                }
-                if st.elevation_deg > max_observed_el {
-                    max_observed_el = st.elevation_deg;
-                }
-            }
-
-            // Also check at TCA explicitly
-            let tca_az_r = tca_state.rates.azimuth_rate_deg_s.abs();
-            let tca_el_r = tca_state.rates.elevation_rate_deg_s.abs();
-            if tca_az_r > peak_az_rate {
-                peak_az_rate = tca_az_r;
-            }
-            if tca_el_r > peak_el_rate {
-                peak_el_rate = tca_el_r;
-            }
-
-            // Check mount mechanical limits
-            let mut is_mount_feasible = true;
-            if let Some(max_el) = sensor.max_elevation_deg {
-                if max_observed_el > max_el {
-                    is_mount_feasible = false;
-                }
-            }
-            if let Some(max_az_rate) = sensor.max_azimuth_rate_deg_s {
-                if peak_az_rate > max_az_rate {
-                    is_mount_feasible = false;
-                }
-            }
-            if let Some(max_el_rate) = sensor.max_elevation_rate_deg_s {
-                if peak_el_rate > max_el_rate {
-                    is_mount_feasible = false;
-                }
-            }
-
-            // Illumination and optical visibility at TCA
-            let is_optical_visible = match calculate_illumination(
-                satellite,
-                sensor.lat,
-                sensor.lon,
-                sensor.alt_m,
-                tca_time,
-            ) {
-                Ok(illum) => illum.is_visibly_observable,
-                Err(_) => false,
-            };
-
-            let visual_magnitude = if is_optical_visible {
-                let sat_eci = ephem
-                    .propagate(tca_time)
-                    .map(|p| p.position)
-                    .unwrap_or([0.0; 3]);
-                let obs_eci = observer_position_eci(sensor.lat, sensor.lon, alt_km, tca_time);
-                let sun_eci = calculate_sun_position_eci(tca_time);
-                let gamma = phase_angle_rad(sat_eci, obs_eci, sun_eci);
-                let mag = visual_magnitude(tca_state.range_km, gamma);
-                Some((mag * 10.0).round() / 10.0)
-            } else {
-                None
-            };
-
-            let optical_only = sensor.optical_only.unwrap_or(false);
-            if !optical_only || is_optical_visible {
-                passes.push(ScheduledSensorPass {
-                    pass_id,
-                    sensor_id,
-                    sensor_name: sensor.name.clone(),
-                    satellite_id: satellite.id,
-                    satellite_name: satellite.name.clone(),
-                    aos_time,
-                    aos_azimuth_deg: (aos_state.azimuth_deg * 100.0).round() / 100.0,
-                    aos_elevation_deg: (aos_state.elevation_deg * 100.0).round() / 100.0,
-                    tca_time,
-                    tca_azimuth_deg: (tca_state.azimuth_deg * 100.0).round() / 100.0,
-                    max_elevation_deg: (max_observed_el * 100.0).round() / 100.0,
-                    tca_range_km: (tca_state.range_km * 10.0).round() / 10.0,
-                    tca_range_rate_kms: (tca_state.rates.range_rate_kms * 1000.0).round() / 1000.0,
-                    tca_azimuth_rate_deg_s: (tca_state.rates.azimuth_rate_deg_s * 1000.0).round()
-                        / 1000.0,
-                    tca_elevation_rate_deg_s: (tca_state.rates.elevation_rate_deg_s * 1000.0)
-                        .round()
-                        / 1000.0,
-                    peak_azimuth_rate_deg_s: (peak_az_rate * 1000.0).round() / 1000.0,
-                    peak_elevation_rate_deg_s: (peak_el_rate * 1000.0).round() / 1000.0,
-                    is_mount_feasible,
-                    is_optical_visible,
-                    visual_magnitude,
-                    los_time,
-                    los_azimuth_deg: (los_state.azimuth_deg * 100.0).round() / 100.0,
-                    los_elevation_deg: (los_state.elevation_deg * 100.0).round() / 100.0,
-                    duration_seconds: (duration_sec * 10.0).round() / 10.0,
-                });
-                pass_id += 1;
-            }
+        let visible = best_visible_instant(
+            ephem, sensor.lat, sensor.lon, alt_km, aos_time, tca_time, los_time,
+        )?;
+        if sensor.optical_only.unwrap_or(false) && visible.is_none() {
+            continue;
         }
-        k += 1;
+
+        let duration_sec = (los_time - aos_time).num_milliseconds() as f64 / 1000.0;
+        passes.push(ScheduledSensorPass {
+            pass_id: passes.len() + 1,
+            sensor_id,
+            sensor_name: sensor.name.clone(),
+            satellite_id: satellite.id,
+            satellite_name: satellite.name.clone(),
+            aos_time,
+            aos_azimuth_deg: round(aos_state.azimuth_deg, 100.0),
+            aos_elevation_deg: round(aos_state.elevation_deg, 100.0),
+            tca_time,
+            tca_azimuth_deg: round(tca_state.azimuth_deg, 100.0),
+            max_elevation_deg: round(tca_state.elevation_deg, 100.0),
+            tca_range_km: round(tca_state.range_km, 10.0),
+            tca_range_rate_kms: round(tca_state.rates.range_rate_kms, 1000.0),
+            tca_azimuth_rate_deg_s: reported_rate(tca_state.rates.azimuth_rate_deg_s),
+            tca_elevation_rate_deg_s: reported_rate(tca_state.rates.elevation_rate_deg_s),
+            peak_azimuth_rate_deg_s: reported_rate(peak_az_rate),
+            peak_elevation_rate_deg_s: reported_rate(peak_el_rate),
+            is_mount_feasible,
+            is_optical_visible: visible.is_some(),
+            best_visible_time: visible,
+            los_time,
+            los_azimuth_deg: round(los_state.azimuth_deg, 100.0),
+            los_elevation_deg: round(los_state.elevation_deg, 100.0),
+            duration_seconds: round(duration_sec, 10.0),
+        });
     }
 
-    Ok(passes)
+    Ok(SensorPassOutcome {
+        passes,
+        is_complete: cut.is_none(),
+        searched_until: cut.map_or(end, |(t, _)| t),
+    })
 }
 
-/// Multi-station sensor network scheduler generating unified pass schedules and inter-sensor handovers.
+/// Longest tracking gap still reported as a handover.
+const MAX_HANDOVER_GAP_S: f64 = 3600.0;
+
+/// Handovers between different sensors tracking the same satellite, by time.
+///
+/// Every pair of passes that overlap is a handover at the later AOS, with the time both sensors
+/// see the satellite: min(LOS_A, LOS_B) - AOS_B. A pass that no earlier pass overlaps is paired
+/// with the one that ended last before it, when that is another sensor's and at most an hour ago;
+/// the gap is a negative overlap.
+pub fn find_handovers(passes: &[ScheduledSensorPass]) -> Vec<SensorHandover> {
+    let mut by_satellite: BTreeMap<Uuid, Vec<&ScheduledSensorPass>> = BTreeMap::new();
+    for p in passes {
+        by_satellite.entry(p.satellite_id).or_default().push(p);
+    }
+
+    let mut handovers = Vec::new();
+    for sat_passes in by_satellite.values_mut() {
+        sat_passes.sort_by_key(|p| p.aos_time);
+        for (i, b) in sat_passes.iter().enumerate() {
+            let mut record = |a: &ScheduledSensorPass, overlap_s: f64| {
+                if a.sensor_id != b.sensor_id {
+                    handovers.push(SensorHandover {
+                        satellite_id: b.satellite_id,
+                        satellite_name: b.satellite_name.clone(),
+                        from_sensor_id: a.sensor_id,
+                        from_sensor_name: a.sensor_name.clone(),
+                        to_sensor_id: b.sensor_id,
+                        to_sensor_name: b.sensor_name.clone(),
+                        handover_time: b.aos_time,
+                        overlap_seconds: (overlap_s * 10.0).round() / 10.0,
+                    });
+                }
+            };
+            let seconds = |d: Duration| d.num_milliseconds() as f64 / 1000.0;
+            let earlier = &sat_passes[..i];
+            let mut overlapped = false;
+            for a in earlier.iter().filter(|a| a.los_time >= b.aos_time) {
+                overlapped = true;
+                record(a, seconds(a.los_time.min(b.los_time) - b.aos_time));
+            }
+            if !overlapped {
+                let earlier_other = earlier
+                    .iter()
+                    .filter(|a| a.sensor_id != b.sensor_id)
+                    .max_by_key(|a| a.los_time);
+                if let Some(a) = earlier_other {
+                    let gap = seconds(b.aos_time - a.los_time);
+                    if (0.0..=MAX_HANDOVER_GAP_S).contains(&gap) {
+                        record(a, -gap);
+                    }
+                }
+            }
+        }
+    }
+    handovers.sort_by_key(|h| h.handover_time);
+    handovers
+}
+
+/// Multi-station sensor network scheduler generating unified pass schedules and inter-sensor
+/// handovers. A satellite that cannot be propagated is listed in `skipped` and does not affect the
+/// others; when that is all of them, the first failure is returned.
 pub fn schedule_sensor_network(
     satellites: &[Satellite],
     sensors: &[SensorDefinition],
@@ -433,71 +380,88 @@ pub fn schedule_sensor_network(
 ) -> Result<SensorScheduleResponse, AppError> {
     let mut normalized_sensors = sensors.to_vec();
     for s in &mut normalized_sensors {
-        if s.id.is_none() {
-            s.id = Some(Uuid::new_v4());
-        }
+        s.id.get_or_insert_with(Uuid::new_v4);
     }
 
-    let mut all_passes = Vec::new();
+    let days = if duration_days.is_finite() {
+        duration_days.clamp(0.1, 14.0)
+    } else {
+        duration_days
+    };
+    let end_time = offset_secs(start_time, days * 86_400.0)?;
 
-    for sat in satellites {
-        for sensor in &normalized_sensors {
+    let screened: Vec<Result<SensorPassOutcome, AppError>> = satellites
+        .par_iter()
+        .map(|sat| {
             if cancel.is_cancelled() {
                 return Err(crate::services::ephemeris::cancelled());
             }
-            let passes = find_sensor_passes(sat, sensor, start_time, duration_days, cancel)?;
-            all_passes.extend(passes);
+            let ephem = Ephemeris::from_satellite(sat)?;
+            let mut passes = Vec::new();
+            let mut is_complete = true;
+            let mut searched_until = end_time;
+            for sensor in &normalized_sensors {
+                let outcome = find_sensor_passes_with(
+                    &ephem,
+                    sat,
+                    sensor,
+                    start_time,
+                    duration_days,
+                    cancel,
+                )?;
+                passes.extend(outcome.passes);
+                if !outcome.is_complete {
+                    is_complete = false;
+                    searched_until = searched_until.min(outcome.searched_until);
+                }
+            }
+            Ok(SensorPassOutcome {
+                passes,
+                is_complete,
+                searched_until,
+            })
+        })
+        .collect();
+
+    let mut all_passes = Vec::new();
+    let mut skipped_satellites = Vec::new();
+    let mut first_error = None;
+    let mut is_complete = true;
+    let mut searched_until = end_time;
+    for (sat, outcome) in satellites.iter().zip(screened) {
+        match outcome {
+            Ok(outcome) => {
+                all_passes.extend(outcome.passes);
+                if !outcome.is_complete {
+                    is_complete = false;
+                    searched_until = searched_until.min(outcome.searched_until);
+                }
+            }
+            Err(e @ AppError::Sgp4Error(_)) => {
+                skipped_satellites.push(skipped(sat, &e));
+                first_error.get_or_insert(e);
+                is_complete = false;
+            }
+            Err(e) => return Err(e),
         }
     }
+    if let Some(e) = first_error.filter(|_| skipped_satellites.len() == satellites.len()) {
+        return Err(e);
+    }
 
-    // Sort all passes chronologically by AOS time
     all_passes.sort_by_key(|a| a.aos_time);
-
-    // Re-index pass_id consecutively
     for (idx, p) in all_passes.iter_mut().enumerate() {
         p.pass_id = idx + 1;
     }
 
-    // Detect sensor handovers across passes for each satellite
-    let mut handovers = Vec::new();
-
-    for sat in satellites {
-        let sat_passes: Vec<&ScheduledSensorPass> = all_passes
-            .iter()
-            .filter(|p| p.satellite_id == sat.id)
-            .collect();
-
-        for i in 0..sat_passes.len().saturating_sub(1) {
-            let p_a = sat_passes[i];
-            let p_b = sat_passes[i + 1];
-
-            if p_a.sensor_id != p_b.sensor_id {
-                let overlap_s = (p_a.los_time - p_b.aos_time).num_milliseconds() as f64 / 1000.0;
-                // Overlap (dual station tracking) or sequential handover within 1 hour
-                if overlap_s >= 0.0 || overlap_s.abs() <= 3600.0 {
-                    handovers.push(SensorHandover {
-                        satellite_id: sat.id,
-                        satellite_name: sat.name.clone(),
-                        from_sensor_id: p_a.sensor_id,
-                        from_sensor_name: p_a.sensor_name.clone(),
-                        to_sensor_id: p_b.sensor_id,
-                        to_sensor_name: p_b.sensor_name.clone(),
-                        handover_time: p_b.aos_time,
-                        overlap_seconds: (overlap_s * 10.0).round() / 10.0,
-                    });
-                }
-            }
-        }
-    }
-
-    let end_time = start_time + Duration::milliseconds((duration_days * 86_400_000.0) as i64);
-    let total_passes = all_passes.len();
-
     Ok(SensorScheduleResponse {
         start: start_time,
         end: end_time,
-        total_passes,
+        is_complete,
+        searched_until,
+        total_passes: all_passes.len(),
+        handovers: find_handovers(&all_passes),
         passes: all_passes,
-        handovers,
+        skipped: skipped_satellites,
     })
 }

@@ -3,8 +3,7 @@ use astrea_sda_api::{
     models::{HorizonMaskPoint, Satellite, SensorDefinition, Tle},
     repository::SatelliteRepository,
     services::sensor::{
-        calculate_tracking_rates, find_sensor_passes, interpolate_horizon_elevation,
-        schedule_sensor_network,
+        calculate_tracking_rates, find_sensor_passes, schedule_sensor_network, HorizonMask,
     },
 };
 use axum::{body::Body, http::Request};
@@ -13,6 +12,10 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+fn interpolate_horizon_elevation(mask: &[HorizonMaskPoint], azimuth_deg: f64) -> f64 {
+    HorizonMask::new(mask).unwrap().elevation(azimuth_deg)
+}
 
 fn sample_iss() -> Satellite {
     Satellite {
@@ -26,6 +29,7 @@ fn sample_iss() -> Satellite {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     }
 }
 
@@ -98,7 +102,7 @@ fn test_analytical_tracking_rates_against_numerical_oracle() {
     let pos_sez = [1200.0, -850.0, 450.0];
     let vel_sez = [-3.5, 4.2, 1.8];
 
-    let rates = calculate_tracking_rates(pos_sez, vel_sez);
+    let rates = calculate_tracking_rates(pos_sez, vel_sez).unwrap();
 
     // Finite difference numerical oracle with small dt
     let dt = 1e-4_f64;
@@ -164,9 +168,9 @@ fn test_zenith_keyhole_handling() {
     let pos_zenith = [1e-9, 1e-9, 600.0];
     let vel_horizontal = [7.5, 0.0, 0.0];
 
-    let rates = calculate_tracking_rates(pos_zenith, vel_horizontal);
+    let rates = calculate_tracking_rates(pos_zenith, vel_horizontal).unwrap();
 
-    // Azimuth rate should be safely handled (0.0 guard) without NaN or panic
+    // Off the exact singularity the rates are huge but finite
     assert!(rates.azimuth_rate_deg_s.is_finite());
     assert!(rates.elevation_rate_deg_s.is_finite());
     assert!(rates.range_rate_kms.is_finite());
@@ -192,7 +196,9 @@ fn test_single_sensor_pass_evaluation() {
         optical_only: None,
     };
 
-    let passes = find_sensor_passes(&sat, &sensor, start_time, 2.0, &cancel).unwrap();
+    let passes = find_sensor_passes(&sat, &sensor, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
 
     assert!(
         !passes.is_empty(),
@@ -211,8 +217,9 @@ fn test_single_sensor_pass_evaluation() {
     let mut restricted_sensor = sensor.clone();
     restricted_sensor.max_azimuth_rate_deg_s = Some(0.01);
 
-    let restricted_passes =
-        find_sensor_passes(&sat, &restricted_sensor, start_time, 2.0, &cancel).unwrap();
+    let restricted_passes = find_sensor_passes(&sat, &restricted_sensor, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
     assert!(!restricted_passes.is_empty());
     for p in &restricted_passes {
         assert!(
@@ -279,9 +286,12 @@ fn test_terrain_horizon_masking_clips_passes() {
         optical_only: None,
     };
 
-    let passes_flat = find_sensor_passes(&sat, &sensor_flat, start_time, 2.0, &cancel).unwrap();
-    let passes_mountain =
-        find_sensor_passes(&sat, &sensor_mountain, start_time, 2.0, &cancel).unwrap();
+    let passes_flat = find_sensor_passes(&sat, &sensor_flat, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
+    let passes_mountain = find_sensor_passes(&sat, &sensor_mountain, start_time, 2.0, &cancel)
+        .unwrap()
+        .passes;
 
     let total_duration_flat: f64 = passes_flat.iter().map(|p| p.duration_seconds).sum();
     let total_duration_mountain: f64 = passes_mountain.iter().map(|p| p.duration_seconds).sum();
@@ -414,6 +424,7 @@ async fn test_api_sensor_endpoints_integration() {
                     }
                 ],
                 "satelliteIds": [sat_id],
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),
@@ -441,6 +452,7 @@ async fn test_api_sensor_endpoints_integration() {
                     "minElevationDeg": 15.0
                 },
                 "satelliteId": sat_id,
+                "start": "2024-03-24T00:00:00Z",
                 "durationDays": 1.0
             })
             .to_string(),
@@ -493,4 +505,72 @@ async fn test_api_sensor_endpoints_integration() {
         .unwrap();
     let (status, _) = call_router(&app, bad_lat_req).await;
     assert_eq!(status, 400);
+}
+
+// Truth: Skyfield 1.49 sampled every 0.5 s. Each opening is a few seconds of a pass seen through a
+// gap in the mask under four degrees wide, so a one-minute grid steps over most of them.
+#[test]
+fn openings_in_the_mask_shorter_than_a_minute_are_found() {
+    let sat = Satellite {
+        id: Uuid::new_v4(),
+        name: "TEST".to_string(),
+        tle: Tle {
+            line_one: "1 90001U 98067A   26060.00000000  .00000000  00000-0  00000+0 0  9993"
+                .to_string(),
+            line_two: "2 90001  51.6000  10.0000 0005000   0.0000   0.0000 15.50000000    12"
+                .to_string(),
+        },
+        created_date: Utc::now(),
+        last_modified_date: Utc::now(),
+        ..Default::default()
+    };
+    let point = |azimuth_deg, elevation_deg| HorizonMaskPoint {
+        azimuth_deg,
+        elevation_deg,
+    };
+    let sensor = SensorDefinition {
+        id: None,
+        name: "Valley".to_string(),
+        lat: 40.0,
+        lon: -75.0,
+        alt_m: 100.0,
+        min_elevation_deg: Some(10.0),
+        max_elevation_deg: None,
+        max_azimuth_rate_deg_s: None,
+        max_elevation_rate_deg_s: None,
+        horizon_mask: Some(vec![
+            point(1.68, 85.0),
+            point(2.68, 0.0),
+            point(5.68, 0.0),
+            point(6.68, 85.0),
+        ]),
+        optical_only: None,
+    };
+    let start = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+    let passes = find_sensor_passes(&sat, &sensor, start, 3.0, &CancellationToken::new())
+        .unwrap()
+        .passes;
+    // (opening, seconds after the start; length, s; peak elevation, degrees)
+    for (open, length, peak) in [
+        (1296.5, 10.5, 12.21),
+        (7105.0, 10.0, 13.45),
+        (12944.5, 5.5, 37.06),
+        (84790.0, 10.5, 13.71),
+        (90600.5, 10.5, 12.04),
+        (96426.0, 7.0, 25.24),
+        (162390.5, 9.5, 88.28),
+        (168280.5, 10.0, 16.36),
+        (174097.0, 10.5, 11.44),
+        (179912.5, 9.0, 19.09),
+        (251767.0, 9.0, 20.89),
+        (257593.5, 10.5, 11.54),
+    ] {
+        let found = passes.iter().find(|p| {
+            let aos = (p.aos_time - start).num_milliseconds() as f64 / 1000.0;
+            (aos - open).abs() < 1.5
+        });
+        let found = found.unwrap_or_else(|| panic!("no pass at {open} s: {passes:#?}"));
+        assert!((found.duration_seconds - length).abs() < 1.5, "{found:?}");
+        assert!((found.max_elevation_deg - peak).abs() < 0.3, "{found:?}");
+    }
 }

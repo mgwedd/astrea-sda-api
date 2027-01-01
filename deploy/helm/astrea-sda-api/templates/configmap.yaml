@@ -1,0 +1,25 @@
+{{- include "astrea.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "astrea.fullname" . }}
+  labels:
+    {{- include "astrea.labels" (dict "root" . "component" "api") | nindent 4 }}
+data:
+  {{- range $name, $value := merge (dict) .Values.discovery.config .Values.config }}
+  {{- if not (kindIs "invalid" $value) }}
+  {{ $name }}: {{ $value | quote }}
+  {{- end }}
+  {{- end }}
+{{- with .Values.caCertificates }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "astrea.fullname" $ }}-ca
+  labels:
+    {{- include "astrea.labels" (dict "root" $ "component" "api") | nindent 4 }}
+data:
+  ca.pem: |
+    {{- . | nindent 4 }}
+{{- end }}

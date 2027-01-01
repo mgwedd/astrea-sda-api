@@ -7,9 +7,9 @@ async fn test_tiered_cache_l1_hit_and_invalidation() {
     // 1. Create a satellite
     let dto = CreateSatelliteDto {
         name: "ISS (ZARYA)".to_string(),
-        line_one: "1 25544U 98067A   21239.66170074  .00000250  00000-0  20987-4 0  9994"
+        line_one: "1 25544U 98067A   21239.66170074  .00000250  00000-0  20987-4 0  9995"
             .to_string(),
-        line_two: "2 25544  51.6461  83.8459 0000831 296.4901  63.6005 15.58764259512771"
+        line_two: "2 25544  51.6461  83.8459 0000831 296.4901  63.6005 15.58764259512779"
             .to_string(),
     };
 
@@ -49,7 +49,7 @@ async fn test_l1_l2_single_flight_coalescing_funnel() {
 
         handles.push(tokio::spawn(async move {
             cache_clone
-                .get_or_insert_with::<String, _, _>("coalesced_key", || async move {
+                .get_or_compute("coalesced_key", || async move {
                     // Simulate a slow DB query / heavy calculation
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     counter_clone.fetch_add(1, Ordering::SeqCst);
@@ -70,4 +70,21 @@ async fn test_l1_l2_single_flight_coalescing_funnel() {
         1,
         "Expected exactly 1 execution of the fallback function due to single-flight coalescing"
     );
+}
+
+#[tokio::test]
+async fn compute_errors_keep_their_type_and_are_not_cached() {
+    use astrea_sda_api::{cache::TieredCache, error::AppError};
+    use std::time::Duration;
+
+    let cache = TieredCache::new(None, Duration::from_secs(60)).await;
+    // The text mentions "Satellite not found", which used to turn any error into a 404.
+    let bad = cache
+        .get_or_compute("k", || async {
+            Err::<u32, _>(AppError::BadRequest("Satellite not found in input".into()))
+        })
+        .await;
+    assert!(matches!(bad, Err(AppError::BadRequest(_))), "{bad:?}");
+    let good = cache.get_or_compute("k", || async { Ok(1_u32) }).await;
+    assert_eq!(good.unwrap(), 1);
 }

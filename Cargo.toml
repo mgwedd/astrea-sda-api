@@ -16,16 +16,19 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.5", features = ["cors", "trace", "fs", "set-header"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "fs", "set-header", "timeout", "limit", "catch-panic", "request-id"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 thiserror = "1.0"
 reqwest = { version = "0.11", features = ["json"] }
 base64 = "0.21"
-jsonwebtoken = "9.2"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 rsa = { version = "0.9", features = ["pem"] }
 rand = "0.8"
+argon2 = "0.5"
 dashmap = "=5.5.3"
 tokio-util = "0.7"
 async-trait = "0.1"
@@ -33,19 +36,28 @@ async-trait = "0.1"
 
 # OpenAPI & Documentation toolchain
 utoipa = { version = "4.2", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "7.0", features = ["axum"] }
+utoipa-swagger-ui = { version = "7.0", features = ["axum", "vendored"] }
 
 # Tiered Cache & Storage dependencies
 moka = { version = "0.12", features = ["future"] }
 redis = { version = "0.24", features = ["tokio-comp", "aio", "connection-manager", "tokio-native-tls-comp"] }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid"] }
-deadpool-redis = "0.14"
 postgrest = "1.6"
-tiered-cache = "0.1.6"
 
 [dev-dependencies]
 cargo-husky = { version = "1.5", default-features = false, features = ["user-hooks"] }
 
-[features]
-default = []
-postgres = []
+[profile.release]
+# Integer overflow in orbit or time arithmetic must stop the request, not wrap silently.
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Password hashing and RSA are unusably slow unoptimised; tests exercise both.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

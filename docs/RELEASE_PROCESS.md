@@ -10,15 +10,16 @@ Astrea follows [Semantic Versioning 2.0.0 (SemVer)](https://semver.org/):
 
 $$\text{Version} = \text{MAJOR} . \text{MINOR} . \text{PATCH}$$
 
-| Release Level | Trigger Method | Conventional Commit Scope | SDK Build & Distribution | Breaking Changes Allowed? |
-|---|---|---|---|---|
-| **PATCH** (`vX.Y.Z+1`) | Automated on merge to `main` | `fix`, `perf`, `refactor`, `style`, `build`, `ci`, `test` | **Yes** — Generates & archives all 5 SDKs | ❌ Strictly Blocked |
-| **MINOR** (`vX.Y+1.0`) | Automated on merge to `main` | `feat` | **Yes** — Generates & archives all 5 SDKs | ❌ Strictly Blocked |
-| **CHORE / DOCS** | Automated on merge to `main` | `chore`, `docs` | **No** — Bumps version tag, skips heavy SDK generation | ❌ Strictly Blocked |
-| **MAJOR** (`vX+1.0.0`) | **Manual `workflow_dispatch`** or explicit `git tag` | `feat!`, `fix!`, `BREAKING CHANGE:` | **Yes** — Generates & archives all 5 SDKs | ✅ **Authorized with Explicit Consent** |
+| Release level | Trigger | Commits since the last tag | SDKs built |
+|---|---|---|---|
+| **PATCH** | Push to `main` | `fix`, `perf` | Yes, all 5 |
+| **MINOR** | Push to `main` | `feat` | Yes, all 5 |
+| **None** | Push to `main` | anything else (`docs`, `chore`, `refactor`, ...) | No tag, no release |
+| **MAJOR** | Manual `workflow_dispatch`, or a pushed tag | `feat!`, `fix!`, `BREAKING CHANGE:` | Yes, all 5 |
 
 > [!IMPORTANT]
-> **The Breaking Change Block Gate**: Routine commit merges to `main` automatically block any release that produces a major version bump or contains breaking indicators (`!:` or `BREAKING CHANGE:`). This prevents accidental breaking SDK releases from routine squash merges.
+> `scripts/next-version.sh` decides the version. A breaking commit on `main` makes the `version` job fail, so nothing is released
+> or deployed until a maintainer runs the workflow by hand and confirms the breaking change.
 
 ---
 
@@ -26,18 +27,13 @@ $$\text{Version} = \text{MAJOR} . \text{MINOR} . \text{PATCH}$$
 
 Continuous Delivery is fully automated for backward-compatible changes:
 
-1. **Pull Request Workflow**:
-   - Every PR is verified with `commitlint` and PR title validation (`feat:`, `fix:`, `chore:`, etc.).
-   - The test suite (`cargo test`), Clippy (`cargo clippy`), Docker build, and OpenAPI breaking change gate (`pb33f/openapi-changes`) execute.
-2. **Merge to `main`**:
-   - `mathieudutour/github-tag-action@v7` inspects squashed commit messages.
-   - If commits are `feat:` $\rightarrow$ Minor bump (`v0.2.0`). Full SDK build runs.
-   - If commits are `fix:`, `perf:` $\rightarrow$ Patch bump (`v0.1.1`). Full SDK build runs.
-   - If commits are solely `chore:` or `docs:` $\rightarrow$ Patch bump (`v0.1.2`). Git tag is created; **SDK generation is skipped** to save compute and eliminate no-op artifact noise.
-   - Tarballs are packaged into `dist/` and published to GitHub Releases.
-   - **Root `CHANGELOG.md`**: Automatically prepends the new release section with the date and change items, committing back to `main` with `[skip ci]`.
-   - Production Docker container is automatically deployed to Railway.
-   - OpenAPI specifications and Swagger/Redoc bundles are deployed to GitHub Pages.
+1. **Pull request**: commit and title checks, `cargo fmt`, Clippy, the test suite, the end-to-end suite (in memory, and with
+   PostgreSQL and Redis), `cargo deny`, the production image, SDK generation, and a comparison of `api-docs/openapi.json` with the
+   target branch that fails when a change breaks clients.
+2. **Merge to `main`**: the same checks, then a GitHub release with the SDK archives and `SHA256SUMS` when there is something to
+   release, the deployment to Railway if `RAILWAY_TOKEN` is set, and the OpenAPI document on GitHub Pages.
+
+`CHANGELOG.md` is written by hand; CI does not commit to `main`.
 
 ---
 
@@ -60,12 +56,12 @@ Create `docs/MIGRATION_V1_TO_V2.md` documenting:
 Major version releases can be triggered through either of two authorized paths:
 
 #### Option A: Manual GitHub Actions Cockpit (`workflow_dispatch`)
-1. In GitHub, go to **Actions** $\rightarrow$ **CI & SDK Release Pipeline**.
+1. In GitHub, go to **Actions** $\rightarrow$ **CI**.
 2. Click **Run workflow** on branch `main`.
 3. Configure the inputs:
-   - **Release semver bump type**: Select `major`.
-   - **Optional explicit version**: (e.g. `2.0.0`, or leave blank to increment the current major).
-   - **Explicit consent**: ☑ **Check the box** (`REQUIRED for MAJOR releases: I confirm this is an intentional breaking change`).
+   - `release_type`: `major`.
+   - `custom_version`: for example `2.0.0`; leave it blank to increment the current major version.
+   - `confirm_breaking`: check the box.
 4. Click **Run workflow**.
 
 *Or trigger via GitHub CLI:*
@@ -77,7 +73,7 @@ gh workflow run ci.yml \
 ```
 
 > [!WARNING]
-> If `release_type=major` is selected without checking `confirm_breaking`, the pipeline will immediately fail with `::error title=Major Release Consent Required::` and abort all operations.
+> Without `confirm_breaking`, a change of the major version fails the `version` job, and nothing is released.
 
 #### Option B: Annotated Git Tag
 Push an annotated git tag directly from an authorized repository maintainer machine:

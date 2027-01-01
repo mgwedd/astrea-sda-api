@@ -1,0 +1,14 @@
+# Highly available: 3+ API replicas spread over nodes, autoscaling, external replicated PostgreSQL
+# and Redis. Combine with your ingress settings.
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+
+topologySpread:
+  # Replicas stay Pending rather than pile up on one node.
+  whenUnsatisfiable: DoNotSchedule
+
+# Longer drain for load balancers that take a while to deregister a target.
+preStopSleepSeconds: 15
+terminationGracePeriodSeconds: 45

@@ -1,0 +1,18 @@
+# AWS GovCloud (US). Same code; the credentials must belong to a GovCloud account.
+region            = "us-gov-west-1" # or us-gov-east-1
+use_fips_endpoint = true
+fips_nodes        = true
+
+hostname        = "astrea.example.mil"
+certificate_arn = "REPLACE with the ACM certificate ARN (arn:aws-us-gov:acm:...)"
+
+# Private Kubernetes endpoint and private load balancer: run Terraform from a connected network.
+cluster_endpoint_cidrs = []
+internet_facing        = false
+allowed_client_cidrs   = ["10.0.0.0/8"]
+
+# CloudWatch retention in days. Set it to your records schedule.
+log_retention_days = 1096
+
+bootstrap_admin_email = "admin@example.mil"
+image_digest          = "REPLACE with sha256:... after the push"

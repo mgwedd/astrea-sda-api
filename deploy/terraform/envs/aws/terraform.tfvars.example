@@ -1,0 +1,9 @@
+region          = "eu-central-1"
+hostname        = "astrea.example.com"
+certificate_arn = "REPLACE with the ACM certificate ARN"
+
+# Where Terraform and administrators connect from. Leave empty for a private endpoint.
+cluster_endpoint_cidrs = ["192.0.2.10/32"]
+
+bootstrap_admin_email = "admin@example.com"
+image_digest          = "REPLACE with sha256:... after the push"

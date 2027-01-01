@@ -1,0 +1,25 @@
+kube_context = "REPLACE"
+
+image = {
+  registry = "registry.example.internal"
+  digest   = "REPLACE with sha256:..."
+}
+
+helm_values = [<<-YAML
+  # Default RATE_LIMIT_TRUSTED_PROXY_HOPS=0 ignores X-Forwarded-For. Set it to how many
+  # proxies append (1 for Traefik alone). RATE_LIMIT_TRUST_FORWARDED_FOR stops the process.
+  ingress:
+    enabled: true
+    className: traefik
+    hosts: [astrea.example.internal]
+    tls:
+      - hosts: [astrea.example.internal]
+        secretName: astrea-tls
+  networkPolicy:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels: {kubernetes.io/metadata.name: kube-system}
+        podSelector:
+          matchLabels: {app.kubernetes.io/name: traefik}
+YAML
+]

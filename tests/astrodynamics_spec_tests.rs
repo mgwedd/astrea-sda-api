@@ -2,6 +2,7 @@
 //! Vallado, and the sgp4 crate's own Brouwer recovery).
 use astrea_sda_api::services::astrodynamics::*;
 use chrono::{TimeZone, Utc};
+use tokio_util::sync::CancellationToken;
 
 const MU: f64 = 398_600.441_8;
 
@@ -42,7 +43,7 @@ fn local_radius_matches_wgs84_closed_forms() {
 #[test]
 fn footprint_radius_uses_local_radius() {
     for (lat, expected) in [(0.0, 2446.9500), (45.0, 2444.7818), (90.0, 2442.5933)] {
-        let got = calculate_footprint_radius(500.0, lat);
+        let got = calculate_footprint_radius(500.0, lat).unwrap();
         assert!(
             (got - expected).abs() < 1e-3,
             "lat {lat}: {got} vs {expected}"
@@ -56,34 +57,6 @@ fn polar_cap_is_never_simple_even_at_the_pole() {
     assert!(!footprint_ring_is_simple(90.0, 0.0, 100.0));
     assert!(!footprint_ring_is_simple(-90.0, 10.0, 2000.0));
     assert!(footprint_ring_is_simple(0.0, 0.0, 2000.0));
-}
-
-#[test]
-fn phase_function_and_magnitude_closed_forms() {
-    use std::f64::consts::PI;
-    assert!((lambert_sphere_phase_function(0.0) - 1.0).abs() < 1e-12);
-    assert!((lambert_sphere_phase_function(PI / 2.0) - 1.0 / PI).abs() < 1e-12);
-    assert!(lambert_sphere_phase_function(PI).abs() < 1e-12);
-    // M0 = 2.5 at 1000 km, zero phase
-    assert!((visual_magnitude(1000.0, 0.0) - 2.5).abs() < 1e-12);
-    // quarter phase: +2.5 log10(pi)
-    let dm = visual_magnitude(1000.0, PI / 2.0) - 2.5;
-    assert!((dm - 2.5 * PI.log10()).abs() < 1e-12);
-    // backlit floor keeps the result finite: +2.5*3 = 7.5 mag at most
-    assert!((visual_magnitude(1000.0, PI) - 10.0).abs() < 1e-12);
-    // 0.1 range floor
-    assert!((visual_magnitude(1.0, 0.0) - (2.5 - 5.0)).abs() < 1e-12);
-}
-
-#[test]
-fn phase_angle_is_sun_satellite_observer_angle() {
-    let sat = [7000.0, 0.0, 0.0];
-    let sun = [1.5e8, 0.0, 0.0]; // along +x from the satellite
-    let obs = [7000.0, 0.0, 500.0]; // along +z from the satellite
-    let g = phase_angle_rad(sat, obs, sun);
-    assert!((g - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
-    // observer between satellite and sun gives zero phase angle
-    assert!(phase_angle_rad(sat, [7100.0, 0.0, 0.0], sun).abs() < 1e-9);
 }
 
 /// Appends the TLE modulo-10 checksum (digits count, '-' counts 1).
@@ -234,21 +207,67 @@ fn relativistic_doppler_uses_inertial_speeds_of_transmitter_and_receiver() {
 }
 
 #[test]
-fn moon_uses_the_spec_obliquity() {
-    let t = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
-    let d = julian_date_tt(t) - 2_451_545.0;
-    let [x, y, z] = calculate_lunar_position_eci(t);
-    let eps = mean_obliquity_rad(d);
+fn mean_obliquity_at_j2000_is_the_spec_value() {
     assert!((mean_obliquity_rad(0.0).to_degrees() - 23.439).abs() < 1e-12);
-    // Rotating back to the ecliptic must give beta = 5.128 sin F exactly
-    let r = (x * x + y * y + z * z).sqrt();
-    let z_ecl = -y * eps.sin() + z * eps.cos();
-    let f = (93.272 + 13.229350 * d) % 360.0;
-    let beta_deg = (z_ecl / r).asin().to_degrees();
-    assert!(
-        (beta_deg - 5.128 * f.to_radians().sin()).abs() < 1e-9,
-        "{beta_deg}"
-    );
+}
+
+/// Angle between two vectors in arcseconds, and the difference of their lengths.
+fn compare(got: [f64; 3], truth: [f64; 3]) -> (f64, f64) {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = [
+        got[1] * truth[2] - got[2] * truth[1],
+        got[2] * truth[0] - got[0] * truth[2],
+        got[0] * truth[1] - got[1] * truth[0],
+    ];
+    let angle = dot(cross, cross).sqrt().atan2(dot(got, truth));
+    (
+        angle.to_degrees() * 3600.0,
+        (dot(got, got).sqrt() - dot(truth, truth).sqrt()).abs(),
+    )
+}
+
+// Truth: JPL DE421 geometric geocentric positions in TEME, km, from Skyfield 1.49.
+#[test]
+fn moon_and_sun_match_the_jpl_ephemeris() {
+    let utc = |y, mo, d, h, mi| Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+    for (t, moon, sun) in [
+        (
+            utc(2024, 3, 24, 0, 0),
+            [-399_569.1, 59_173.0, 43_407.9],
+            [148_803_668.9, 9_182_234.3, 3_979_563.8],
+        ),
+        (
+            utc(2024, 10, 2, 12, 0),
+            [-403_693.4, -43_596.6, -18_945.8],
+            [-147_537_592.9, -23_357_126.4, -10_125_463.0],
+        ),
+        (
+            utc(2025, 6, 11, 6, 0),
+            [-70_792.2, -345_897.3, -187_848.9],
+            [24_841_808.8, 137_475_673.4, 59_599_534.2],
+        ),
+        (
+            utc(2026, 1, 3, 18, 0),
+            [-111_664.3, 306_114.4, 160_562.8],
+            [34_027_251.5, -131_302_469.5, -56_922_637.1],
+        ),
+        (
+            utc(2026, 8, 12, 17, 45),
+            [-281_550.3, 213_623.5, 98_809.4],
+            [-116_192_784.5, 89_321_309.1, 38_721_254.9],
+        ),
+    ] {
+        let (arcsec, km) = compare(calculate_lunar_position_eci(t), moon);
+        assert!(
+            arcsec < 20.0 && km < 50.0,
+            "Moon at {t}: {arcsec}\", {km} km"
+        );
+        let (arcsec, km) = compare(calculate_sun_position_eci(t), sun);
+        assert!(
+            arcsec < 40.0 && km < 50_000.0,
+            "Sun at {t}: {arcsec}\", {km} km"
+        );
+    }
 }
 
 // A polar orbit with w = 90 deg has its perigee over the pole, so the reference radius is b.
@@ -278,9 +297,21 @@ fn transit_times_are_refined_from_the_geometry() {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     };
     let start = Utc.with_ymd_and_hms(2024, 3, 24, 0, 0, 0).unwrap();
-    let res = find_transits(TransitTarget::Sun, &[sat], 30.0, -97.0, 0.1, start, 7, 60.0).unwrap();
+    let res = find_transits(
+        TransitTarget::Sun,
+        &[sat],
+        30.0,
+        -97.0,
+        100.0,
+        start,
+        7,
+        60.0,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     assert!(res.transits_found > 0);
     for m in &res.results {
         assert!(m.transit_start_utc <= m.transit_center_utc);

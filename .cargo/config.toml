@@ -1,0 +1,5 @@
+# `cargo run` and `cargo test` are developer workflows: in-memory storage, seeded accounts and
+# local/ephemeral signing keys are allowed. The shipped binary has no such default and starts
+# in production mode unless ASTREA_ENV says otherwise. An ASTREA_ENV already set wins.
+[env]
+ASTREA_ENV = "development"

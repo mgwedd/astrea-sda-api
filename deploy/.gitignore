@@ -1,0 +1,16 @@
+# Terraform working files. Lock files (.terraform.lock.hcl) are committed.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+backend.tf
+
+# Secrets and packaged artefacts
+compose/.env
+compose/secrets/
+compose/feeds/
+*.pem
+*.tgz
+/k3s/bundle/

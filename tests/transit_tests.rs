@@ -3,6 +3,7 @@ use astrea_sda_api::{
     services::astrodynamics::{self, calculate_lunar_position_eci},
 };
 use chrono::{TimeZone, Utc};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn sample_iss() -> Satellite {
@@ -17,6 +18,7 @@ fn sample_iss() -> Satellite {
         },
         created_date: Utc::now(),
         last_modified_date: Utc::now(),
+        ..Default::default()
     }
 }
 
@@ -56,6 +58,7 @@ fn test_solar_transit_prediction_execution() {
         start_time,
         forecast_days,
         max_sep_deg,
+        &CancellationToken::new(),
     )
     .expect("Transit calculation failed");
 
@@ -94,9 +97,32 @@ fn test_lunar_transit_prediction_execution() {
         start_time,
         forecast_days,
         max_sep_deg,
+        &CancellationToken::new(),
     )
     .expect("Lunar transit calculation failed");
 
     assert_eq!(response.target, TransitTarget::Moon);
     assert_eq!(response.forecast_days, 2);
+}
+
+#[test]
+fn wide_separation_is_nonempty_and_reports_disc_crossings() {
+    let sat = sample_iss();
+    let start_time = Utc.with_ymd_and_hms(2021, 8, 27, 16, 0, 0).unwrap();
+    for target in [TransitTarget::Sun, TransitTarget::Moon] {
+        let response = astrodynamics::find_transits(
+            target,
+            std::slice::from_ref(&sat),
+            34.0522,
+            -118.2437,
+            0.0,
+            start_time,
+            2,
+            180.0,
+            &CancellationToken::new(),
+        )
+        .expect("wide transit search");
+        assert!(!response.results.is_empty(), "{target:?}");
+        assert!(response.results.iter().all(|tr| tr.crosses_disc.is_some()));
+    }
 }

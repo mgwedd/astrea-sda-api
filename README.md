@@ -1,20 +1,21 @@
-# 🛰️ Astrea Space Domain Awareness (SDA) API
+# Astrea Space Domain Awareness (SDA) API
 
-High-performance, low-latency Rust API for Space Domain Awareness (SDA), real-time satellite tracking, SGP4 orbital propagation, ground station visibility predictions, and automated CelesTrak TLE synchronization.
+An HTTP API in Rust (Axum) for satellite catalogue data and orbital computations: SGP4 propagation, ground-station
+passes, look angles, Doppler shift, ground tracks, relative motion, conjunction screening and decay watch. Element
+sets can be synchronised from CelesTrak.
 
-[![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
-[![Axum](https://img.shields.io/badge/Axum-0.7-blue.svg)](https://github.com/tokio-rs/axum)
-[![Interactive OpenAPI Docs](https://img.shields.io/badge/Interactive_OpenAPI_Docs-GitHub_Pages-blue?logo=openapi-initiative&logoColor=white)](https://mgwedd.github.io/astrea-sda-api/)
-[![OpenAPI Spec](https://img.shields.io/badge/OpenAPI_3.0_Spec-JSON-green?logo=json&logoColor=white)](https://mgwedd.github.io/astrea-sda-api/openapi.json)
-[![Fern SDKs](https://img.shields.io/badge/Fern-SDKs-purple.svg)](https://buildwithfern.com/)
-[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-brightgreen.svg)](#-license)
+[API reference](https://mgwedd.github.io/astrea-sda-api/) ·
+[OpenAPI document](https://mgwedd.github.io/astrea-sda-api/openapi.json) ·
+[Formulas and tolerances](ASTRODYNAMICS_FORMULAS.md) ·
+[Deployment](docs/DEPLOYMENT.md) · [Containers](DOCKER.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
----
+Results come from public two-line element sets and SGP4. They carry the errors of both and are not a substitute for
+operational conjunction or re-entry warnings.
 
-## ⚡ Quickstart (Zero to Orbit in 30 Seconds)
+## Quick start
 
-### 1. One-Step Developer Onboarding
-Clone the repository and initialize local keys, git hooks, and dependencies:
+You need a Rust toolchain (CI and the Docker image use 1.98.1), Docker with Compose, `make`, `openssl`, Node.js with
+npm, and `curl` and `jq` for the examples.
 
 ```bash
 git clone https://github.com/mgwedd/astrea-sda-api.git
@@ -22,205 +23,249 @@ cd astrea-sda-api
 make install-dev
 ```
 
-### 2. Launch Local Environment
+`make install-dev` creates a signing key pair in `.keys/` and random passwords in `.env` (both ignored by git),
+enables the git hooks, and installs `cargo-watch` and commitlint.
 
-Choose your preferred development workflow:
-
-| Workflow | Command | Endpoints | Description |
-| :--- | :--- | :--- | :--- |
-| **Host Hot-Reload** *(Recommended)* | `make dev-hot` | `https://sda.localtest.me:8443` | Sub-second host `cargo-watch` with containerized Postgres, Redis & Caddy TLS gateway. |
-| **Full Container Dev** | `make dev` | `https://sda.localtest.me:8443` | Fully containerized Docker dev stack with live file mounts. |
-| **Native Rust** | `cargo run` | `http://localhost:8080` | Bare-metal local process (in-memory SQLite fallback). |
-| **Local Staging / Prod** | `make prod-run` | `https://sda.localtest.me:8443` | Compiled release container stack with Caddy HTTPS proxy. |
-
-> 💡 **Zero Configuration**: `*.localtest.me` resolves permanently to `127.0.0.1` via public DNS. No `/etc/hosts` edits, accounts, or subscriptions required. Local TLS certificates are managed automatically by Caddy.
-
-### 3. Verify with cURL
-
-```bash
-# 1. Obtain a JWT Bearer token
-TOKEN=$(curl -s -X POST "https://sda.localtest.me:8443/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"email":"admin@astrea.local","password":"password123"}' | jq -r .token)
-
-# 2. Query the 5 nearest tracked satellites (Requires Bearer Auth)
-curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites?limit=5" | jq
-
-# 3. Find the satellite highest overhead in San Francisco right now
-curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/overhead?lat=37.7749&lon=-122.4194&alt=150" | jq
-```
-
----
-
-## 🌐 Interactive Docs & API Explorer
-
-| Interface | URL | Description |
+| Command | What runs | Address |
 | :--- | :--- | :--- |
-| 🛠️ **Swagger UI** | [`https://sda.localtest.me:8443/`](https://sda.localtest.me:8443/) *(or `/swagger-ui`)* | Live, interactive OpenAPI request sandbox with Bearer auth. |
-| 📄 **ReDoc Reference** | [`https://sda.localtest.me:8443/docs`](https://sda.localtest.me:8443/docs) | Clean, searchable reference documentation. |
-| 🌌 **3D/4D Cesium Viewer** | [`https://sda.localtest.me:8443/viewer`](https://sda.localtest.me:8443/viewer) | Full 3D/4D globe with synchronized temporal scrubbing, composable scenes, compare mode, and deep links. |
-| 📋 **OpenAPI JSON** | [`https://sda.localtest.me:8443/api-docs/openapi.json`](https://sda.localtest.me:8443/api-docs/openapi.json) | Raw OpenAPI 3.0 contract for code generators and linters. |
-| 🌿 **Fern Dev Portal** | `npx fern docs dev` | Multi-language SDK documentation with dynamic snippets. |
+| `make ui` | API on the host, in-memory storage | `http://localhost:8080` |
+| `make dev-hot` | API on the host, rebuilt on change; PostgreSQL, Redis and Caddy in Docker | `https://sda.localtest.me:8443`, `http://localhost:8080` |
+| `make dev` | Everything in Docker, rebuilt on change | `https://sda.localtest.me:8443`, `http://localhost:8880` |
+| `make prod-run` | The release image in production mode, with PostgreSQL, Redis and Caddy | `https://sda.localtest.me:8443`, `http://localhost:8880` |
 
----
+`cargo run` on its own starts in production mode and stops with an error until storage and keys are configured; use
+`ASTREA_ENV=development cargo run` for in-memory storage.
 
-## 🚀 Key Capabilities
+`*.localtest.me` resolves to `127.0.0.1` in public DNS, so `/etc/hosts` needs no entry. The HTTPS certificate comes from
+Caddy's own local authority; [caddy/README.md](caddy/README.md) shows how to trust it. The examples below use plain HTTP
+on the loopback interface instead.
 
-* ⚡ **Sub-Millisecond SGP4 Engine**: High-performance astrodynamics built on Axum 0.7, Tokio, and SGP4 with Rayon multi-core CPU parallelism.
-* 📡 **Pass & Visibility Predictions**: Topocentric look angles (Azimuth, Elevation, Range, Range Rate), Doppler shift, and multi-day ground station pass schedules (`/v1/satellites/{id}/passes`).
-* 🎯 **RPO & Relative Motion (Hill / LVLH Frame)**: Local-Vertical Local-Horizontal frame tracking (radial, in-track, cross-track) and proximity operations regime classification (`/v1/satellites/{id}/relative-motion`).
-* 🧭 **State Vectors & Keplerian Elements**: Instantaneous ECI (TEME), ECEF, Geodetic positions and osculating Keplerian orbital elements (`/v1/satellites/{id}/state`).
-* ☄️ **Atmospheric Drag & Orbital Decay Watch**: Perigee-based re-entry regime and risk scoring, and catalog-wide scanning for uncontrolled re-entry hazards (`/v1/satellites/decay-watch`).
-* 💥 **Foster 2D Conjunction Collision Probability ($P_c$)**: Encounter-plane collision probability calculation using hard-body radius (HBR) and position covariance ellipsoids (`/v1/conjunctions/collision-probability`).
-* 🌍 **3D Ground Tracks & CZML**: Generate 3D satellite trajectories, GeoJSON feature collections, and Cesium-compatible CZML streams.
-* 🛰️ **Maneuver & Anomaly Detection**: Detect orbital maneuvers and station-keeping delta-V burns via mean-motion and semimajor-axis residual drift across TLE epochs.
-* 🏎️ **Tiered L1/L2 Caching**: Sub-millisecond response caching using an in-memory Moka L1 cache paired with a distributed Redis L2 cache and single-flight coalescing.
-* 🛡️ **Distributed Rate Limiting**: Redis-backed Sliding Window Counter and Token Bucket algorithms enforcing RFC 6585 HTTP 429 quotas.
-* 🔄 **Automated CelesTrak Ingestion**: Background worker syncing active satellite constellations (`stations`, `starlink`, `weather`, `visual`) with freshness gating to prevent spamming.
-* 🔐 **Defense-Grade Authentication**: Dynamic RS256 JWT tokens, RFC 7523 M2M Private Key JWT client assertions, and RFC 8705 mTLS certificate-bound tokens.
+### First requests
 
----
-
-## 🧪 Example API Queries
-
-### 1. Multi-Day Ground Station Pass Schedule
 ```bash
+API=http://localhost:8080          # http://localhost:8880 for make dev and make prod-run
+TOKEN=$(./scripts/make-jwt.sh -q)  # an admin token signed with .keys/, valid for one hour
+
+# Five satellites from the catalogue
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/satellites?limit=5" | jq
+
+# The satellite highest above San Francisco now
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/<SATELLITE_UUID>/passes?lat=30.2672&lon=-97.7431&threshold_deg=10&duration_days=7" | jq
+  "$API/v1/satellites/overhead?lat=37.7749&lon=-122.4194&alt=150" | jq
 ```
 
-### 2. Relative Motion & RPO (Hill / LVLH Frame)
+The catalogue is filled by the background synchronisation, so it can take a moment after the first start and needs
+access to celestrak.org.
+
+To log in with an account instead, call `POST /v1/auth/login`:
+
+| Setup | Accounts |
+| :--- | :--- |
+| `make ui` (in-memory storage) | `admin@astrea.local`, `editor@astrea.local`, `viewer@astrea.local`, all with the password `password123` |
+| `make prod-run` | `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` from `.env` |
+| `make dev`, `make dev-hot` | None at first. `POST /v1/auth/signup` creates viewer accounts |
+
+## Endpoints
+
+Everything under `/v1` needs a bearer token, except login, signup and token exchange.
+
+| Path | Purpose |
+| :--- | :--- |
+| `/v1/auth/login`, `/signup`, `/token`, `/me` | Accounts, machine clients, current identity |
+| `/v1/satellites`, `/v1/satellites/{id}` | Catalogue: list, read, create, change, delete |
+| `/v1/satellites/overhead` | Highest satellite above an observer |
+| `/v1/satellites/{id}/passes`, `/next-visible` | Passes over a ground station |
+| `/v1/satellites/{id}/state`, `/groundtrack` | State vectors and elements; ground track, also as GeoJSON or CZML |
+| `/v1/satellites/{id}/doppler`, `/illumination` | Doppler shift; sunlight and visibility |
+| `/v1/satellites/{id}/relative-motion` | Relative motion in the radial, in-track, cross-track frame |
+| `/v1/satellites/{id}/maneuvers`, `/detect-anomalies` | Changes between element sets of different epochs |
+| `/v1/satellites/{id}/decay-risk`, `/v1/satellites/decay-watch` | Perigee-based decay screening |
+| `/v1/satellites/transforms/elements`, `/frames` | Element and reference-frame conversion |
+| `/v1/conjunctions/search`, `/collision-probability` | Close approaches; two-dimensional collision probability |
+| `/v1/transits/solar`, `/lunar` | Transits across the Sun and the Moon |
+| `/v1/sensors/passes`, `/schedule` | Passes and schedules for several sensors |
+| `/v1/scenes` | Several layers combined in one CZML document |
+| `/v1/pipelines/sync` | Start a CelesTrak synchronisation (admin) |
+| `/health`, `/ready` | Liveness; readiness (503 while storage is unreachable) |
+| `/swagger-ui`, `/docs`, `/api-docs/openapi.json` | Interactive API, reference, OpenAPI document |
+| `/viewer` | CesiumJS globe, see [docs/VIEWER.md](docs/VIEWER.md) |
+
+`/docs` redirects to the self-hosted Swagger UI. The pages above work without internet access. The Docker image bundles Cesium for `/viewer`.
+
+Observer altitude is in metres (`alt` on queries, `observerAltM` when a response echoes it). Satellite altitude stays in kilometres. Pass and next-visible responses include `bestVisibleTime` and do not include a visual magnitude. Conjunction search returns at most `limit` minima and sets `isTruncated` when more existed. A compute job that runs longer than 25 seconds is answered with 504.
+
+More examples, with `ID` and `TARGET` set to satellite ids from the list:
+
 ```bash
+# Passes over Austin in the next seven days, above 10 degrees
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/<PRIMARY_UUID>/relative-motion?target_id=<TARGET_UUID>&duration_minutes=60&step_seconds=60" | jq
-```
+  "$API/v1/satellites/$ID/passes?lat=30.2672&lon=-97.7431&threshold_deg=10&duration_days=7" | jq
 
-### 3. State Vector & Osculating Keplerian Elements
-```bash
+# Motion of TARGET relative to ID over one hour
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/<SATELLITE_UUID>/state" | jq
-```
+  "$API/v1/satellites/$ID/relative-motion?target_id=$TARGET&duration_minutes=60&step_seconds=60" | jq
 
-### 4. Atmospheric Drag & Decay Re-Entry Watch
-```bash
-# Scan catalog for debris and satellites falling below 250 km perigee
+# Ground track as GeoJSON
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/decay-watch?max_perigee_km=250.0" | jq
+  "$API/v1/satellites/$ID/groundtrack?duration_minutes=90&step_seconds=30&format=geojson" | jq
+
+# Collision probability for an encounter
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"missDistanceKm": 0.05, "relativeVelocityKms": 14.2, "hardBodyRadiusM": 10, "sigma1M": 50, "sigma2M": 50}' \
+  "$API/v1/conjunctions/collision-probability" | jq
 ```
 
-### 5. Calculate Foster 2D Collision Probability ($P_c$)
+## Authentication
+
+Access tokens are RS256 JWTs. The API checks the signature and requires `sub`, `exp`, `nbf`, and `iss` and `aud` equal to
+`astrea-sda-api`.
+
+| Role | May |
+| :--- | :--- |
+| `viewer` | Read the catalogue and run computations |
+| `editor` | Also create and change satellites |
+| `admin` | Also delete satellites and start a synchronisation |
+
+A request needs both the role and the matching scope in the token (`read:satellites`, `write:satellites`,
+`admin:satellites`).
+
+**Accounts.** Signup always creates a `viewer` and is off in production unless `AUTH_ALLOW_SIGNUP=true`. Passwords have
+12 to 128 characters and are stored as argon2id hashes. With PostgreSQL, the account named by `BOOTSTRAP_ADMIN_EMAIL` is
+created at startup.
+
+**Machine clients** (RFC 7523) are listed in the JSON file `M2M_CLIENTS_FILE` names. Without it, `/v1/auth/token` rejects
+every request.
+
+```json
+[
+  {
+    "clientId": "ground-station-7",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n",
+    "role": "viewer"
+  }
+]
+```
+
+The client signs an assertion with its own RSA key: `iss` and `sub` are its client id, `aud` is `astrea-sda-api`, `jti` is
+new for every request, and `exp` is at most 300 seconds after `iat`. The same assertion is accepted once. It exchanges the assertion for an access token:
+
 ```bash
-curl -s -X POST "https://sda.localtest.me:8443/v1/conjunctions/collision-probability" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "missDistanceKm": 0.05,
-    "relativeVelocityKms": 14.2,
-    "hardBodyRadiusM": 10.0,
-    "combinedPositionUncertaintyM": 50.0
-  }' | jq
+curl -s -X POST "$API/v1/auth/token" -H "Content-Type: application/json" -d '{
+  "grantType": "client_credentials",
+  "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+  "clientAssertion": "<signed assertion>"
+}' | jq
 ```
 
-### 6. Generate 90-Minute 3D GeoJSON Ground Track
-```bash
-curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://sda.localtest.me:8443/v1/satellites/<SATELLITE_UUID>/groundtrack?duration_minutes=90&step_seconds=30&format=geojson" | jq
-```
+**Certificate-bound tokens** (RFC 8705) need a proxy that terminates mutual TLS and reports the certificate thumbprint.
+[caddy/README.md](caddy/README.md#client-certificates-rfc-8705) describes what that proxy must do. A registered client
+gets bound tokens when its entry has a `certThumbprint`.
 
-### 7. Compose 3D/4D Multi-Layer CZML Scenes (`POST /v1/scenes`)
-Compose heterogeneous SDA layers (ground tracks, sensor passes, conjunctions, solar illumination states, and Hill/LVLH relative motion) into a single cohesive, time-synchronized CZML stream for Cesium:
+## Configuration
 
-```bash
-curl -s -X POST "https://sda.localtest.me:8443/v1/scenes?format=czml" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "start": "2026-10-24T00:00:00Z",
-    "durationHours": 6.0,
-    "stepSeconds": 60,
-    "layers": [
-      { "type": "groundtrack", "satelliteId": "<PRIMARY_UUID>", "label": "Primary Orbit", "rgba": [0, 229, 255, 255] },
-      { "type": "illumination", "satelliteId": "<PRIMARY_UUID>", "label": "Solar State" },
-      { "type": "conjunction", "primaryId": "<PRIMARY_UUID>", "secondaryId": "<SECONDARY_UUID>", "maxDistanceKm": 25.0 },
-      { "type": "relativeMotion", "primaryId": "<PRIMARY_UUID>", "targetId": "<TARGET_UUID>", "label": "Hill Frame Rel Motion" }
-    ]
-  }'
-```
+The API reads its environment only; it does not load `.env` (Docker Compose does). An empty value counts as unset. An
+invalid value stops startup, except where the table says otherwise. Booleans accept `true`, `1`, `yes`, `on` and their
+opposites.
 
-The embedded Cesium client at [`/viewer`](docs/VIEWER.md) consumes this output natively, featuring:
-- **Compare Mode**: Overlay two scenes side-by-side (`Cyan [A]` vs `Orange [B]`) with namespaced entity IDs.
-- **Deep Linking**: Shareable URL hashes (`#scene=...`) strictly preserving zero auth token persistence and excluding ground station coordinates.
-- **Interactive Request Inspector**: Click-to-query live telemetry and metadata directly on the globe.
+### Mode and storage
 
-### 8. Authenticate & Issue Scoped Bearer Token
-```bash
-# Generate a local test token for admin operations
-./scripts/make-jwt.sh operator_user admin
-
-# Or exchange an RFC 7523 M2M client assertion
-curl -X POST "https://sda.localtest.me:8443/v1/auth/token" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "grantType": "client_credentials",
-    "clientAssertionType": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-    "clientAssertion": "<SIGNED_RSA_JWT_ASSERTION>"
-  }'
-```
-
----
-
-## 🛠️ Developer Make Targets
-
-| Target | Command | Purpose |
+| Variable | Default | Meaning |
 | :--- | :--- | :--- |
-| **Hot-Reload Dev** | `make dev-hot` | Postgres + Redis + Caddy with host `cargo-watch` (instant compilation). |
-| **Container Dev** | `make dev` | Full containerized dev stack with live code mounts. |
-| **Local Staging** | `make prod-run` | Run compiled production release image locally with Caddy gateway. |
-| **Build Prod Image** | `make prod` | Build optimized, unprivileged production container (`astrea-sda-api:latest`). |
-| **Run Tests** | `make test` | Execute the full test suite offline (`cargo test --offline`). |
-| **Lint & Format** | `make lint && make fmt` | Enforce zero-warning Clippy checks and standard Rust formatting. |
-| **Verify OpenAPI** | `make openapi` | Verify OpenAPI schema contract backwards-compatibility. |
-| **Generate SDKs** | `make sdk` | Generate TypeScript, Python, Go, Java, and Rust SDKs via Fern. |
-| **Show Endpoints** | `make urls` | Print all active gateway URLs and container ports. |
-| **Stop Containers** | `make stop` | Tear down all dev, dev-hot, and prod containers. |
+| `ASTREA_ENV` | `production` | `production` or `development`. Production requires storage and signing keys. Development allows in-memory storage with built-in accounts, `.keys/` and temporary keys |
+| `POSTGRES_URI` | | PostgreSQL connection string. The API applies its schema migrations at startup |
+| `DATABASE_URL` | | Used when `POSTGRES_URI` is unset |
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY` | | Supabase instead of a direct connection; takes precedence over PostgreSQL. `https` is required in production. See [DOCKER.md](DOCKER.md#supabase) for its limits |
+| `SUPABASE_SERVICE_ROLE_KEY` | | Key for catalogue data in Supabase. Without it the shipped policies allow reading only. Bypasses row-level security: keep it secret |
+| `REDIS_URL` | | Shared cache and rate limits. Unset: both are kept per process |
 
----
+### HTTP server
 
-## ⚙️ Configuration Reference
-
-Customize runtime behavior via `.env` or container environment variables:
-
-| Variable | Default | Description |
+| Variable | Default | Meaning |
 | :--- | :--- | :--- |
-| `HOST` | `0.0.0.0` | Bind host address. |
-| `PORT` | `8080` | Listening HTTP port. |
-| `POSTGRES_URI` | *(none / SQLite)* | PostgreSQL connection string (`postgres://user:pass@host:5432/db`). |
-| `REDIS_URL` | *(none / in-memory)* | Redis connection string (`redis://127.0.0.1:6379`) for L2 cache & rate limits. |
-| `ENABLE_DISCOVERY_PIPELINE` | `true` | Enable background CelesTrak TLE ingestion worker. |
-| `MAX_EXPRESS_CORES` | `4` | Rayon thread pool cap for express compute jobs (<5s). |
-| `MAX_HEAVY_CORES` | `8` | Rayon thread pool cap for heavy conjunction scans. |
-| `COMPUTE_JOB_QUOTA_BY_ROLE` | `default=5,admin=50` | Concurrent compute jobs one user may have in flight, as `role=limit` pairs (`default` covers unlisted roles). Over-quota requests get HTTP 429. |
-| `VIEWER_ASSETS_DIR` | _unset_ | Directory holding the CesiumJS bundle served at `/viewer/cesium`. Unset: `/viewer` loads but reports Cesium missing. See [docs/VIEWER.md](docs/VIEWER.md). |
-| `RATE_LIMIT_ALGORITHM` | `sliding_window` | Rate limiter algorithm (`sliding_window`, `token_bucket`, `noop`). |
-| `RSA_PRIVATE_KEY_FILE` | `.keys/rsa_private.pem` | Path to RSA private key for RS256 token signing. |
-| `RSA_PUBLIC_KEY_FILE` | `.keys/rsa_public.pem` | Path to RSA public key for RS256 token verification. |
+| `HOST` | `0.0.0.0` | IP address to listen on |
+| `PORT` | `8080` | Port to listen on |
+| `CORS_ALLOWED_ORIGINS` | | Origins of web pages that may call the API, comma-separated (`https://ops.example.com`); `*` allows any. Unset: same origin only |
+| `REQUEST_TIMEOUT_SECS` | `60` | Longer requests are answered with 504 |
+| `MAX_REQUEST_BODY_BYTES` | `1048576` | Largest request body |
+| `SHUTDOWN_GRACE_SECS` | `25` | Time running requests get after SIGTERM |
+| `VIEWER_ASSETS_DIR` | | Directory with the CesiumJS bundle. The Docker image sets it; without it `/viewer` reports that Cesium is missing |
+| `RUST_LOG` | `astrea_sda_api=info,tower_http=info` | Log filter. Audit records (target `astrea::audit`) are written whatever the filter says. An invalid filter is replaced by the default |
+| `LOG_FORMAT` | `text` | `text`, or `json` for one JSON object per line |
 
----
+### Authentication
 
-## 📦 Client SDKs
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `RSA_PRIVATE_KEY`, `RSA_PUBLIC_KEY` | | Signing key pair as PEM text, at least 2048 bits |
+| `RSA_PRIVATE_KEY_FILE`, `RSA_PUBLIC_KEY_FILE` | | The same as file paths. Set either the text or the file of a key, not both |
+| `LOCAL_DEV_RSA_PRIVATE_KEY_FILE`, `LOCAL_DEV_RSA_PUBLIC_KEY_FILE` | `.keys/rsa_private.pem`, `.keys/rsa_public.pem` | Development mode only: key files used when none of the above is set |
+| `ACCESS_TOKEN_TTL_SECS` | `3600` | Lifetime of issued tokens, 60 to 86400 |
+| `AUTH_ALLOW_SIGNUP` | `false`; `true` in development | Whether anyone may create a viewer account |
+| `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | | Administrator for PostgreSQL. Set both or neither. Role and password are applied again at every start |
+| `M2M_CLIENTS_FILE` | | JSON file with the machine clients |
+| `MTLS_TRUSTED_CERT_HEADER` | `false` | Trust `X-Client-Cert-Fingerprint`. Enable it only behind a proxy that overwrites that header |
 
-Production-ready SDKs are generated directly from the OpenAPI schema using [Fern](https://buildwithfern.com/):
+### Compute and rate limits
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `MAX_EXPRESS_CORES` | `3` | Threads for short computations |
+| `MAX_HEAVY_CORES` | `1` | Threads for long computations |
+| `COMPUTE_JOB_QUOTA_BY_ROLE` | `default=5,admin=50` | Computations one user may have running, by role. More are answered with 429 |
+| `RATE_LIMIT_ALGORITHM` | `SLIDING_WINDOW` | `SLIDING_WINDOW` or `TOKEN_BUCKET` |
+| `RATE_LIMIT_MAX` | `100` | Requests per window |
+| `RATE_LIMIT_WINDOW_SECS` | `60` | Length of the window |
+| `RATE_LIMIT_REFILL_RATE` | `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SECS` | Tokens per second for `TOKEN_BUCKET` |
+| `RATE_LIMIT_AUTH_MAX` | `10` | Requests per window to login, signup and token exchange |
+| `RATE_LIMIT_AUTH_WINDOW_SECS` | `60` | Length of that window |
+| `RATE_LIMIT_TRUSTED_PROXY_HOPS` | `0` | Proxies of yours in front of the API. `0` ignores `X-Forwarded-For`. The compose files and `make dev-hot` set `1`, because Caddy appends one address. A direct caller of the loopback API port can still set the header |
+| `RATE_LIMIT_REDIS_TIMEOUT_MS` | `250` | Wait for Redis before falling back to limits per process |
+| `RATE_LIMIT_PREFIX` | `rl:` | Prefix of the Redis keys |
+
+### CelesTrak synchronisation
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `ENABLE_DISCOVERY_PIPELINE` | `true` | Synchronise in the background, at startup and every six hours |
+| `DISCOVERY_SYNC_GROUPS` | `curated` | Comma-separated CelesTrak groups. `curated` is `stations,visual,last-30-days`. Unknown names stop startup |
+| `PIPELINE_MAX_AGE_HOURS` | `6` | Skip a group synchronised more recently than this |
+| `DISCOVERY_FEED_URL` | CelesTrak | Another HTTP(S) source, such as a mirror |
+| `DISCOVERY_FEED_DIR` | | Read the element sets from this directory instead, for networks without internet access. Set at most one of the two |
+
+## Development
+
+`make` lists every target. The ones used most:
+
+| Command | Purpose |
+| :--- | :--- |
+| `make fmt`, `make lint`, `make test` | Format; Clippy with warnings as errors; offline test suite |
+| `make openapi` | Check that `api-docs/openapi.json` matches the code |
+| `make openapi-update` | Rewrite `api-docs/openapi.json` from the code |
+| `make deny` | Check dependencies for advisories, licences and sources |
+| `make smoke` | Read-only check of a running API (`API_URL`, `TOKEN`) |
+| `make qa`, `make qa-all` | End-to-end checks, see [docs/QA_TESTING_PLAN.md](docs/QA_TESTING_PLAN.md) |
+| `make build` | Build the production image |
+| `make stop` | Stop the containers of every stack |
+
+[CONTRIBUTING.md](CONTRIBUTING.md) describes the pull-request process and [AGENTS.md](AGENTS.md) the rules for coding
+agents.
+
+## Client SDKs
+
+[Fern](https://buildwithfern.com/) generates TypeScript, Python, Go, Java and Rust clients from the OpenAPI document. The
+generators run in Docker:
 
 ```bash
-# Generate all SDKs locally (or target individually: make sdk-ts, sdk-py, sdk-go, sdk-java, sdk-rust)
-make sdk
+make sdk           # all languages, into sdks/
+make sdk-python    # one language: sdk-ts, sdk-python, sdk-go, sdk-java, sdk-rust
 ```
 
-Each language below demonstrates **(1)** dynamic token fetching via RFC 7523 Private Key Client Assertion (PK JWTCA), **(2)** SDK client initialization, and **(3)** an example first call.
+The generated code is not committed and has no tests in this repository.
+
+The examples below show the shape of a machine-client call: exchange an RFC 7523 assertion at `POST /v1/auth/token`, then call the API. Method names follow the Fern client for that language. `make sdk` writes the clients into `sdks/`; they are not committed.
 
 #### TypeScript / Node.js
+
 ```typescript
 import { AstreaSdaApiClient } from "./sdks/typescript";
 
@@ -241,6 +286,7 @@ const satellites = await client.satellites.listSatellites({ limit: 5 });
 ```
 
 #### Python
+
 ```python
 import os, requests
 from sdks.python import AstreaSdaApiClient
@@ -258,6 +304,7 @@ satellites = client.satellites.list_satellites(limit=5)
 ```
 
 #### Go
+
 ```go
 package main
 
@@ -289,6 +336,7 @@ func main() {
 ```
 
 #### Java
+
 ```java
 import com.astrea.sda.AstreaSdaApiClient;
 import java.net.URI;
@@ -315,6 +363,7 @@ public class Main {
 ```
 
 #### Rust
+
 ```rust
 use astrea_sda_api_sdk::AstreaSdaApiClient;
 use serde_json::Value;
@@ -341,23 +390,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
----
+## Contributing
 
-## 🤝 Contributing & Quality Standards
+[CONTRIBUTING.md](CONTRIBUTING.md) is the pull-request process. Also see [DOCKER.md](DOCKER.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [AGENTS.md](AGENTS.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
 
-We welcome open-source contributions! Please review our standards before submitting a PR:
-- 📖 [**Contributing Guidelines**](CONTRIBUTING.md) — Proof-First engineering and pull request criteria.
-- 🐳 [**Docker Architecture Guide**](DOCKER.md) — Multi-container networking, Caddy TLS gateway, and cloud LB separation.
-- 🤖 [**Agentic Coding Guidelines**](AGENTS.md) — Operational directives and verification gates for AI pair programmers.
-- 📜 [**Code of Conduct**](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1 standards.
-- 🔒 [**Security Policy**](SECURITY.md) — Responsible vulnerability disclosure.
+## License
 
----
-
-## 📄 License
-
-Dual-licensed under either:
-* **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-* **MIT License** ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
-
-at your option.
+Dual-licensed under [Apache License 2.0](LICENSE-APACHE) ([http://www.apache.org/licenses/LICENSE-2.0](http://www.apache.org/licenses/LICENSE-2.0)) or [MIT](LICENSE-MIT) ([http://opensource.org/licenses/MIT](http://opensource.org/licenses/MIT)), at your option.

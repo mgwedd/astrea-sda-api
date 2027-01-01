@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-set -e
+# Points git at the repository's hooks (.githooks): format, lint, tests and commit message checks.
+set -euo pipefail
 
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
-cd "$DIR"
-
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+chmod +x .githooks/*
 git config core.hooksPath .githooks
-
-chmod +x .githooks/pre-commit .githooks/pre-push .githooks/commit-msg 2>/dev/null || true
-chmod +x .cargo-husky/hooks/pre-commit .cargo-husky/hooks/pre-push .cargo-husky/hooks/commit-msg 2>/dev/null || true
+echo "Git hooks enabled from .githooks"

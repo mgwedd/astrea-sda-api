@@ -1,33 +1,41 @@
+# Workstation gateway for docker-compose.yml and docker-compose.dev.yml.
 {
     admin off
+    # The local CA lives in the /data volume; a container cannot install it on the host.
+    skip_install_trust
+    # Only the two ports below are published; no redirect listener on :80.
+    auto_https disable_redirects
 }
 
-# Local HTTPS Gateway: https://sda.localtest.me:8443, https://localhost:8443
-:8443 {
+# Caddy does not request client certificates here, so nothing a caller says about its certificate
+# is true. Both headers the API understands are removed on every route. caddy/README.md shows how
+# a proxy that does verify client certificates sets the header.
+(api) {
+    reverse_proxy {args[0]} {
+        header_up -X-Client-Cert-Fingerprint
+        header_up -X-Client-Cert-Hash
+    }
+}
+
+# https://sda.localtest.me:8443 and https://localhost:8443
+https://sda.localtest.me:8443, https://localhost:8443 {
     tls internal
 
-    # Subpath prefix alias: /sda/api/... -> /v1/...
+    # Prefix alias: /sda/api/v1/... -> /v1/...
     handle_path /sda/api/* {
-        reverse_proxy api:8080
+        import api api:8080
     }
-
-    # Pass-through RFC 8705 mTLS Certificate Fingerprint Headers (if provided by client)
-    reverse_proxy api:8080 {
-        header_up X-Client-Cert-Fingerprint {http.request.header.X-Client-Cert-Fingerprint}
-        header_up X-Client-Cert-Hash {http.request.header.X-Client-Cert-Hash}
+    handle {
+        import api api:8080
     }
 }
 
-# Local HTTP Gateway: http://sda.localtest.me:8888, http://localhost:8888
+# http://sda.localtest.me:8888 and http://localhost:8888
 :8888 {
-    # Subpath prefix alias: /sda/api/... -> /v1/...
     handle_path /sda/api/* {
-        reverse_proxy api:8080
+        import api api:8080
     }
-
-    # Pass-through RFC 8705 mTLS Certificate Fingerprint Headers (if provided by client)
-    reverse_proxy api:8080 {
-        header_up X-Client-Cert-Fingerprint {http.request.header.X-Client-Cert-Fingerprint}
-        header_up X-Client-Cert-Hash {http.request.header.X-Client-Cert-Hash}
+    handle {
+        import api api:8080
     }
 }

@@ -12,13 +12,65 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Liveness: the process is up and serving. Says nothing about its dependencies.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "The process is serving requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Readiness: storage answered a round trip just now. Route traffic here only on 200.",
+        "operationId": "ready",
+        "responses": {
+          "200": {
+            "description": "Storage is reachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Storage did not answer; do not route traffic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/auth/login": {
       "post": {
         "tags": [
           "Authentication"
         ],
         "summary": "Developer Account Login & JWT Token Generation",
-        "description": "Authenticates developer account credentials and returns an RS256/Supabase JWT Bearer token for API access and Swagger UI authorization.",
+        "description": "Authenticates developer account credentials and returns an RS256 JWT Bearer token for API access and Swagger UI authorization. Repeated failures lock the account for a while.",
         "operationId": "loginHandler",
         "requestBody": {
           "content": {
@@ -43,6 +95,26 @@
           },
           "401": {
             "description": "Unauthorized - Invalid email or password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many failed logins for this account; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The account store is unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -97,7 +169,7 @@
           "Authentication"
         ],
         "summary": "Developer Account Registration",
-        "description": "Registers a new developer account and issues an authenticated RS256/Supabase JWT Bearer token.",
+        "description": "Registers a new developer account and issues an RS256 JWT Bearer token. New accounts always have the `viewer` role. Disabled unless the server is configured to allow self-registration.",
         "operationId": "signupHandler",
         "requestBody": {
           "content": {
@@ -120,8 +192,38 @@
               }
             }
           },
+          "202": {
+            "description": "Account created; its email address must be confirmed before logging in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignupPendingResponse"
+                }
+              }
+            }
+          },
           "400": {
-            "description": "Invalid registration request or email already exists",
+            "description": "Invalid email or password, or the registration could not be completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Self-registration is disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The account store is unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -139,7 +241,7 @@
           "Authentication"
         ],
         "summary": "RFC 7523 Private Key JWT Client Assertion M2M Token Exchange",
-        "description": "Authenticates machine-to-machine service accounts via signed RSA Private Key assertions (`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`) and returns a scoped RS256 JWT Bearer token.",
+        "description": "Authenticates a registered machine client by an assertion signed with its own RSA private key and returns an RS256 JWT Bearer token with the role registered for that client. The assertion needs `iss` and `sub` equal to the client id, `aud` equal to `astrea-sda-api`, `exp` at most 5 minutes after `iat`, and a `jti` that is accepted once. A client registered with a certificate thumbprint must connect with that certificate and receives a certificate-bound token. Also accepts the standard `application/x-www-form-urlencoded` parameters (`grant_type`, `client_assertion_type`, `client_assertion`, `scope`), answered with `access_token`, `token_type`, `expires_in` and `scope`.",
         "operationId": "tokenExchangeHandler",
         "requestBody": {
           "content": {
@@ -163,7 +265,7 @@
             }
           },
           "400": {
-            "description": "Invalid client assertion format or unsupported grant type",
+            "description": "Unsupported grant or assertion type, or a scope the client may not use",
             "content": {
               "application/json": {
                 "schema": {
@@ -173,7 +275,17 @@
             }
           },
           "401": {
-            "description": "Unauthorized - Invalid assertion signature or expired timestamp",
+            "description": "Unauthorized - Unknown client, or an assertion that is invalid, expired or already used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The assertion store is full or unreachable",
             "content": {
               "application/json": {
                 "schema": {
@@ -215,7 +327,7 @@
             }
           },
           "400": {
-            "description": "Invalid request payload",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -226,6 +338,66 @@
           },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -254,7 +426,7 @@
           {
             "name": "max_distance_km",
             "in": "query",
-            "description": "Maximum threshold distance in km between satellites to trigger a conjunction match (default: 10.0 km)",
+            "description": "Maximum threshold distance in km between satellites to trigger a conjunction match (default: 10.0 km, max: 100)",
             "required": false,
             "schema": {
               "type": "number",
@@ -265,12 +437,23 @@
           {
             "name": "duration_hours",
             "in": "query",
-            "description": "Forecast window forward in hours (default: 24 hrs, max: 72)",
+            "description": "Forecast window forward in hours (default: 24 hrs, min: 1, max: 72)",
             "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
               "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of closest approaches to return (default 100, max 1000)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "nullable": true,
+              "minimum": 0
             }
           }
         ],
@@ -285,6 +468,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -295,8 +488,58 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -335,7 +578,7 @@
           {
             "name": "max_age_hours",
             "in": "query",
-            "description": "Maximum allowed data age in hours before triggering a CelesTrak query (default: 12.0 hours). If existing data was synced within this period, CelesTrak requests are skipped to prevent spamming.",
+            "description": "Maximum allowed data age in hours before triggering a CelesTrak query (default: `PIPELINE_MAX_AGE_HOURS`, 6 unless configured). If existing data was synced within this period, CelesTrak requests are skipped to prevent spamming.",
             "required": false,
             "schema": {
               "type": "number",
@@ -404,6 +647,26 @@
                 }
               }
             }
+          },
+          "502": {
+            "description": "Every requested group failed at the discovery feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Catalogue storage failed and no group was synchronised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -453,8 +716,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -579,6 +862,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -589,8 +882,58 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -639,7 +982,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters",
+            "description": "Observer height above the WGS-84 ellipsoid in meters",
             "required": false,
             "schema": {
               "type": "number",
@@ -661,11 +1004,21 @@
         ],
         "responses": {
           "200": {
-            "description": "Overhead satellite computed successfully",
+            "description": "Satellite closest to overhead; `satellite` is null when nothing evaluated is above the horizon",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OverheadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -680,8 +1033,58 @@
               }
             }
           },
-          "404": {
-            "description": "No satellite overhead found",
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -728,7 +1131,7 @@
             }
           },
           "400": {
-            "description": "Invalid request payload or singular/hyperbolic orbit",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -739,6 +1142,16 @@
           },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -785,7 +1198,7 @@
             }
           },
           "400": {
-            "description": "Invalid request payload or missing topocentric observer coordinates",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -796,6 +1209,16 @@
           },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -843,8 +1266,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -893,6 +1336,16 @@
           "204": {
             "description": "Satellite deleted successfully"
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -904,7 +1357,7 @@
             }
           },
           "403": {
-            "description": "Forbidden - Admin role required",
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -966,6 +1419,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Satellite"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid element set, or one that does not belong to this satellite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1039,6 +1502,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1049,8 +1522,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1113,6 +1646,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1123,8 +1666,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1191,9 +1794,9 @@
             }
           },
           {
-            "name": "alt_km",
+            "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in km (default: 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0)",
             "required": false,
             "schema": {
               "type": "number",
@@ -1234,6 +1837,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1244,8 +1857,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1295,7 +1968,7 @@
           {
             "name": "step_seconds",
             "in": "query",
-            "description": "Step sampling interval in seconds (default: 30 secs, max: 300)",
+            "description": "Step sampling interval in seconds (default: 30 secs, min: 1, max: 300)",
             "required": false,
             "schema": {
               "type": "integer",
@@ -1336,8 +2009,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -1356,8 +2049,18 @@
               }
             }
           },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1367,7 +2070,7 @@
             }
           },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
             "content": {
               "application/json": {
                 "schema": {
@@ -1377,7 +2080,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1387,7 +2090,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1409,8 +2112,8 @@
         "tags": [
           "Satellites"
         ],
-        "summary": "Get Satellite Illumination & Visual Magnitude",
-        "description": "Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, observable status, and visual magnitude. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "summary": "Get Satellite Illumination",
+        "description": "Computes solar shadow geometry (FullSunlight, Penumbra, Umbra), observer twilight state, and observable status. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatelliteIllumination",
         "parameters": [
           {
@@ -1446,7 +2149,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0 m)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)",
             "required": false,
             "schema": {
               "type": "number",
@@ -1477,6 +2180,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1487,8 +2200,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1511,7 +2284,7 @@
           "Satellites"
         ],
         "summary": "Reconstruct Satellite Orbital Maneuvers",
-        "description": "Detects trajectory step discontinuities and calculates delta-V vector components, fuel consumption, and maneuver classification. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Reports element discontinuities between stored TLEs. A window is a maneuver only after three earlier intervals of at least half a day supply a drift baseline; earlier threshold crossings are listed as undetermined. Delta-V and fuel are not computed. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatelliteManeuvers",
         "parameters": [
           {
@@ -1580,6 +2353,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1590,8 +2373,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1650,7 +2493,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters",
+            "description": "Observer height above the WGS-84 ellipsoid in meters",
             "required": false,
             "schema": {
               "type": "number",
@@ -1672,11 +2515,21 @@
         ],
         "responses": {
           "200": {
-            "description": "Next visible pass calculated successfully",
+            "description": "Next visible pass; null pass fields when there is none in the next 24 hours",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NextVisiblePassResponse"
+                  "$ref": "#/components/schemas/NextVisiblePassResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1691,8 +2544,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1715,7 +2628,7 @@
           "Satellites"
         ],
         "summary": "Schedule Ground Station Satellite Passes",
-        "description": "Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility, visual magnitude). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Computes multi-day pass prediction schedule (AOS, TCA, LOS, elevation, azimuth, duration, optical visibility). Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getSatellitePasses",
         "parameters": [
           {
@@ -1751,7 +2664,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0 m)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0 m)",
             "required": false,
             "schema": {
               "type": "number",
@@ -1824,8 +2737,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
             "content": {
               "application/json": {
                 "schema": {
@@ -1844,8 +2777,28 @@
               }
             }
           },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
             "content": {
               "application/json": {
                 "schema": {
@@ -1855,7 +2808,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -1865,7 +2818,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -1956,6 +2909,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -1966,8 +2929,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2026,6 +3049,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -2036,8 +3069,68 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Satellite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2060,7 +3153,7 @@
           "Astrodynamics"
         ],
         "summary": "Create Composed 3D/4D Scene",
-        "description": "Composes multiple scene layers (ground tracks, passes) into a single cohesive CZML document with a shared document clock and timeline.",
+        "description": "Composes ground tracks, illumination, passes, conjunctions and relative motion into one CZML document with a shared clock.",
         "operationId": "createScene",
         "parameters": [
           {
@@ -2096,7 +3189,7 @@
             }
           },
           "400": {
-            "description": "Invalid request payload or scene caps exceeded",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -2115,6 +3208,16 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "404": {
             "description": "One or more satellites in the scene layers not found",
             "content": {
@@ -2125,8 +3228,18 @@
               }
             }
           },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
-            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, default 5; admin 50); retry when a job finishes",
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -2136,7 +3249,7 @@
             }
           },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
             "content": {
               "application/json": {
                 "schema": {
@@ -2146,7 +3259,7 @@
             }
           },
           "503": {
-            "description": "No compute slot freed within the queue wait; retry shortly",
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
             "content": {
               "application/json": {
                 "schema": {
@@ -2156,7 +3269,7 @@
             }
           },
           "504": {
-            "description": "Computation exceeded the 30 s limit",
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2201,7 +3314,7 @@
             }
           },
           "400": {
-            "description": "Invalid sensor or satellite parameters",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -2221,7 +3334,57 @@
             }
           },
           "403": {
-            "description": "Forbidden - Insufficient permissions",
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2266,7 +3429,7 @@
             }
           },
           "400": {
-            "description": "Invalid sensor parameters or limits exceeded",
+            "description": "Malformed, unknown or out-of-range parameter",
             "content": {
               "application/json": {
                 "schema": {
@@ -2286,7 +3449,57 @@
             }
           },
           "403": {
-            "description": "Forbidden - Insufficient permissions",
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2309,7 +3522,7 @@
           "Astrodynamics"
         ],
         "summary": "Predict Lunar Satellite Transits",
-        "description": "Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. Uses a low-accuracy lunar series (position error up to ~2 degrees), so results are screening-level. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
+        "description": "Predicts satellite silhouettes crossing in front of the Lunar disk for a ground station observer. The lunar position is a truncated series good to about 10 arcseconds, so confirm a crossing near the edge of the disk with a full ephemeris. Protected by JWT auth (requires 'viewer', 'editor', or 'admin' role).",
         "operationId": "getLunarTransits",
         "parameters": [
           {
@@ -2335,7 +3548,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0)",
             "required": false,
             "schema": {
               "type": "number",
@@ -2377,6 +3590,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -2387,8 +3610,58 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2437,7 +3710,7 @@
           {
             "name": "alt",
             "in": "query",
-            "description": "Observer altitude above sea level in meters (default: 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (default: 0.0)",
             "required": false,
             "schema": {
               "type": "number",
@@ -2479,6 +3752,16 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed, unknown or out-of-range parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized - Missing or invalid JWT token",
             "content": {
@@ -2489,8 +3772,58 @@
               }
             }
           },
+          "403": {
+            "description": "Forbidden - Insufficient role permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Orbit cannot be propagated, or the request exceeds the compute cost limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user concurrent compute quota exceeded (COMPUTE_JOB_QUOTA_BY_ROLE, capped at the lane size); Retry-After is 1s, and the job must finish before another is admitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal calculation error",
+            "description": "Internal error; the message carries a correlation id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No compute slot freed within the queue wait; Retry-After is 5s",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Computation exceeded the 25 s limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -2586,7 +3919,7 @@
           },
           "expiresIn": {
             "type": "integer",
-            "description": "Token lifetime in seconds (e.g. 86400)",
+            "description": "Token lifetime in seconds (e.g. 3600)",
             "minimum": 0
           },
           "token": {
@@ -2658,6 +3991,17 @@
             "type": "string",
             "description": "Token issuer (OIDC issuer URI or auth server ID)",
             "nullable": true
+          },
+          "jti": {
+            "type": "string",
+            "description": "Unique token identifier",
+            "nullable": true
+          },
+          "nbf": {
+            "type": "integer",
+            "description": "Not-before timestamp in seconds since Unix epoch",
+            "nullable": true,
+            "minimum": 0
           },
           "role": {
             "type": "string",
@@ -2741,7 +4085,7 @@
       },
       "ClientAssertionRequest": {
         "type": "object",
-        "description": "Request body for RFC 7523 Private Key JWT Client Assertion token exchange (M2M authentication).",
+        "description": "Request body for RFC 7523 Private Key JWT Client Assertion token exchange (M2M authentication).\n\nThe snake_case aliases are the parameter names of RFC 6749/7523, used by form-encoded requests.",
         "required": [
           "grantType",
           "clientAssertionType",
@@ -2750,7 +4094,7 @@
         "properties": {
           "clientAssertion": {
             "type": "string",
-            "description": "RS256-signed JWT assertion token generated using client's RSA private key"
+            "description": "RS256 JWT signed with the registered client's private key: `iss` and `sub` are the client id,\n`aud` is \"astrea-sda-api\", `exp` is at most 5 minutes after `iat`, and `jti` is single-use"
           },
           "clientAssertionType": {
             "type": "string",
@@ -2762,7 +4106,7 @@
           },
           "scope": {
             "type": "string",
-            "description": "Optional requested OAuth 2.0 scope",
+            "description": "Optional space-separated scopes; may only narrow what the client's role grants",
             "nullable": true
           }
         }
@@ -2797,7 +4141,7 @@
           "missAngleDeg": {
             "type": "number",
             "format": "double",
-            "description": "Angle of the miss vector from the sigma_1 axis in degrees (default 0)",
+            "description": "Angle of the miss vector from the sigma_1 axis in degrees. Required when the two sigmas\ndiffer. Zero, with sigma_1 along the documented major axis, is the conservative case.",
             "nullable": true
           },
           "missDistanceKm": {
@@ -2811,12 +4155,12 @@
           "sigma1M": {
             "type": "number",
             "format": "double",
-            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), major axis"
+            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres). Must be\ngreater than or equal to `sigma2M`."
           },
           "sigma2M": {
             "type": "number",
             "format": "double",
-            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), minor axis"
+            "description": "Principal-axis 1-sigma position uncertainty in the encounter plane (metres), the smaller axis"
           }
         }
       },
@@ -2830,6 +4174,8 @@
           "sigma2M",
           "missAngleDeg",
           "collisionProbability",
+          "isDiluted",
+          "shortEncounterValid",
           "riskCategory",
           "recommendation"
         ],
@@ -2841,6 +4187,16 @@
           "hardBodyRadiusM": {
             "type": "number",
             "format": "double"
+          },
+          "isDiluted": {
+            "type": "boolean",
+            "description": "True when a smaller covariance would give a higher probability: a low Pc then reflects\npoor tracking rather than a safe miss"
+          },
+          "maxCollisionProbability": {
+            "type": "number",
+            "format": "double",
+            "description": "Largest Pc over all scalings of the supplied covariance; present when `isDiluted`",
+            "nullable": true
           },
           "missAngleDeg": {
             "type": "number",
@@ -2860,6 +4216,10 @@
           "riskCategory": {
             "type": "string"
           },
+          "shortEncounterValid": {
+            "type": "boolean",
+            "description": "False when the encounter is too slow for the linear relative motion this Pc assumes"
+          },
           "sigma1M": {
             "type": "number",
             "format": "double"
@@ -2877,7 +4237,8 @@
           "satelliteB",
           "closestApproachTime",
           "minDistanceKm",
-          "relativeVelocityKms"
+          "relativeVelocityKms",
+          "isBoundary"
         ],
         "properties": {
           "closestApproachTime": {
@@ -2888,6 +4249,10 @@
             "type": "number",
             "format": "double",
             "nullable": true
+          },
+          "isBoundary": {
+            "type": "boolean",
+            "description": "True when the reported instant is the start or end of the screened window, because the\npair was still closing or already opening there. It is not an interior minimum."
           },
           "minDistanceKm": {
             "type": "number",
@@ -2915,12 +4280,29 @@
           "searchDurationHours",
           "maxDistanceKm",
           "conjunctionsFound",
-          "results"
+          "isTruncated",
+          "results",
+          "isComplete",
+          "skipped",
+          "droppedSamples"
         ],
         "properties": {
           "conjunctionsFound": {
             "type": "integer",
             "minimum": 0
+          },
+          "droppedSamples": {
+            "type": "integer",
+            "description": "Object-instants on the 60 s screening grid that SGP4 could not produce",
+            "minimum": 0
+          },
+          "isComplete": {
+            "type": "boolean",
+            "description": "False when `skipped` or `droppedSamples` is non-empty: absence of a conjunction is then\nnot evidence of safety"
+          },
+          "isTruncated": {
+            "type": "boolean",
+            "description": "True when `conjunctionsFound` is larger than `results`: the closest `limit` are returned"
           },
           "maxDistanceKm": {
             "type": "number",
@@ -2930,11 +4312,19 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ConjunctionMatch"
-            }
+            },
+            "description": "The closest local separation minima within the threshold, at most `limit`"
           },
           "searchDurationHours": {
             "type": "integer",
             "format": "int64"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedObject"
+            },
+            "description": "Objects that were not screened at all"
           }
         }
       },
@@ -2972,11 +4362,13 @@
           "scannedSatellitesCount",
           "decayingSatellitesFound",
           "thresholdPerigeeKm",
-          "objects"
+          "objects",
+          "skipped"
         ],
         "properties": {
           "decayingSatellitesFound": {
             "type": "integer",
+            "description": "All objects at or below the threshold, including those beyond `limit`",
             "minimum": 0
           },
           "objects": {
@@ -2988,6 +4380,13 @@
           "scannedSatellitesCount": {
             "type": "integer",
             "minimum": 0
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedObject"
+            },
+            "description": "Objects that could not be assessed"
           },
           "thresholdPerigeeKm": {
             "type": "number",
@@ -3009,7 +4408,7 @@
           "inclinationChangeDeg": {
             "type": "number",
             "format": "double",
-            "description": "Observed mean inclination change, in degrees"
+            "description": "Observed mean inclination minus the value predicted by the median of the earlier di/dt\nsamples, in degrees."
           },
           "maneuverType": {
             "$ref": "#/components/schemas/ManeuverType"
@@ -3017,7 +4416,7 @@
           "semiMajorAxisResidualKm": {
             "type": "number",
             "format": "double",
-            "description": "Observed mean semi-major axis minus the value predicted by the earlier TLE's\nmean-motion derivatives, in km"
+            "description": "Observed Brouwer mean semi-major axis minus the value predicted by the median of the\nearlier da/dt samples, in km. Present only once three earlier intervals of at least half a day exist."
           },
           "windowEnd": {
             "type": "string",
@@ -3451,6 +4850,18 @@
           }
         }
       },
+      "HealthStatus": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`ok`, `ready` or `unavailable`."
+          }
+        }
+      },
       "HorizonMaskPoint": {
         "type": "object",
         "description": "2D azimuth-elevation coordinate defining a point on a terrain horizon profile.",
@@ -3621,7 +5032,7 @@
         "properties": {
           "email": {
             "type": "string",
-            "description": "Developer email address or username"
+            "description": "Developer email address"
           },
           "password": {
             "type": "string",
@@ -3673,7 +5084,8 @@
           "satelliteName",
           "tleEpochsAnalyzed",
           "totalManeuversDetected",
-          "maneuvers"
+          "maneuvers",
+          "undeterminedWindows"
         ],
         "properties": {
           "maneuvers": {
@@ -3696,6 +5108,13 @@
           "totalManeuversDetected": {
             "type": "integer",
             "minimum": 0
+          },
+          "undeterminedWindows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UndeterminedWindow"
+            },
+            "description": "Windows that meet a threshold before three earlier intervals of at least half a day exist, so drag cannot\nyet be separated from a burn. They are not counted in `totalManeuversDetected`. The\nchanges are raw element differences, not detrended residuals."
           }
         }
       },
@@ -3746,32 +5165,39 @@
           }
         }
       },
-      "NextVisiblePassResponse": {
+      "NextVisiblePassResult": {
         "type": "object",
+        "description": "The next visible pass; the pass fields are null when there is none in the next 24 hours.",
         "required": [
           "satelliteId",
-          "satelliteName",
-          "passTime",
-          "elevationDeg",
-          "azimuthDeg",
-          "rangeKm"
+          "satelliteName"
         ],
         "properties": {
           "azimuthDeg": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "nullable": true
+          },
+          "bestVisibleTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Highest instant of the pass at which the satellite is optically visible.",
+            "nullable": true
           },
           "elevationDeg": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "nullable": true
           },
           "passTime": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "nullable": true
           },
           "rangeKm": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "nullable": true
           },
           "satelliteId": {
             "type": "string",
@@ -3847,16 +5273,29 @@
       "OverheadResponse": {
         "type": "object",
         "required": [
-          "satellite",
-          "elevation"
+          "skipped"
         ],
         "properties": {
           "elevation": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Elevation above the observer's horizon in degrees; null with `satellite`",
+            "nullable": true
           },
           "satellite": {
-            "$ref": "#/components/schemas/Satellite"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Satellite"
+              }
+            ],
+            "nullable": true
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedObject"
+            },
+            "description": "Catalogue objects that could not be evaluated. One of them may be overhead, so a null\n`satellite` with a non-empty list does not mean the sky is empty."
           }
         }
       },
@@ -3915,6 +5354,8 @@
           "observerAltM",
           "elevationThresholdDeg",
           "forecastDays",
+          "isComplete",
+          "searchedUntil",
           "passesFound",
           "passes"
         ],
@@ -3940,6 +5381,10 @@
           "forecastDays": {
             "type": "integer",
             "minimum": 0
+          },
+          "isComplete": {
+            "type": "boolean",
+            "description": "False when propagation stopped before `forecastDays` elapsed"
           },
           "observerAltM": {
             "type": "number",
@@ -3969,6 +5414,11 @@
           },
           "satelliteName": {
             "type": "string"
+          },
+          "searchedUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last instant that was searched. Equals the requested end when `isComplete` is true."
           }
         }
       },
@@ -3977,6 +5427,7 @@
         "required": [
           "group",
           "syncedCount",
+          "rejectedCount",
           "status"
         ],
         "properties": {
@@ -3996,9 +5447,14 @@
             "description": "UTC timestamp when this group was last synchronized from CelesTrak",
             "nullable": true
           },
+          "rejectedCount": {
+            "type": "integer",
+            "description": "Number of feed records refused by validation; the reasons are in the server log",
+            "minimum": 0
+          },
           "status": {
             "type": "string",
-            "description": "Freshness status: 'synced' (fetched from CelesTrak) or 'fresh' (skipped because records are within maxAgeHours)"
+            "description": "`synced` (fetched), `fresh` (within maxAgeHours), `busy` (another sync holds the group) or `failed`"
           },
           "syncedCount": {
             "type": "integer",
@@ -4108,7 +5564,8 @@
           "radialVelocityKms",
           "inTrackVelocityKms",
           "crossTrackVelocityKms",
-          "rpoRegime"
+          "rpoRegime",
+          "droppedSamples"
         ],
         "properties": {
           "crossTrackDistanceKm": {
@@ -4118,6 +5575,11 @@
           "crossTrackVelocityKms": {
             "type": "number",
             "format": "double"
+          },
+          "droppedSamples": {
+            "type": "integer",
+            "description": "Requested trajectory instants SGP4 could not produce (omitted from `trajectory`)",
+            "minimum": 0
           },
           "epoch": {
             "type": "string",
@@ -4169,8 +5631,12 @@
         "type": "object",
         "required": [
           "id",
+          "noradCatId",
           "name",
           "tle",
+          "tleEpoch",
+          "tleSource",
+          "tleFetchedAt",
           "createdDate",
           "lastModifiedDate"
         ],
@@ -4190,8 +5656,28 @@
           "name": {
             "type": "string"
           },
+          "noradCatId": {
+            "type": "integer",
+            "format": "int32",
+            "description": "NORAD catalogue number: the identity of the tracked object, unique in the catalogue",
+            "minimum": 0
+          },
           "tle": {
             "$ref": "#/components/schemas/Tle"
+          },
+          "tleEpoch": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Epoch of the element set in `tle`"
+          },
+          "tleFetchedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the element set was obtained from its source"
+          },
+          "tleSource": {
+            "type": "string",
+            "description": "Where the element set came from: 'api' or the feed it was ingested from"
           }
         }
       },
@@ -4275,12 +5761,19 @@
             "type": "string",
             "format": "date-time"
           },
+          "bestVisibleTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Highest visible instant of the pass",
+            "nullable": true
+          },
           "durationSeconds": {
             "type": "number",
             "format": "double"
           },
           "isVisible": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "True if the satellite is lit and the observer in nautical twilight or darker at any time in\nthe pass (checked at least every 10 s for passes up to 4 h)"
           },
           "losAzimuthDeg": {
             "type": "number",
@@ -4312,12 +5805,8 @@
           },
           "tcaTime": {
             "type": "string",
-            "format": "date-time"
-          },
-          "visualMagnitude": {
-            "type": "number",
-            "format": "double",
-            "nullable": true
+            "format": "date-time",
+            "description": "Time of maximum elevation, which can differ slightly from the time of minimum range"
           }
         }
       },
@@ -4327,6 +5816,8 @@
           "satelliteId",
           "satelliteName",
           "epoch",
+          "tleEpoch",
+          "tleAgeDays",
           "positionEciKm",
           "velocityEciKms",
           "positionEcefKm",
@@ -4376,6 +5867,16 @@
           },
           "satelliteName": {
             "type": "string"
+          },
+          "tleAgeDays": {
+            "type": "number",
+            "format": "double",
+            "description": "Days from the TLE epoch to `epoch` (negative before it). SGP4 error grows quickly with\nthis age; propagation beyond 365 days is refused."
+          },
+          "tleEpoch": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Epoch of the TLE the state was propagated from"
           },
           "velocityEcefKms": {
             "type": "array",
@@ -4592,7 +6093,7 @@
           "altM": {
             "type": "number",
             "format": "double",
-            "description": "Observer altitude above sea level in meters (defaults to 0.0)",
+            "description": "Observer height above the WGS-84 ellipsoid in meters (defaults to 0.0)",
             "nullable": true
           },
           "lat": {
@@ -4722,6 +6223,12 @@
             "type": "string",
             "format": "date-time"
           },
+          "bestVisibleTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Highest instant of the pass at which it is optically visible",
+            "nullable": true
+          },
           "durationSeconds": {
             "type": "number",
             "format": "double"
@@ -4732,7 +6239,7 @@
           },
           "isOpticalVisible": {
             "type": "boolean",
-            "description": "True if satellite is illuminated and observer is in twilight/darkness"
+            "description": "True if the satellite is lit and the observer in nautical twilight or darker at any time in\nthe pass (checked at least every 10 s for passes up to 4 h)"
           },
           "losAzimuthDeg": {
             "type": "number",
@@ -4757,7 +6264,7 @@
           "peakAzimuthRateDegS": {
             "type": "number",
             "format": "double",
-            "description": "Peak azimuth rate experienced during the pass in deg/s"
+            "description": "Peak azimuth rate experienced during the pass in deg/s. Unbounded for a pass through the\nexact zenith, which is reported as 1000000."
           },
           "peakElevationRateDegS": {
             "type": "number",
@@ -4800,12 +6307,8 @@
           },
           "tcaTime": {
             "type": "string",
-            "format": "date-time"
-          },
-          "visualMagnitude": {
-            "type": "number",
-            "format": "double",
-            "nullable": true
+            "format": "date-time",
+            "description": "Time of maximum elevation, which can differ slightly from the time of minimum range"
           }
         }
       },
@@ -4972,9 +6475,12 @@
         "required": [
           "start",
           "end",
+          "isComplete",
+          "searchedUntil",
           "totalPasses",
           "passes",
-          "handovers"
+          "handovers",
+          "skipped"
         ],
         "properties": {
           "end": {
@@ -4987,11 +6493,27 @@
               "$ref": "#/components/schemas/SensorHandover"
             }
           },
+          "isComplete": {
+            "type": "boolean",
+            "description": "False when a satellite's propagation stopped before `end`"
+          },
           "passes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ScheduledSensorPass"
             }
+          },
+          "searchedUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last instant searched. Equals `end` when `isComplete` is true; otherwise the earliest cut."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedObject"
+            },
+            "description": "Satellites that could not be scheduled; they have no entries in `passes`"
           },
           "start": {
             "type": "string",
@@ -5003,9 +6525,22 @@
           }
         }
       },
+      "SignupPendingResponse": {
+        "type": "object",
+        "description": "Returned with 202 when the identity provider wants the email address confirmed before the\naccount can log in. No token is issued.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What the caller has to do next"
+          }
+        }
+      },
       "SignupRequest": {
         "type": "object",
-        "description": "Request body for developer account registration.",
+        "description": "Request body for developer account registration. New accounts are always `viewer`.",
         "required": [
           "email",
           "password"
@@ -5017,12 +6552,9 @@
           },
           "password": {
             "type": "string",
-            "description": "Account password"
-          },
-          "role": {
-            "type": "string",
-            "description": "Requested role (\"viewer\", \"editor\", or \"admin\", defaults to \"viewer\")",
-            "nullable": true
+            "description": "Account password, 12 to 128 characters",
+            "maxLength": 128,
+            "minLength": 12
           }
         }
       },
@@ -5050,6 +6582,27 @@
             "type": "string",
             "format": "date-time",
             "nullable": true
+          }
+        }
+      },
+      "SkippedObject": {
+        "type": "object",
+        "description": "A satellite that a catalogue scan could not evaluate (unusable TLE or failed propagation).\nIts absence from the results says nothing about it.",
+        "required": [
+          "satelliteId",
+          "satelliteName",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "satelliteId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "satelliteName": {
+            "type": "string"
           }
         }
       },
@@ -5104,12 +6657,19 @@
           "transitEndUtc",
           "transitDurationSeconds",
           "minAngularSeparationDeg",
-          "targetElevationDeg"
+          "targetElevationDeg",
+          "targetAngularRadiusDeg"
         ],
         "properties": {
+          "crossesDisc": {
+            "type": "boolean",
+            "description": "Whether the satellite passes in front of the disc. Set for the Sun and the Moon.\nThe lunar series is about 10 arcseconds (§4.2), so a limb miss still needs a full ephemeris.",
+            "nullable": true
+          },
           "minAngularSeparationDeg": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Separation from the target's centre at closest approach"
           },
           "satelliteId": {
             "type": "string",
@@ -5118,25 +6678,34 @@
           "satelliteName": {
             "type": "string"
           },
+          "targetAngularRadiusDeg": {
+            "type": "number",
+            "format": "double",
+            "description": "Angular radius of the target's disc seen from the observer at closest approach"
+          },
           "targetElevationDeg": {
             "type": "number",
             "format": "double"
           },
           "transitCenterUtc": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "description": "Closest approach to the centre of the target"
           },
           "transitDurationSeconds": {
             "type": "number",
-            "format": "double"
+            "format": "double",
+            "description": "Time spent within the requested angular separation, not in front of the disc"
           },
           "transitEndUtc": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "description": "End of the interval within the requested angular separation"
           },
           "transitStartUtc": {
             "type": "string",
-            "format": "date-time"
+            "format": "date-time",
+            "description": "Start of the interval within the requested angular separation (not of the disc crossing)"
           }
         }
       },
@@ -5148,9 +6717,21 @@
           "observerLon",
           "forecastDays",
           "transitsFound",
-          "results"
+          "results",
+          "skipped",
+          "droppedSamples"
         ],
         "properties": {
+          "accuracyLimitation": {
+            "type": "string",
+            "description": "Known limitation of the prediction, when the target position is too coarse for transits",
+            "nullable": true
+          },
+          "droppedSamples": {
+            "type": "integer",
+            "description": "One-minute samples of the screened satellites that SGP4 could not produce",
+            "minimum": 0
+          },
           "forecastDays": {
             "type": "integer",
             "minimum": 0
@@ -5168,6 +6749,13 @@
             "items": {
               "$ref": "#/components/schemas/TransitMatch"
             }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedObject"
+            },
+            "description": "Satellites that could not be screened; the results say nothing about them"
           },
           "target": {
             "$ref": "#/components/schemas/TransitTarget"
@@ -5187,6 +6775,7 @@
       },
       "UpdateSatelliteDto": {
         "type": "object",
+        "description": "The TLE lines are one element set: supply both or neither.",
         "properties": {
           "lineOne": {
             "type": "string",
@@ -5239,6 +6828,10 @@
     {
       "name": "Pipelines",
       "description": "CelesTrak automated discovery pipelines"
+    },
+    {
+      "name": "Operations",
+      "description": "Liveness and readiness probes"
     }
   ]
 }

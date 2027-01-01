@@ -1,0 +1,8 @@
+apiVersion: v2
+name: astrea-sda-api
+description: Astrea SDA API - satellite catalogue and astrodynamics service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+# 1.30 is the first release with the native preStop "sleep" action enabled by default.
+kubeVersion: ">=1.30.0-0"

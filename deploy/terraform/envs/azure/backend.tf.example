@@ -1,0 +1,13 @@
+# Copy to backend.tf (ignored by git), then run `terraform init`.
+# Create the storage account beforehand: blob versioning and soft delete, no public access, shared keys
+# disabled, a customer-managed key, and the role Storage Blob Data Contributor for whoever runs Terraform.
+# State locking is built in.
+terraform {
+  backend "azurerm" {
+    # environment        = "usgovernment"
+    storage_account_name = "REPLACE"
+    container_name       = "terraform-state"
+    key                  = "astrea/azure.tfstate"
+    use_azuread_auth     = true
+  }
+}

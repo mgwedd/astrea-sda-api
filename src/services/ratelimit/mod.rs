@@ -1,259 +1,310 @@
-//! Rate Limiting Subsystem
+//! Request rate limiting.
 //!
-//! Provides distributed, Redis/Upstash-backed rate limiting with two swappable algorithm modules:
-//! - **Sliding Window Counter** (default): Blends two fixed-window STRING counters using
-//!   a weighted average to approximate a true sliding window. Near-exact accuracy with O(2)
-//!   memory per client. Uses hash-tagged keys `{base}:windowNum` for Redis Cluster compatibility.
-//! - **Token Bucket**: Classic token-bucket with configurable capacity and continuous refill rate.
-//!   Allows controlled bursts up to bucket capacity, then enforces a steady average rate.
-//!   Uses a Redis HASH with `tokens` and `last_refill` fields.
+//! Every request is charged to an in-process table first ([`local::LocalStore`]). If that allows
+//! it and Redis is connected, the Redis script decides, so the budget is shared by all replicas.
+//! If Redis is unconfigured, unreachable or slower than the configured timeout, the in-process
+//! decision stands: limits are per replica instead of global, but never absent. Because the local
+//! table is always charged, losing Redis does not hand clients a fresh budget, and a client that
+//! is already over its limit costs no Redis round trip.
 //!
-//! ### Production Deployment Model:
-//! Rate limiting is strictly a production capability enabled only when Redis or Upstash (Redis)
-//! is configured (via `REDIS_URL`).
-//! - If Redis is configured: Rate limiting is actively enforced via atomic Lua scripts (`EVAL`).
-//! - If Redis is unconfigured: Rate limiting is cleanly disabled (zero-overhead no-op).
+//! There are two independent budgets, both keyed on the client address: `auth` for the credential
+//! endpoints and `api` for everything else.
 //!
-//! ### Configuration:
-//! Algorithm selection is controlled by `RATE_LIMIT_ALGORITHM`:
-//! - `"SLIDING_WINDOW"` (default)
-//! - `"TOKEN_BUCKET"`
-//!
-//! Reference: <https://redis.io/tutorials/howtos/ratelimiting/>
+//! Algorithms (`RATE_LIMIT_ALGORITHM`), each with an in-process and a Lua implementation side by
+//! side: [`sliding_window`] (default) and [`token_bucket`].
 
+pub mod local;
 pub mod middleware;
-pub mod noop;
+mod redis_store;
 pub mod sliding_window;
 pub mod token_bucket;
 
-pub use noop::NoOpRateLimiter;
-pub use sliding_window::SlidingWindowLimiter;
-pub use token_bucket::TokenBucketLimiter;
-
-use async_trait::async_trait;
-use redis::aio::ConnectionManager;
+use local::LocalStore;
+use redis_store::RedisStore;
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+/// Clients tracked per budget in each process. Fixed at startup; see [`LocalStore`].
+const LOCAL_CLIENT_CAPACITY: usize = 65_536;
+
+/// Longest window, and longest time a token bucket may take to refill.
+const MAX_WINDOW_SECS: u32 = 86_400;
+
 /// Result of a rate limit check.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitDecision {
     /// Whether the request is allowed.
     pub allowed: bool,
-    /// Number of remaining requests/tokens in the current window/bucket.
+    /// Requests left in the current window or bucket.
     pub remaining: u64,
-    /// Maximum capacity (bucket size or window limit).
+    /// Window limit or bucket capacity.
     pub limit: u64,
-    /// Duration until the bucket refills or the window resets.
+    /// For a denied request, how long until one would be allowed (whole seconds, at least 1).
     pub retry_after: Option<Duration>,
 }
 
-/// Trait implemented by all rate limiting algorithm backends.
-#[async_trait]
-pub trait RateLimiter: Send + Sync {
-    /// Check if a request identified by `key` should be allowed.
-    /// Returns a `RateLimitDecision` with allow/deny and metadata.
-    async fn check(&self, key: &str) -> Result<RateLimitDecision, RateLimitError>;
-
-    /// Returns the algorithm name for logging/headers (e.g., `"sliding_window"` or `"token_bucket"`).
-    fn algorithm_name(&self) -> &'static str;
-
-    /// Returns whether rate limiting is actively enabled (false when Redis is unconfigured).
-    fn is_enabled(&self) -> bool {
-        true
-    }
-
-    /// Returns whether client-supplied `X-Forwarded-For` and `X-Real-IP` headers should be trusted.
-    fn trust_forwarded_for(&self) -> bool {
-        false
-    }
+/// An algorithm with its parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Policy {
+    SlidingWindow { limit: u32, window_secs: u32 },
+    TokenBucket { capacity: u32, refill_per_sec: f64 },
 }
 
-/// Rate limiter errors.
-#[derive(Debug, thiserror::Error)]
-pub enum RateLimitError {
-    #[error("Redis error: {0}")]
-    Redis(#[from] redis::RedisError),
-
-    #[error("Rate limiter configuration error: {0}")]
-    Config(String),
-}
-
-/// Supported rate limiting algorithms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RateLimitAlgorithm {
-    #[default]
-    SlidingWindow,
-    TokenBucket,
-}
-
-/// Parsed rate limiter configuration.
-#[derive(Debug, Clone)]
-pub struct RateLimitConfig {
-    /// Which algorithm to use.
-    pub algorithm: RateLimitAlgorithm,
-    /// Maximum requests per window (sliding window) or bucket capacity (token bucket).
-    pub max_requests: u64,
-    /// Window duration in seconds (sliding window counter) — used for window boundaries.
-    pub window_seconds: u64,
-    /// Tokens added per second (token bucket only). Continuous refill rate.
-    pub refill_rate: f64,
-    /// Key prefix in Redis.
-    pub key_prefix: String,
-    /// Whether to trust `X-Forwarded-For` and `X-Real-IP` headers (default: false).
-    pub trust_forwarded_for: bool,
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self {
-            algorithm: RateLimitAlgorithm::SlidingWindow,
-            max_requests: 100,
-            window_seconds: 60,
-            refill_rate: 100.0 / 60.0,
-            key_prefix: "rl:".to_string(),
-            trust_forwarded_for: false,
+impl Policy {
+    pub fn algorithm_name(&self) -> &'static str {
+        match self {
+            Self::SlidingWindow { .. } => "sliding_window",
+            Self::TokenBucket { .. } => "token_bucket",
         }
     }
+
+    fn validate(&self) -> Result<(), String> {
+        match *self {
+            Self::SlidingWindow { limit, window_secs } => {
+                if limit == 0 {
+                    return Err("rate limit must be greater than 0".into());
+                }
+                if window_secs == 0 || window_secs > MAX_WINDOW_SECS {
+                    return Err(format!(
+                        "rate limit window must be 1 to {MAX_WINDOW_SECS} seconds"
+                    ));
+                }
+            }
+            Self::TokenBucket {
+                capacity,
+                refill_per_sec,
+            } => {
+                if capacity == 0 {
+                    return Err("rate limit must be greater than 0".into());
+                }
+                if !refill_per_sec.is_finite() || refill_per_sec <= 0.0 {
+                    return Err("rate limit refill rate must be a positive finite number".into());
+                }
+                if f64::from(capacity) / refill_per_sec > f64::from(MAX_WINDOW_SECS) {
+                    return Err(format!(
+                        "rate limit refill rate {refill_per_sec}/s takes more than {MAX_WINDOW_SECS} seconds to refill {capacity} tokens"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whole seconds to advertise in `Retry-After` for a wait of `secs`: strictly later than the
+/// moment a request becomes admissible, so a client that honours it is not refused again.
+fn retry_after(secs: f64) -> Duration {
+    Duration::from_secs((secs.max(0.0) + 1e-3).floor() as u64 + 1)
+}
+
+/// Rate limiter settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateLimitConfig {
+    /// Budget for the general API.
+    pub api: Policy,
+    /// Budget for login, signup and token exchange.
+    pub auth: Policy,
+    /// Prefix of every Redis key.
+    pub key_prefix: String,
+    /// Number of reverse proxies in front of the service that append to `X-Forwarded-For`.
+    /// 0 ignores the header and uses the socket peer.
+    pub trusted_proxy_hops: usize,
+    /// Longest a request waits for Redis before the in-process decision is used.
+    pub redis_timeout: Duration,
 }
 
 impl RateLimitConfig {
-    /// Parse rate limit configuration from environment variables.
+    /// Reads and validates the process environment.
     ///
-    /// | Variable                          | Default          | Description                          |
-    /// |-----------------------------------|------------------|--------------------------------------|
-    /// | `RATE_LIMIT_ALGORITHM`            | `SLIDING_WINDOW` | `SLIDING_WINDOW` or `TOKEN_BUCKET`   |
-    /// | `RATE_LIMIT_MAX`                  | `100`            | Max requests / bucket capacity       |
-    /// | `RATE_LIMIT_WINDOW_SECS`          | `60`             | Window size in seconds               |
-    /// | `RATE_LIMIT_REFILL_RATE`          | `1.67`           | Tokens per second (token bucket)     |
-    /// | `RATE_LIMIT_PREFIX`               | `rl:`            | Redis key prefix                     |
-    /// | `RATE_LIMIT_TRUST_FORWARDED_FOR`  | `false`          | Trust client X-Forwarded-For headers |
-    pub fn from_env() -> Self {
+    /// | Variable                        | Default          | Description                                     |
+    /// |---------------------------------|------------------|-------------------------------------------------|
+    /// | `RATE_LIMIT_ALGORITHM`          | `SLIDING_WINDOW` | `SLIDING_WINDOW` or `TOKEN_BUCKET`              |
+    /// | `RATE_LIMIT_MAX`                | `100`            | API requests per window / bucket capacity       |
+    /// | `RATE_LIMIT_WINDOW_SECS`        | `60`             | API window, 1 to 86400                          |
+    /// | `RATE_LIMIT_REFILL_RATE`        | max / window     | API tokens per second (token bucket)            |
+    /// | `RATE_LIMIT_AUTH_MAX`           | `10`             | Login, signup and token requests per window     |
+    /// | `RATE_LIMIT_AUTH_WINDOW_SECS`   | `60`             | Auth window, 1 to 86400                         |
+    /// | `RATE_LIMIT_TRUSTED_PROXY_HOPS` | `0`              | Proxies that append to `X-Forwarded-For`, 0-255 |
+    /// | `RATE_LIMIT_REDIS_TIMEOUT_MS`   | `250`            | Redis time limit per request, 1 to 5000         |
+    /// | `RATE_LIMIT_PREFIX`             | `rl:`            | Redis key prefix                                |
+    pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
-    /// Parse configuration from a key-lookup function or map.
-    /// This enables parallel, non-leaky unit testing without modifying process environment variables.
-    pub fn from_lookup<F>(lookup: F) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let algorithm = match lookup("RATE_LIMIT_ALGORITHM")
-            .unwrap_or_else(|| "SLIDING_WINDOW".to_string())
-            .to_uppercase()
-            .as_str()
-        {
-            "TOKEN_BUCKET" => RateLimitAlgorithm::TokenBucket,
-            _ => RateLimitAlgorithm::SlidingWindow,
+    /// Same as `from_env`, over any key lookup, so tests never touch the process environment.
+    /// Unset or blank means the default; anything else that is not valid is an error.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        for retired in ["RATE_LIMIT_TRUST_FORWARDED_FOR", "TRUST_FORWARDED_FOR"] {
+            if lookup(retired).is_some_and(|v| !v.trim().is_empty()) {
+                return Err(format!(
+                    "{retired} is no longer supported: set RATE_LIMIT_TRUSTED_PROXY_HOPS to the number of proxies in front of the service"
+                ));
+            }
+        }
+
+        let max: u32 = parsed(&lookup, "RATE_LIMIT_MAX", 100)?;
+        let window_secs: u32 = parsed(&lookup, "RATE_LIMIT_WINDOW_SECS", 60)?;
+        let auth_max: u32 = parsed(&lookup, "RATE_LIMIT_AUTH_MAX", 10)?;
+        let auth_window_secs: u32 = parsed(&lookup, "RATE_LIMIT_AUTH_WINDOW_SECS", 60)?;
+
+        let window = |limit, window_secs| Policy::SlidingWindow { limit, window_secs };
+        let bucket = |capacity, refill_per_sec| Policy::TokenBucket {
+            capacity,
+            refill_per_sec,
+        };
+        // Checked for both algorithms: the variables are wrong whichever one reads them.
+        let checked = |policy: Policy, vars: &str| {
+            policy
+                .validate()
+                .map(|()| policy)
+                .map_err(|e| format!("{vars}: {e}"))
+        };
+        let api_window = checked(
+            window(max, window_secs),
+            "RATE_LIMIT_MAX / RATE_LIMIT_WINDOW_SECS",
+        )?;
+        let auth_window = checked(
+            window(auth_max, auth_window_secs),
+            "RATE_LIMIT_AUTH_MAX / RATE_LIMIT_AUTH_WINDOW_SECS",
+        )?;
+        let refill = parsed(
+            &lookup,
+            "RATE_LIMIT_REFILL_RATE",
+            f64::from(max) / f64::from(window_secs),
+        )?;
+        let api_bucket = checked(bucket(max, refill), "RATE_LIMIT_REFILL_RATE")?;
+        let auth_bucket = bucket(auth_max, f64::from(auth_max) / f64::from(auth_window_secs));
+
+        let algorithm = parsed(
+            &lookup,
+            "RATE_LIMIT_ALGORITHM",
+            "SLIDING_WINDOW".to_string(),
+        )?;
+        let (api, auth) = match algorithm.to_ascii_uppercase().as_str() {
+            "SLIDING_WINDOW" => (api_window, auth_window),
+            "TOKEN_BUCKET" => (api_bucket, auth_bucket),
+            _ => {
+                return Err(format!(
+                    "RATE_LIMIT_ALGORITHM={algorithm:?}: expected SLIDING_WINDOW or TOKEN_BUCKET"
+                ))
+            }
         };
 
-        let max_requests = lookup("RATE_LIMIT_MAX")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
+        let redis_timeout_ms: u64 = parsed(&lookup, "RATE_LIMIT_REDIS_TIMEOUT_MS", 250)?;
+        if !(1..=5000).contains(&redis_timeout_ms) {
+            return Err("RATE_LIMIT_REDIS_TIMEOUT_MS must be 1 to 5000".into());
+        }
 
-        let window_seconds = lookup("RATE_LIMIT_WINDOW_SECS")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60u64);
+        Ok(Self {
+            api,
+            auth,
+            key_prefix: parsed(&lookup, "RATE_LIMIT_PREFIX", "rl:".to_string())?,
+            trusted_proxy_hops: parsed::<u8>(&lookup, "RATE_LIMIT_TRUSTED_PROXY_HOPS", 0)?.into(),
+            redis_timeout: Duration::from_millis(redis_timeout_ms),
+        })
+    }
+}
 
-        let refill_rate = lookup("RATE_LIMIT_REFILL_RATE")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| max_requests as f64 / window_seconds as f64);
+fn parsed<T: FromStr>(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: T,
+) -> Result<T, String> {
+    match lookup(key).as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(v) => v.parse().map_err(|_| format!("{key}={v:?} is not valid")),
+    }
+}
 
-        let key_prefix = lookup("RATE_LIMIT_PREFIX").unwrap_or_else(|| "rl:".to_string());
+/// One budget: a policy enforced per client address.
+pub struct RateLimiter {
+    policy: Policy,
+    trusted_proxy_hops: usize,
+    /// Prefix of this budget's Redis keys.
+    scope: String,
+    local: LocalStore,
+    redis: Option<Arc<RedisStore>>,
+}
 
-        let trust_forwarded_for = lookup("RATE_LIMIT_TRUST_FORWARDED_FOR")
-            .or_else(|| lookup("TRUST_FORWARDED_FOR"))
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
+impl RateLimiter {
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
 
-        RateLimitConfig {
-            algorithm,
-            max_requests,
-            window_seconds,
-            refill_rate,
-            key_prefix,
-            trust_forwarded_for,
+    /// Charges one request to `client`.
+    pub async fn check(&self, client: IpAddr) -> RateLimitDecision {
+        let local = self.local.check(client);
+        if !local.allowed {
+            return local;
+        }
+        match &self.redis {
+            Some(redis) => redis
+                .check(&self.policy, &self.scope, client)
+                .await
+                .unwrap_or(local),
+            None => local,
         }
     }
 }
 
-/// Factory: build the appropriate `RateLimiter` backend based on the config and optional Redis connection.
-///
-/// When `redis_conn` is `Some`, builds a distributed Redis Lua-backed rate limiter.
-/// When `redis_conn` is `None`, rate limiting is disabled via `NoOpRateLimiter`.
-pub fn build_rate_limiter(
-    config: RateLimitConfig,
-    redis_conn: Option<ConnectionManager>,
-) -> Result<Box<dyn RateLimiter>, RateLimitError> {
-    match redis_conn {
-        Some(conn) => match config.algorithm {
-            RateLimitAlgorithm::SlidingWindow => {
-                Ok(Box::new(sliding_window::SlidingWindowLimiter::with_trust(
-                    conn,
-                    config.max_requests,
-                    Duration::from_secs(config.window_seconds),
-                    config.key_prefix,
-                    config.trust_forwarded_for,
-                )))
-            }
-            RateLimitAlgorithm::TokenBucket => {
-                Ok(Box::new(token_bucket::TokenBucketLimiter::with_trust(
-                    conn,
-                    config.max_requests,
-                    config.refill_rate,
-                    config.key_prefix,
-                    config.trust_forwarded_for,
-                )))
-            }
-        },
-        None => Ok(Box::new(noop::NoOpRateLimiter)),
-    }
+/// The limiter applied to a group of routes; `None` only in [`RateLimits::disabled`].
+pub type RouteLimiter = Option<Arc<RateLimiter>>;
+
+/// The service's two budgets.
+#[derive(Clone)]
+pub struct RateLimits {
+    pub api: RouteLimiter,
+    pub auth: RouteLimiter,
 }
 
-/// Convenience factory: connects to Redis or Upstash at `redis_url` (or `REDIS_URL` env) if configured.
-/// If Redis is not configured or connection fails, rate limiting is disabled (NoOpRateLimiter).
-pub async fn build_rate_limiter_from_url(
-    config: RateLimitConfig,
-    redis_url: Option<&str>,
-) -> Box<dyn RateLimiter> {
-    let effective_redis_url = redis_url
-        .map(String::from)
-        .or_else(|| std::env::var("REDIS_URL").ok());
-
-    let redis_conn = if let Some(ref url) = effective_redis_url {
-        if !url.trim().is_empty() {
-            match redis::Client::open(url.as_str()) {
-                Ok(client) => match ConnectionManager::new(client).await {
-                    Ok(manager) => {
-                        tracing::info!("Connected to Redis/Upstash rate limiter at {}", url);
-                        Some(manager)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "Failed to create Redis connection manager for rate limiter: {:?}. Rate limiting disabled.",
-                            err
-                        );
-                        None
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        "Failed to open Redis client for rate limiter: {:?}. Rate limiting disabled.",
-                        err
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if redis_conn.is_none() {
-        tracing::info!("Redis/Upstash not configured; rate limiting is disabled.");
+impl RateLimits {
+    /// Builds both budgets. An unusable `redis_url` is an error; a Redis that is merely down is
+    /// not: it is retried in the background while the in-process limits apply.
+    ///
+    /// With a `redis_url`, must be called from within a Tokio runtime.
+    pub fn new(config: RateLimitConfig, redis_url: Option<&str>) -> Result<Self, String> {
+        Self::with_clock(config, redis_url, local::monotonic_clock())
     }
 
-    build_rate_limiter(config, redis_conn)
-        .expect("Rate limiter initialization with fallback is infallible")
+    /// As `new`, with the in-process limiter reading time from `clock`.
+    pub fn with_clock(
+        config: RateLimitConfig,
+        redis_url: Option<&str>,
+        clock: local::Clock,
+    ) -> Result<Self, String> {
+        config.api.validate()?;
+        config.auth.validate()?;
+
+        let redis = match redis_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(url) => Some(Arc::new(RedisStore::connect(url, config.redis_timeout)?)),
+            None => {
+                tracing::info!("REDIS_URL not set: rate limits are enforced per process");
+                None
+            }
+        };
+        let budget = |policy: Policy, name: &str| {
+            Some(Arc::new(RateLimiter {
+                policy,
+                trusted_proxy_hops: config.trusted_proxy_hops,
+                scope: format!("{}{name}:", config.key_prefix),
+                local: LocalStore::new(policy, LOCAL_CLIENT_CAPACITY, clock.clone()),
+                redis: redis.clone(),
+            }))
+        };
+        Ok(Self {
+            api: budget(config.api, "api"),
+            auth: budget(config.auth, "auth"),
+        })
+    }
+
+    /// No limits, for routers driven directly by tests, which have no socket peer to key on.
+    /// No configuration leads here.
+    pub fn disabled() -> Self {
+        Self {
+            api: None,
+            auth: None,
+        }
+    }
 }

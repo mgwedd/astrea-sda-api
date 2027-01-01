@@ -1,0 +1,28 @@
+{
+	admin off
+	# A container cannot install the internal CA on the host; README.md shows how to trust it.
+	skip_install_trust
+	# Only port 443 is published.
+	auto_https disable_redirects
+	# HTTP/3 would need a UDP port.
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$ASTREA_HOSTNAME} {
+	tls {$PROXY_TLS}
+
+	# Access log, JSON on standard output. Caddy redacts Authorization and Cookie headers.
+	log
+
+	# This page loads a script from a public CDN.
+	# respond /docs* 404
+
+	# Caddy replaces any X-Forwarded-For the client sent. It does not ask for client certificates here,
+	# so nothing a caller says about its certificate is true.
+	reverse_proxy api:8080 {
+		header_up -X-Client-Cert-Fingerprint
+		header_up -X-Client-Cert-Hash
+	}
+}

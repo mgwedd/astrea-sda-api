@@ -1,12 +1,20 @@
+# Secrets and local configuration
 .env
-!example.env
-node_modules
-target/
-.DS_Store
-sdks/
+.env.*
+!.env.example
 .keys/
 *.pem
+*.key
+*.p12
+*.pfx
+m2m-clients.json
 
+# Build output and dependencies
+target/
+node_modules/
+sdks/
 .viewer-assets/
-.claude/
+__pycache__/
 
+.DS_Store
+.claude/

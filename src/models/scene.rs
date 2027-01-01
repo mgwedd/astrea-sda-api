@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 /// Query parameters for scene generation.
 #[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 pub struct SceneQueryParams {
     /// Format of the response: `json` (default, returns `SceneResponse`) or `czml` (returns raw CZML array).
     pub format: Option<String>,
@@ -18,7 +19,7 @@ pub struct SceneObserverLocation {
     pub lat: f64,
     /// Observer longitude in decimal degrees (-180.0 to 180.0)
     pub lon: f64,
-    /// Observer altitude above sea level in meters (defaults to 0.0)
+    /// Observer height above the WGS-84 ellipsoid in meters (defaults to 0.0)
     pub alt_m: Option<f64>,
 }
 

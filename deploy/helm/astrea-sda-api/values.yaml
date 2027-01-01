@@ -1,0 +1,284 @@
+# Astrea SDA API - production defaults.
+#
+# Out of the box this runs 2 API replicas against an external PostgreSQL and an external Redis, and
+# reads every credential from one existing Secret (see `secrets`). Nothing connects to the internet
+# until you turn the catalogue sync on (see `discovery`). Every pod meets the `restricted` Pod
+# Security Standard.
+#
+# ENVIRONMENT VARIABLES: the names the service reads appear in this file only, under `config`,
+# `secretEnv`, `secretFiles` and `extraEnv`. The exceptions are the variables the chart derives from
+# other values, listed in templates/_env.tpl.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Registry host, for example registry.example.internal:5000. Empty = the node's default.
+  registry: ""
+  repository: astrea-sda-api
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # sha256:... Takes precedence over tag. Pin this in production.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# [{name: my-registry-credentials}] - used by every pod of the chart.
+imagePullSecrets: []
+
+# Ignored while autoscaling is enabled.
+replicaCount: 2
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  # Percentage of the CPU request. Needs metrics-server.
+  targetCPUUtilizationPercentage: 70
+
+# --- Service configuration -------------------------------------------------------------------------
+
+# Non-secret environment variables, as strings (unquoted large numbers turn into 1e+06 in Helm).
+# Remove one in an overlay by setting it to null; the service then uses its own default.
+config:
+  # production refuses in-memory storage, missing signing keys and seeded accounts.
+  ASTREA_ENV: production
+  # Security events use the log target astrea::audit and are always written.
+  # RUST_LOG is the tracing filter. LOG_FORMAT is text (default) or json.
+  RUST_LOG: info
+  # LOG_FORMAT: text
+  # Proxies that append to X-Forwarded-For. 0 ignores the header and charges the pod's peer,
+  # which is safe when you have not counted the proxies. The client is that many entries from
+  # the right; entries further left are never read. RATE_LIMIT_TRUST_FORWARDED_FOR stops startup.
+  RATE_LIMIT_TRUSTED_PROXY_HOPS: "0"
+  AUTH_ALLOW_SIGNUP: "false"
+  ACCESS_TOKEN_TTL_SECS: "3600"
+  # "true" only behind a proxy that terminates client-certificate TLS, removes
+  # X-Client-Cert-Fingerprint / X-Client-Cert-Hash from every request, and sets them itself.
+  MTLS_TRUSTED_CERT_HEADER: "false"
+  REQUEST_TIMEOUT_SECS: "60"
+  MAX_REQUEST_BODY_BYTES: "1048576"
+  # Compute thread pools. Keep resources.*.cpu at express + heavy + 1.
+  MAX_EXPRESS_CORES: "3"
+  MAX_HEAVY_CORES: "1"
+  COMPUTE_JOB_QUOTA_BY_ROLE: "default=5,admin=50"
+  # Also bounds terminationGracePeriodSeconds, see below.
+  SHUTDOWN_GRACE_SECS: "25"
+  # Comma-separated exact origins (https://app.example.com). Unset = same-origin only.
+  # CORS_ALLOWED_ORIGINS: ""
+
+# Any other variable, as a Kubernetes env list; valueFrom works. Wins over `config`.
+extraEnv: []
+
+secrets:
+  # Secret holding the keys named below. You create it (README.md); the chart never does.
+  # Empty is accepted only with ASTREA_ENV=development.
+  existingSecret: astrea-sda-api
+  # Change this to any new value to restart the pods after editing the Secret.
+  revision: ""
+
+# Environment variable -> key in the Secret.
+secretEnv:
+  # Required when postgres.mode=external / redis.mode=external.
+  POSTGRES_URI: database-url
+  REDIS_URL: redis-url
+  # When postgres.mode=none. The anon key reads; catalogue writes need the service role,
+  # which bypasses row-level security. Put both in this Secret, never in config.
+  # SUPABASE_ANON_KEY: supabase-anon-key
+  # SUPABASE_SERVICE_ROLE_KEY: supabase-service-role-key
+
+# Same, but the pod also starts when the key is missing.
+optionalSecretEnv:
+  # First admin account; set both or neither. While set, the service resets this account's password
+  # and role on every start, so delete both keys after the first start. The account stays.
+  BOOTSTRAP_ADMIN_EMAIL: bootstrap-admin-email
+  BOOTSTRAP_ADMIN_PASSWORD: bootstrap-admin-password
+
+# Environment variable holding a file path -> key in the Secret, mounted under /etc/astrea/secrets.
+secretFiles:
+  RSA_PRIVATE_KEY_FILE: rsa-private.pem
+  RSA_PUBLIC_KEY_FILE: rsa-public.pem
+  # M2M_CLIENTS_FILE: m2m-clients.json
+
+# Extra CA certificates (PEM, public data), mounted at /etc/astrea/ca/ca.pem. For PostgreSQL add
+# ?sslmode=verify-full&sslrootcert=/etc/astrea/ca/ca.pem to the URL. For a private Redis CA set
+# SSL_CERT_FILE in extraEnv to that path; it replaces the image's public CAs for Redis.
+caCertificates: ""
+
+# --- Data stores -----------------------------------------------------------------------------------
+
+postgres:
+  # external: database-url in the Secret points at your PostgreSQL 16.
+  # bundled:  one PostgreSQL pod with a volume; the Secret needs postgres-password. For single-site
+  #           installs: no replication, and backups are yours to schedule.
+  # none:     Supabase (config.SUPABASE_URL, secretEnv.SUPABASE_ANON_KEY, and
+  #           secretEnv.SUPABASE_SERVICE_ROLE_KEY for writes) or ASTREA_ENV=development.
+  mode: external
+  bundled:
+    image:
+      registry: docker.io
+      repository: library/postgres
+      tag: 16.16-alpine3.24
+      digest: sha256:42914b05f8e415ea80eb523e0e969468b03c9275dbe9de3fe7d465d2b0f3b7c9
+      pullPolicy: IfNotPresent
+    # Letters, digits, "-", "_", "." and "~" only: the password becomes part of a URL.
+    passwordKey: postgres-password
+    storage:
+      size: 20Gi
+      # Empty = the cluster's default StorageClass.
+      className: ""
+    resources:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits: {memory: 1Gi}
+    nodeSelector: {}
+    tolerations: []
+
+redis:
+  # external | bundled | none. With "none" every replica has its own cache and rate-limit counters.
+  mode: external
+  bundled:
+    image:
+      registry: docker.io
+      repository: library/redis
+      tag: 7.4.12-alpine
+      digest: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+      pullPolicy: IfNotPresent
+    passwordKey: redis-password
+    # Cache and counters only, so nothing is persisted.
+    maxMemory: 256mb
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 384Mi}
+    nodeSelector: {}
+    tolerations: []
+
+# --- Catalogue sync --------------------------------------------------------------------------------
+
+discovery:
+  # dedicated: one extra pod runs the background sync, the API replicas do not.
+  # inline:    the API pod runs it; requires exactly one replica.
+  # disabled:  no background sync. Admins can still trigger one through the API.
+  mode: disabled
+  # Feed settings. Default source: CelesTrak over HTTPS, which also needs networkPolicy.feed.enabled.
+  config: {}
+    # DISCOVERY_SYNC_GROUPS: stations,visual,last-30-days   # the default
+    # DISCOVERY_FEED_URL: https://mirror.example.internal/gp.php
+  # Offline feed: a Kubernetes volume source holding <group>.json|.tle|.txt, mounted read-only at
+  # /feeds in every pod (the admin-triggered sync runs in the API pods). Sets DISCOVERY_FEED_DIR.
+  feedVolume: {}
+    # persistentVolumeClaim: {claimName: astrea-feeds, readOnly: true}
+    # hostPath: {path: /var/lib/astrea/feeds, type: Directory}
+  # Overrides of `config` for the dedicated pod, which serves no traffic.
+  podConfig:
+    MAX_EXPRESS_CORES: "1"
+    MAX_HEAVY_CORES: "1"
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
+
+# --- Exposure --------------------------------------------------------------------------------------
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+# TLS terminates at the ingress controller or gateway; the pod speaks plain HTTP. Give that proxy an
+# idle/response timeout above REQUEST_TIMEOUT_SECS.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+    # - astrea.example.com
+  tls: []
+    # - secretName: astrea-tls
+    #   hosts: [astrea.example.com]
+
+# Gateway API (CRDs and a controller must already be installed).
+httpRoute:
+  enabled: false
+  hostnames: []
+  annotations: {}
+  # [{name: shared-gateway, namespace: gateways, sectionName: https}]. Leave empty with gateway.create.
+  parentRefs: []
+  # For example {request: 75s}. Some controllers (GKE) take timeouts from their own policy instead.
+  timeouts: {}
+gateway:
+  create: false
+  className: ""
+  annotations: {}
+  # [{type: IPAddress, value: 192.0.2.10}]
+  addresses: []
+  # HTTPS listener TLS block: certificateRefs and/or options.
+  tls: {}
+  # Copied into spec.infrastructure (labels/annotations for the generated load balancer).
+  infrastructure: {}
+
+# --- Network policy --------------------------------------------------------------------------------
+
+# Everything not listed is denied, in both directions. Needs a CNI that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  # Who may reach the API port, as NetworkPolicyPeers. EMPTY = NOBODY (kubelet probes still work).
+  ingressFrom: []
+    # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}
+    # - ipBlock: {cidr: 10.0.0.0/16}
+  dns:
+    # Resolvers, as peers: cluster DNS pods and node-local resolvers. A DNS server elsewhere needs its
+    # own entry. Empty = port 53 to any address.
+    to:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      - ipBlock: {cidr: 169.254.0.0/16}
+  # External stores. Empty `to` = any address on that port. Unused in bundled mode.
+  postgres:
+    port: 5432
+    to: []
+  redis:
+    port: 6379
+    to: []
+  feed:
+    # Opt-in: HTTPS to any public address, for CelesTrak. NetworkPolicy cannot match host names, so
+    # narrow `to`, or point DISCOVERY_FEED_URL at an internal mirror. Not needed with feedVolume.
+    enabled: false
+    port: 443
+    to:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+          except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+  # Raw NetworkPolicyEgressRules, for example for Supabase.
+  extraEgress: []
+
+# --- Pods ------------------------------------------------------------------------------------------
+
+resources:
+  requests: {cpu: "5", memory: 512Mi}
+  limits: {cpu: "5", memory: 1Gi}
+
+# Time for load balancers to stop sending traffic before SIGTERM.
+preStopSleepSeconds: 5
+# Must exceed preStopSleepSeconds + SHUTDOWN_GRACE_SECS; the chart refuses to render otherwise.
+terminationGracePeriodSeconds: 35
+
+# Replicas prefer different zones and nodes. DoNotSchedule makes an even spread over nodes mandatory.
+topologySpread:
+  whenUnsatisfiable: ScheduleAnyway
+
+podDisruptionBudget:
+  # Rendered when more than one replica is guaranteed.
+  enabled: true
+  maxUnavailable: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# Additional manifests, rendered with tpl. For cloud resources tied to this release.
+extraObjects: []

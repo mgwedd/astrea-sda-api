@@ -1,0 +1,14 @@
+# Copy to backend.tf (ignored by git), then run `terraform init`.
+# Create the bucket beforehand: versioning on, public access blocked, TLS-only bucket policy.
+terraform {
+  backend "s3" {
+    bucket       = "REPLACE-terraform-state"
+    key          = "astrea/aws.tfstate"
+    region       = "REPLACE"
+    encrypt      = true
+    kms_key_id   = "REPLACE-key-arn"
+    use_lockfile = true
+    # GovCloud:
+    # use_fips_endpoint = true
+  }
+}

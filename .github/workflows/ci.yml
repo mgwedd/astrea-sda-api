@@ -1,353 +1,358 @@
-name: CI & SDK Release Pipeline
+name: CI
 
 on:
   push:
-    branches: [ main, read-celestrak-columns, "feat/**" ]
-    tags: [ "v*" ]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
     inputs:
       release_type:
-        description: 'Release semver bump type'
+        description: Version part to increase
         required: true
-        default: 'patch'
+        default: patch
         type: choice
-        options:
-          - patch
-          - minor
-          - major
+        options: [patch, minor, major]
       custom_version:
-        description: 'Optional explicit version (e.g. 2.0.0). Overrides bump calculation.'
+        description: Exact version instead (e.g. 2.0.0)
         required: false
         type: string
       confirm_breaking:
-        description: 'REQUIRED for MAJOR releases: I confirm this is an intentional breaking change'
+        description: Required for a major version. I confirm this breaks clients on purpose.
         required: false
         default: false
         type: boolean
 
+# Jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.98.1" # same as the Dockerfile
+
+# Values from the event or from secrets reach scripts through `env`, never through ${{ }} inside `run`.
 
 jobs:
-  test-and-build:
-    name: Test & Build
+  test:
+    name: Format, lint, test
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Install Rust Stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: ./scripts/setup-keys.sh
+      - run: cargo test --locked --all-targets --all-features
 
-      - name: Cache Dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check Code Formatting
-        run: cargo fmt --check
-
-      - name: Run Clippy Linter
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Generate Local Dev RSA Keys
-        run: ./scripts/setup-keys.sh
-
-      - name: Run Test Suite
-        run: cargo test --all-targets --all-features
-
-      - name: Build Release Binary
-        run: cargo build --release
-
-  docker-build-check:
-    name: Docker Build Verification
+  end-to-end:
+    name: End-to-end (memory; PostgreSQL and Redis)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: ./scripts/setup-keys.sh
+      - run: docker compose -f docker-compose.dev-hot.yml up -d --wait postgres redis
+      - name: Catalogue and rate-limit tests against PostgreSQL and Redis
+        run: |
+          value() { sed -n "s/^$1=//p" .env; }
+          docker compose -f docker-compose.dev-hot.yml exec -T postgres createdb -U astrea scratch
+          ASTREA_TEST_POSTGRES_URL="postgres://astrea:$(value ASTREA_DB_PASSWORD)@127.0.0.1:5432/scratch" \
+            cargo test --locked --test catalogue_tests -- --ignored
+          REDIS_URL="redis://:$(value ASTREA_REDIS_PASSWORD)@127.0.0.1:6379" \
+            cargo test --locked --test ratelimit_tests -- --ignored
+      - name: Run the QA suite
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography==46.0.2
+          "$RUNNER_TEMP/venv/bin/python" scripts/run_e2e_qa.py --profile all
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+  dependencies:
+    name: Advisories, licences, sources (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install cargo-deny
+        env:
+          NAME: cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$NAME.tar.gz"
+          echo "$SHA256  $NAME.tar.gz" | sha256sum --check --strict
+          tar xzf "$NAME.tar.gz"
+          echo "$RUNNER_TEMP/$NAME" >> "$GITHUB_PATH"
+      - run: cargo deny --locked check
 
-      - name: Build Docker Image
-        uses: docker/build-push-action@v5
+  deploy-files:
+    name: Helm chart, Terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Helm and Terraform
+        env:
+          TERRAFORM_VERSION: 1.12.2
+          TERRAFORM_SHA256: 1eaed12ca41fcfe094da3d76a7e9aa0639ad3409c43be0103ee9f5a1ff4b7437
+        run: |
+          . deploy/k3s/versions.env # the Helm release that the bundle ships
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o helm.tar.gz "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          curl -sSfL -o terraform.zip "https://releases.hashicorp.com/terraform/$TERRAFORM_VERSION/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          printf '%s  %s\n' "$HELM_SHA256_amd64" helm.tar.gz "$TERRAFORM_SHA256" terraform.zip | sha256sum --check --strict
+          mkdir bin
+          tar xzf helm.tar.gz -C bin --strip-components 1 linux-amd64/helm
+          unzip -q terraform.zip terraform -d bin
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: make deploy-check
+      - name: Validate every Terraform root
+        run: |
+          for root in deploy/terraform/envs/*/; do
+            terraform -chdir="$root" init -backend=false -input=false
+            terraform -chdir="$root" validate
+          done
+
+  operator-files:
+    name: Scripts, compose files, gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: shellcheck --severity=warning scripts/*.sh .githooks/* deploy/*/*.sh
+      - run: ./scripts/setup-keys.sh
+      - name: Validate the compose files
+        run: |
+          for file in docker-compose*.yml; do
+            docker compose -f "$file" config --quiet
+          done
+      - name: Validate the gateway configuration
+        run: |
+          image="$(sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' docker-compose.yml)"
+          for file in Caddyfile Caddyfile.dev-hot; do
+            docker run --rm -v "$PWD/caddy:/etc/caddy:ro" "$image" \
+              caddy validate --adapter caddyfile --config "/etc/caddy/$file"
+          done
+
+  image:
+    name: Build and run the production image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          push: false
+          load: true
           tags: astrea-sda-api:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Start the production stack
+        env:
+          ENABLE_DISCOVERY_PIPELINE: "false" # no download from CelesTrak on every CI run
+        run: |
+          ./scripts/setup-keys.sh
+          docker compose --profile local up -d --no-build --wait --wait-timeout 180
+      - name: Smoke test, directly and through the gateway
+        run: |
+          API_URL=http://localhost:8880 ./scripts/qa-smoke-test.sh
+          docker compose --profile local cp caddy:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/ca.crt"
+          CURL_CA_BUNDLE="$RUNNER_TEMP/ca.crt" API_URL=https://localhost:8443 ./scripts/qa-smoke-test.sh
+      - if: failure()
+        run: docker compose --profile local logs --tail 200
 
-  openapi-breaking-change-check:
-    name: OpenAPI Breaking Change Gate (pb33f/openapi-changes)
+  openapi-breaking-changes:
+    name: OpenAPI breaking changes
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout Head Branch
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: head
-
-      - name: Checkout Base Branch
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.base_ref || github.event.repository.default_branch }}
+          ref: ${{ github.event.pull_request.base.sha }}
           path: base
-
-      - name: Setup Go Toolchain
-        uses: actions/setup-go@v5
-        with:
-          go-version: '>=1.21'
-
-      - name: Install pb33f/openapi-changes CLI
-        run: go install github.com/pb33f/openapi-changes@latest
-
-      - name: Detect OpenAPI Contract Breaking Changes
+          persist-credentials: false
+      - name: Compare with the target branch
+        env:
+          SHA256: d9c34545489fba89f0d18aa65b83595ed60785309ee281e31a5e18f59ba4a5c6
         run: |
-          echo "Comparing base OpenAPI spec against head OpenAPI spec..."
-          if [ -f base/api-docs/openapi.json ] && [ -f head/api-docs/openapi.json ]; then
-            $(go env GOPATH)/bin/openapi-changes summary --markdown base/api-docs/openapi.json head/api-docs/openapi.json
-          else
-            echo "Notice: Base or Head OpenAPI spec file missing (initial setup or non-PR event). Skipping diff."
-          fi
+          archive="$RUNNER_TEMP/openapi-changes.tar.gz"
+          curl -sSfL -o "$archive" https://github.com/pb33f/openapi-changes/releases/download/v0.6.0/openapi-changes_0.6.0_linux_x86_64.tar.gz
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          tar xzf "$archive" -C "$RUNNER_TEMP" openapi-changes
+          # Exits with an error when a change breaks clients.
+          "$RUNNER_TEMP/openapi-changes" summary --markdown \
+            base/api-docs/openapi.json head/api-docs/openapi.json
 
-  fern-sdk-build-and-release:
-    name: Fern SDK Generation & Release Build
+  version:
+    name: Decide the version
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    needs:
-      - test-and-build
-      - docker-build-check
-      - openapi-breaking-change-check
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
+          CONFIRM_BREAKING: ${{ inputs.confirm_breaking }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/heads/main)
+              ./scripts/next-version.sh | tee -a "$GITHUB_OUTPUT" ;;
+            push:refs/tags/v*)
+              # Whoever pushed the tag has already decided.
+              CONFIRM_BREAKING=true ./scripts/next-version.sh "$GITHUB_REF_NAME" | tee -a "$GITHUB_OUTPUT" ;;
+            workflow_dispatch:refs/heads/main)
+              ./scripts/next-version.sh "${CUSTOM_VERSION:-$RELEASE_TYPE}" | tee -a "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::releases are made from main only"
+              exit 1 ;;
+          esac
+
+  # Runs third-party generators, so it gets no write access; `release` only handles the archives.
+  sdks:
+    name: Generate SDKs
+    needs: version
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'pull_request' || needs.version.outputs.version != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ci/tools/package-lock.json
+      - run: npm ci --prefix ci/tools
+      - run: ci/tools/node_modules/.bin/fern check --warnings
+      - name: Generate and package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ci/tools/node_modules/.bin/fern generate --local ${VERSION:+--version "$VERSION"}
+          mkdir dist
+          for language in typescript python go java rust; do
+            tar -czf "dist/astrea-sda-api-sdk-$language.tar.gz" -C "sdks/$language" .
+          done
+          cd dist && sha256sum ./*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sdks
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Tag and publish the release
+    needs: [test, end-to-end, dependencies, deploy-files, operator-files, image, version, sdks]
+    if: github.event_name != 'pull_request' && needs.version.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install Fern CLI
-        run: npm install -g fern-api
-
-      - name: Run Fern Spec Check
-        run: fern check --warnings
-
-      - name: Analyze Conventional Commits & Version Bump
-        id: analyze_version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: mathieudutour/github-tag-action@v7
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          default_bump: false
-          custom_release_rules: 'feat:minor,fix:patch,perf:patch'
-          parse_squash_commits: true
-          release_branches: 'main'
-          dry_run: true
-
-      - name: Breaking Change & Scope Gate
-        id: breaking_guard
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-        run: |
-          # 1. Manual workflow_dispatch handling
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            DISPATCH_TYPE="${{ github.event.inputs.release_type }}"
-            CONFIRM_BREAKING="${{ github.event.inputs.confirm_breaking }}"
-            echo "Manual release dispatch triggered: type=$DISPATCH_TYPE, confirm_breaking=$CONFIRM_BREAKING"
-            
-            if [ "$DISPATCH_TYPE" = "major" ] && [ "$CONFIRM_BREAKING" != "true" ]; then
-              echo "::error title=Major Release Consent Required::Major version upgrade requires explicit consent! Check 'confirm_breaking' in workflow inputs to authorize breaking changes."
-              exit 1
-            fi
-            echo "skip_sdk_build=false" >> $GITHUB_OUTPUT
-            echo "release_type=$DISPATCH_TYPE" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 2. Automated push to main handling
-          RELEASE_TYPE="${{ steps.analyze_version.outputs.release_type }}"
-          echo "Detected conventional commit release type: $RELEASE_TYPE"
-
-          # No feat/fix/perf/breaking commits since the last tag: no release (ci/docs/chore/etc. never release).
-          if [ -z "$RELEASE_TYPE" ]; then
-            echo "No release-worthy conventional commits (feat/fix/perf/breaking). Skipping release."
-            echo "skip_sdk_build=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          
-          # Check for breaking indicators in conventional commits
-          if [ "$RELEASE_TYPE" = "major" ]; then
-            echo "::error title=Breaking Change Blocked::A breaking change (major bump) was detected in conventional commits on main! Automated SDK releases block breaking changes to protect client stability. To perform an intentional major version upgrade, use workflow_dispatch with explicit confirmation, or push an explicit tag."
-            exit 1
-          fi
-
-          # Scan commit messages since previous tag for breaking indicators
-          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -n "$PREV_TAG" ]; then
-            COMMIT_LOG=$(git log ${PREV_TAG}..HEAD --format="%s%n%b")
-          else
-            COMMIT_LOG=$(git log -n 10 --format="%s%n%b")
-          fi
-
-          if echo "$COMMIT_LOG" | grep -E -q '(^[a-zA-Z]+(\([^\)]+\))?!:|^BREAKING CHANGE:|^BREAKING-CHANGE:)'; then
-            echo "::error title=Breaking Change Blocked::Commit message contains breaking change indicator (!: or BREAKING CHANGE:)! Automated SDK releases block breaking changes on main. Release aborted."
-            exit 1
-          fi
-
-          # 3. Check if changes are solely chore or docs (no SDK build needed for chore/docs)
-          SUBJECTS=$(if [ -n "$PREV_TAG" ]; then git log ${PREV_TAG}..HEAD --format="%s"; else git log -n 5 --format="%s"; fi)
-          NON_CHORE_DOCS=$(echo "$SUBJECTS" | grep -v -E '^(chore|docs)(\([^\)]+\))?:' | grep -v '^$' || true)
-          if [ -z "$NON_CHORE_DOCS" ] && [ -n "$SUBJECTS" ]; then
-            echo "Release consists solely of chore/docs commits ($RELEASE_TYPE). Version tag will be created, but Fern SDK compilation will be skipped."
-            echo "skip_sdk_build=true" >> $GITHUB_OUTPUT
-          else
-            echo "Release contains functional changes ($RELEASE_TYPE). Full Fern SDK build will execute."
-            echo "skip_sdk_build=false" >> $GITHUB_OUTPUT
-          fi
-
-          echo "release_type=$RELEASE_TYPE" >> $GITHUB_OUTPUT
-
-      - name: Determine Version Bump & Create Tag (Auto Push)
-        id: bump_tag
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: mathieudutour/github-tag-action@v7
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          default_bump: false
-          custom_release_rules: 'feat:minor,fix:patch,perf:patch'
-          parse_squash_commits: true
-          release_branches: 'main'
-
-      - name: Create Tag for Manual Dispatch
-        id: dispatch_tag
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          if [ -n "${{ github.event.inputs.custom_version }}" ]; then
-            RAW="${{ github.event.inputs.custom_version }}"
-            VERSION="${RAW#v}"
-            TAG="v${VERSION}"
-          else
-            PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.1.0")
-            PREV_VERSION="${PREV_TAG#v}"
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$PREV_VERSION"
-            case "${{ github.event.inputs.release_type }}" in
-              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-              patch) PATCH=$((PATCH + 1)) ;;
-            esac
-            VERSION="${MAJOR}.${MINOR}.${PATCH}"
-            TAG="v${VERSION}"
-          fi
-
-          echo "Creating and pushing tag $TAG for manual dispatch release..."
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG (Manual Dispatch: ${{ github.event.inputs.release_type }})"
-          git push origin "$TAG"
-
-          echo "new_tag=$TAG" >> $GITHUB_OUTPUT
-          echo "new_version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Generate SDKs with Fern (Open-Source Local CLI)
-        if: steps.breaking_guard.outputs.skip_sdk_build != 'true'
-        run: |
-          SDK_VERSION="${{ steps.bump_tag.outputs.new_version || steps.dispatch_tag.outputs.new_version }}"
-          if [ -z "$SDK_VERSION" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            SDK_VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          if [ -n "$SDK_VERSION" ]; then
-            echo "Generating Fern SDKs for version ${SDK_VERSION}..."
-            fern generate --local --version "${SDK_VERSION}"
-          else
-            echo "Generating Fern SDKs with default versioning..."
-            fern generate --local
-          fi
-
-      - name: Package SDK Archives
-        if: steps.breaking_guard.outputs.skip_sdk_build != 'true'
-        run: |
-          mkdir -p dist
-          tar -czvf dist/astrea-sda-api-sdk-typescript.tar.gz -C sdks/typescript .
-          tar -czvf dist/astrea-sda-api-sdk-python.tar.gz -C sdks/python .
-          tar -czvf dist/astrea-sda-api-sdk-go.tar.gz -C sdks/go .
-          tar -czvf dist/astrea-sda-api-sdk-java.tar.gz -C sdks/java .
-          tar -czvf dist/astrea-sda-api-sdk-rust.tar.gz -C sdks/rust .
-
-      - name: Release to GitHub Releases
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bump_tag.outputs.new_tag != '') || (github.event_name == 'workflow_dispatch' && steps.dispatch_tag.outputs.new_tag != '') || startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.bump_tag.outputs.new_tag || steps.dispatch_tag.outputs.new_tag || github.ref_name }}
-          name: ${{ steps.bump_tag.outputs.new_tag || steps.dispatch_tag.outputs.new_tag || github.ref_name }}
-          body: ${{ steps.bump_tag.outputs.changelog }}
-          files: ${{ steps.breaking_guard.outputs.skip_sdk_build != 'true' && 'dist/astrea-sda-api-sdk-*.tar.gz' || '' }}
-          generate_release_notes: true
+          name: sdks
+          path: dist
+      - name: Create the release (and its tag, unless a tag push started this run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes dist/*
 
   deploy-railway:
-    name: Deploy to Railway (Production)
+    name: Deploy to Railway
+    needs: [test, end-to-end, dependencies, deploy-files, operator-files, image, version, sdks, release]
+    # `sdks` and `release` are skipped when there is nothing to release; that does not stop a deploy.
+    if: ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    needs:
-      - test-and-build
-      - docker-build-check
-      - openapi-breaking-change-check
-      - fern-sdk-build-and-release
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 90
+    environment: production
+    env:
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - if: env.RAILWAY_TOKEN == ''
+        run: echo "::notice::RAILWAY_TOKEN is not set; nothing deployed from here"
+      - if: env.RAILWAY_TOKEN != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Railway builds the Dockerfile again from this commit, tests included.
+      - if: env.RAILWAY_TOKEN != ''
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ci/tools/package-lock.json
+      - if: env.RAILWAY_TOKEN != ''
+        run: npm ci --prefix ci/tools
+      - if: env.RAILWAY_TOKEN != ''
+        run: ci/tools/node_modules/.bin/railway up --service astrea-sda-api --ci
 
-      - name: Check for Railway Secret Token
-        id: check-token
-        run: |
-          if [ -z "${{ secrets.RAILWAY_TOKEN }}" ]; then
-            echo "::notice::RAILWAY_TOKEN secret is not configured in repository secrets. Skipping deployment."
-            echo "has_token=false" >> $GITHUB_OUTPUT
-          else
-            echo "has_token=true" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Install Railway CLI
-        if: steps.check-token.outputs.has_token == 'true'
-        run: npm install -g @railway/cli
-
-      - name: Deploy to Railway
-        if: steps.check-token.outputs.has_token == 'true'
-        run: railway up --service astrea-sda-api --detach
-        env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-
-  deploy-github-pages:
-    name: Deploy OpenAPI Docs to GitHub Pages
+  deploy-docs:
+    name: Publish the API documentation
+    needs: [test, version]
+    if: ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    needs:
-      - test-and-build
-      - openapi-breaking-change-check
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 10
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v4
-
-      - name: Upload OAS Artifact
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          path: 'api-docs'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
-
+          persist-credentials: false
+      - uses: actions/configure-pages@1f0c5cde4bc74cd7e1254d0cb4de8d49e9068c7d # v4.0.0
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: api-docs
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
