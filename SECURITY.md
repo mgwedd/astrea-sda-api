@@ -36,8 +36,8 @@ accepting the assertion again.
 `MTLS_TRUSTED_CERT_HEADER=true`. If callers can reach the API without passing that proxy, they can forge the header.
 
 **Load.** Requests are rate-limited per client, with a stricter limit for login, signup and token exchange. Computations are limited by
-size, by thread pool and per user. Requests have a time and a size limit. The listener stops reading request headers after 10 seconds
-and accepts at most 256 connections. Completed requests are logged at info with the status and the latency.
+size, by thread pool and per user. Requests have a time and a size limit. The listener closes a connection that sends no complete request
+head within 75 seconds and accepts at most 256 connections. Completed requests are logged at info with the status and the latency.
 
 **Browsers.** Cross-origin calls are refused unless `CORS_ALLOWED_ORIGINS` allows the origin. The viewer keeps its token in memory only.
 Its content security policy allows `wasm-unsafe-eval` for CesiumJS, but not `unsafe-eval` ([docs/VIEWER.md](docs/VIEWER.md)).
