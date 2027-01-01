@@ -24,9 +24,12 @@ pub enum Registration {
     Created(Account),
     /// The account exists only once its email address has been confirmed.
     PendingConfirmation,
+    /// The store answered and refused, e.g. because the address is taken. Holds the reason.
+    Rejected(String),
 }
 
-/// Errors are details for the log; callers of the API get a generic message.
+/// An error means the store could not answer, so the caller may try again. Errors are details for
+/// the log; callers of the API get a generic message.
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
     /// Creates a `viewer` account. `email` is normalised and `password` meets the policy.
@@ -83,7 +86,7 @@ impl AuthProvider for MemoryAuthProvider {
         let hash = password::hash(password).await?;
         let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
         if users.contains_key(email) {
-            return Err("email already registered".into());
+            return Ok(Registration::Rejected("email already registered".into()));
         }
         users.insert(email.to_string(), (hash, UserRole::Viewer));
         Ok(Registration::Created(Account {
@@ -191,7 +194,13 @@ impl AuthProvider for SupabaseAuthProvider {
             // GoTrue's `error_code` is a fixed identifier such as `weak_password`.
             let body: serde_json::Value = response.json().await.unwrap_or_default();
             let code = body["error_code"].as_str().unwrap_or("no error code");
-            return Err(format!("Supabase signup returned {status}: {code}"));
+            let detail = format!("Supabase signup returned {status}: {code}");
+            // Anything else is an outage, a rate limit or a rejected API key.
+            return if matches!(status.as_u16(), 400 | 409 | 422) {
+                Ok(Registration::Rejected(detail))
+            } else {
+                Err(detail)
+            };
         }
         let body: serde_json::Value = response
             .json()
@@ -362,10 +371,15 @@ impl AuthProvider for PostgresAuthProvider {
         .bind(email)
         .bind(&hash)
         .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if inserted.rows_affected() == 0 {
-            return Err("email already registered".into());
+        .await;
+        let created = match inserted {
+            Ok(done) => done.rows_affected() > 0,
+            // Two signups for one address at the same moment.
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !created {
+            return Ok(Registration::Rejected("email already registered".into()));
         }
         Ok(Registration::Created(Account {
             subject: email.to_string(),
@@ -374,12 +388,16 @@ impl AuthProvider for PostgresAuthProvider {
     }
 
     async fn authenticate(&self, email: &str, password: &str) -> Result<Option<Account>, String> {
-        let row =
-            sqlx::query("SELECT email, password_hash, role FROM users WHERE LOWER(email) = $1")
-                .bind(email)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
+        // Databases older than lower-case storage can hold one address in several spellings. The
+        // order makes every login pick the same row.
+        let row = sqlx::query(
+            "SELECT email, password_hash, role FROM users WHERE LOWER(email) = $1 \
+             ORDER BY (email = $1) DESC, email LIMIT 1",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let user = match row {
             Some(row) => {
                 let field = |name: &str| row.try_get::<String, _>(name).map_err(|e| e.to_string());

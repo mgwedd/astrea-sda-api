@@ -61,7 +61,8 @@ fn issue(
         (status = 200, description = "Developer account registered and JWT token issued", body = AuthResponse),
         (status = 202, description = "Account created; its email address must be confirmed before logging in", body = SignupPendingResponse),
         (status = 400, description = "Invalid email or password, or the registration could not be completed", body = ErrorResponse),
-        (status = 403, description = "Self-registration is disabled", body = ErrorResponse)
+        (status = 403, description = "Self-registration is disabled", body = ErrorResponse),
+        (status = 503, description = "The account store is unavailable", body = ErrorResponse)
     ),
     tag = "Authentication"
 )]
@@ -108,17 +109,17 @@ pub async fn signup_handler(
         }
         // A taken address and a rejected registration share one response. A store that cannot
         // be reached is a 503, which does not say whether the address exists.
+        Ok(Registration::Rejected(reason)) => {
+            audit::record("signup", FAILURE, &email, "", &reason, &client);
+            Err(AppError::BadRequest(
+                "Registration could not be completed".into(),
+            ))
+        }
         Err(detail) => {
             audit::record("signup", FAILURE, &email, "", &detail, &client);
-            if detail.starts_with("unavailable:") {
-                Err(AppError::ServiceUnavailable(
-                    "Registration is temporarily unavailable".into(),
-                ))
-            } else {
-                Err(AppError::BadRequest(
-                    "Registration could not be completed".into(),
-                ))
-            }
+            Err(AppError::ServiceUnavailable(
+                "Registration is temporarily unavailable".into(),
+            ))
         }
     }
 }

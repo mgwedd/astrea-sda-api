@@ -110,7 +110,7 @@ impl SatelliteRepository {
         Ok(Self {
             provider,
             cache,
-            compute: Self::compute_engine(config),
+            compute: AstreaComputeEngine::new(config),
             catalogue: CatalogueCache::new(),
         })
     }
@@ -125,19 +125,11 @@ impl SatelliteRepository {
         Self::connect(&config).await.expect("storage unavailable")
     }
 
-    /// The engine's own Redis pool is only used by `execute_compute`; views cache via `TieredCache`.
-    fn compute_engine(config: &ServerConfig) -> AstreaComputeEngine {
-        AstreaComputeEngine::new(&ServerConfig {
-            redis_url: None,
-            ..config.clone()
-        })
-    }
-
     pub fn with_provider(provider: Arc<dyn DataProvider>, cache: TieredCache) -> Self {
         Self {
             provider,
             cache,
-            compute: Self::compute_engine(
+            compute: AstreaComputeEngine::new(
                 &ServerConfig::from_env().expect("invalid server configuration"),
             ),
             catalogue: CatalogueCache::new(),

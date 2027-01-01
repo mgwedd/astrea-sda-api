@@ -540,11 +540,9 @@ async fn fetch_once(
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| FetchError::Transient(format!("Feed response was cut off: {e}")))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        FetchError::Transient(format!("Feed response was cut off: {}", e.without_url()))
+    })? {
         if body.len() + chunk.len() > max_bytes {
             return Err(FetchError::Permanent(format!(
                 "Feed response exceeds the {max_bytes} byte limit"
@@ -657,7 +655,8 @@ pub struct GroupSyncResult {
     pub synced_count: usize,
     /// Feed records that failed validation and were not stored.
     pub rejected_count: usize,
-    pub status: String, // "synced" or "fresh"
+    /// `synced`, `fresh`, or `busy` when another sync holds the group.
+    pub status: String,
     pub last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
     pub age_hours: Option<f64>,
 }

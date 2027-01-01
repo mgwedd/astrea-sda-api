@@ -12,6 +12,9 @@ use crate::auth::clients::{ReplayCache, Spend};
 use crate::redis_link::{Purpose, RedisLink};
 
 const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
+/// How much longer than the assertion itself a shared record is kept. An assertion is accepted
+/// until the end of its last second by the clock of this host, which need not be the store's.
+const KEEP_MARGIN_SECS: u64 = 60;
 
 pub(crate) struct ReplayStore {
     backend: Backend,
@@ -75,7 +78,10 @@ async fn spend_postgres(
     jti: &str,
     valid_until: u64,
 ) -> Result<Spend, String> {
-    let expires = chrono::DateTime::from_timestamp(valid_until as i64, 0)
+    let expires = valid_until
+        .checked_add(KEEP_MARGIN_SECS)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
         .ok_or_else(|| "assertion expiry is not a real time".to_string())?;
     let inserted = sqlx::query(
         "WITH removed AS (DELETE FROM used_assertions WHERE expires_at <= NOW() RETURNING 1) \
@@ -102,7 +108,7 @@ async fn spend_redis(
     valid_until: u64,
     now: u64,
 ) -> Result<Spend, String> {
-    let ttl = valid_until.saturating_sub(now).max(1);
+    let ttl = valid_until.saturating_sub(now) + KEEP_MARGIN_SECS;
     let key = format!("astrea:assertion:{{{client_id}}}:{jti}");
     // `SET NX` answers nil when the key is already there, and that is a replay.
     let stored = link

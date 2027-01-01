@@ -82,7 +82,7 @@ const HASH_WAIT: Duration = Duration::from_secs(2);
 async fn run<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let permit = match tokio::time::timeout(HASH_WAIT, HASH_PERMITS.acquire()).await {
         Ok(permit) => permit.map_err(|e| format!("password worker: {e}"))?,
-        Err(_) => return Err("unavailable: password hashing is busy".into()),
+        Err(_) => return Err("password hashing is busy".into()),
     };
     tokio::task::spawn_blocking(move || {
         // Held by the work itself, not by the request, which may be cancelled first.

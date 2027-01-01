@@ -538,8 +538,18 @@ async fn supabase_app() -> Router {
         let session = json!({"access_token": "supabase-token", "expires_in": 99999, "user": user});
         (StatusCode::OK, Json(session))
     }
-    async fn signup() -> Json<Value> {
-        Json(json!({"id": "x", "email": "new@example.org", "confirmation_sent_at": "now"}))
+    async fn signup(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+        match body["email"].as_str().unwrap() {
+            "taken@example.org" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error_code": "user_already_exists"})),
+            ),
+            "outage@example.org" => (StatusCode::BAD_GATEWAY, Json(json!({}))),
+            email => (
+                StatusCode::OK,
+                Json(json!({"id": "x", "email": email, "confirmation_sent_at": "now"})),
+            ),
+        }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -583,4 +593,17 @@ async fn supabase_signup_awaiting_confirmation_issues_no_token() {
     assert_eq!(reply.status, StatusCode::ACCEPTED);
     assert!(reply.body.get("token").is_none());
     assert!(reply.body["message"].is_string());
+}
+
+#[tokio::test]
+async fn a_refused_signup_is_a_400_and_an_account_store_outage_a_503() {
+    let app = supabase_app().await;
+    for (email, status) in [
+        ("taken@example.org", StatusCode::BAD_REQUEST),
+        ("outage@example.org", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let body = json!({"email": email, "password": "a long enough one"});
+        let reply = post_json(&app, "signup", None, body).await;
+        assert_eq!(reply.status, status, "{}", reply.body);
+    }
 }

@@ -92,8 +92,8 @@ impl IntoResponse for AppError {
             status: status.as_u16(),
         });
         let mut response = (status, body).into_response();
-        // A compute slot is held for at most 30s and the queue wait is 5s. Callers need a
-        // time, not only the status, before they try again.
+        // Callers need a time, not only the status, before they try again. Most jobs finish
+        // well inside `compute::JOB_TIMEOUT`, so this is when a slot is likely to be free.
         let retry_after = match &self {
             AppError::TooManyRequests(msg) if msg == "User quota exceeded" => Some(1),
             AppError::ServiceUnavailable(msg) if msg == "Compute capacity full" => Some(5),
